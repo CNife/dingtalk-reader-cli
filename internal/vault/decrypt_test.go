@@ -410,6 +410,96 @@ func TestBuildSnapshotRejectsAESAlignedButPageMisalignedDatabase(t *testing.T) {
 	}
 }
 
+func TestBuildSnapshotRejectsWholePageTruncatedDatabase(t *testing.T) {
+	accountDir, uid, pages := encryptedMessagesAccount(t, 4096)
+	dbPath := filepath.Join(accountDir, "DBFiles", "dingtalk.db")
+	enc, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	truncated := enc[:(pages-1)*4096]
+	if err := os.WriteFile(dbPath, truncated, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outDir := t.TempDir()
+	if _, err := buildSnapshot(accountDir, uid, outDir); err == nil {
+		t.Fatal("whole-page truncated database accepted")
+	}
+	entries, err := os.ReadDir(outDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("rejected snapshot published %d files", len(entries))
+	}
+}
+
+func encryptedMessagesAccount(t *testing.T, pageSize int) (string, string, int) {
+	t.Helper()
+	uid := "123456789"
+	accountDir := filepath.Join(t.TempDir(), uid+"_v2")
+	dbDir := filepath.Join(accountDir, "DBFiles")
+	if err := os.MkdirAll(dbDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(dbDir, "dingtalk.db")
+	db, err := sqlitex.Open(dbPath, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	for _, stmt := range []string{
+		fmt.Sprintf("PRAGMA page_size = %d", pageSize),
+		`CREATE TABLE tbconversation(cid TEXT)`,
+		`CREATE TABLE tbmsg_999(mid INTEGER PRIMARY KEY, body TEXT)`,
+		`CREATE TABLE tbmsg_000(mid INTEGER PRIMARY KEY, body TEXT)`,
+		`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 2000) ` +
+			`INSERT INTO tbmsg_999 SELECT n, hex(zeroblob(64)) FROM seq`,
+		`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 2000) ` +
+			`INSERT INTO tbmsg_000 SELECT n, hex(zeroblob(64)) FROM seq`,
+		`PRAGMA journal_mode = WAL`,
+		`INSERT INTO tbconversation VALUES('c1')`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+	}
+	plain, err := os.ReadFile(dbPath)
+	if err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	walBytes, err := os.ReadFile(dbPath + "-wal")
+	db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plain)%pageSize != 0 {
+		t.Fatalf("fixture database is %d bytes, want whole pages", len(plain))
+	}
+	pages := int(binary.BigEndian.Uint32(plain[28:32]))
+	if pages*pageSize != len(plain) || pages < 3 {
+		t.Fatalf("fixture has %d pages in %d bytes, want at least 3 whole pages", pages, len(plain))
+	}
+	if len(walBytes) < walHeaderSize+(walFrameHdrSize+pageSize) {
+		t.Fatalf("fixture WAL is %d bytes, want at least one frame", len(walBytes))
+	}
+	block, err := aes.NewCipher(deriveKeyV2(uid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecbEncrypt(block, plain)
+	if err := os.WriteFile(dbPath, plain, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	walBytes = encryptWALPages(walBytes, pageSize, block)
+	if err := os.WriteFile(dbPath+"-wal", walBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return accountDir, uid, pages
+}
+
 func TestDecryptPagesSmallAndNonBlockMultiple(t *testing.T) {
 	block, err := aes.NewCipher([]byte("0123456789abcdef"))
 	if err != nil {

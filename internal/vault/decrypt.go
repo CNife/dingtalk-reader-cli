@@ -143,6 +143,27 @@ func checkPageAligned(path string, pageSize int) error {
 	return nil
 }
 
+func checkPageCount(path string, pageSize int) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	hdr := make([]byte, 32)
+	if _, err := io.ReadFull(f, hdr); err != nil {
+		return errors.New("解密后的数据库头部无效")
+	}
+	pages := int64(binary.BigEndian.Uint32(hdr[28:32]))
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if pages == 0 || st.Size() != pages*int64(pageSize) {
+		return errors.New("解密后的数据库页数与文件长度不一致")
+	}
+	return nil
+}
+
 func decryptWAL(src, dst string, block cipher.Block, expectedPageSize int) (int, error) {
 	in, err := os.Open(src)
 	if err != nil {
@@ -241,6 +262,20 @@ func finalize(path, requiredTable string) error {
 	}
 	if err := db.QueryRow("PRAGMA journal_mode=DELETE").Scan(&mode); err != nil {
 		return fmt.Errorf("解密后的数据库无法切换日志模式")
+	}
+	pageSize, err := sqlitePageSize(path)
+	if err != nil {
+		return fmt.Errorf("解密后的数据库头部无效")
+	}
+	if err := checkPageCount(path, pageSize); err != nil {
+		return err
+	}
+	var check string
+	if err := db.QueryRow("PRAGMA quick_check(1)").Scan(&check); err != nil {
+		return fmt.Errorf("解密后的数据库完整性校验失败")
+	}
+	if check != "ok" {
+		return fmt.Errorf("解密后的数据库完整性校验失败：%s", check)
 	}
 	var n int
 	if err := db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?", requiredTable).Scan(&n); err != nil {
