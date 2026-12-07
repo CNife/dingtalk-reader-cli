@@ -3,9 +3,6 @@ package e2e_test
 import (
 	"bytes"
 	"crypto/aes"
-	"crypto/md5"
-	"crypto/pbkdf2"
-	"crypto/sha1"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
@@ -21,6 +18,14 @@ import (
 	"time"
 
 	"github.com/CNife/dingtalk-reader-cli/internal/sqlitex"
+)
+
+const (
+	testUID   = "123456789"
+	testSalt  = "abcsalt"
+	testPeer  = "77777777"
+	testV3Key = "5d6b06a070e74f40"
+	testV2Key = "25f9e794323b4538"
 )
 
 var binPath string
@@ -93,8 +98,9 @@ func execSQL(t *testing.T, db *sql.DB, q string, args ...any) {
 	}
 }
 
-func buildPlain(t *testing.T, path string, withWAL bool) ([]byte, []byte, int64) {
+func buildPlain(t *testing.T, path string, withWAL bool, myUID string) ([]byte, []byte, int64) {
 	t.Helper()
+	cid := myUID + ":" + testPeer
 	db, err := sqlitex.Open(path, "mode=rwc")
 	if err != nil {
 		t.Fatal(err)
@@ -119,7 +125,7 @@ func buildPlain(t *testing.T, path string, withWAL bool) ([]byte, []byte, int64)
 		uid, nick, real string
 		userType        int
 	}{
-		{"42424242", "我", "我本人", 0},
+		{myUID, "我", "我本人", 0},
 		{"77777777", "张三", "张三", 0},
 		{"88888888", "机器人", "机器人", 2},
 	} {
@@ -128,11 +134,11 @@ func buildPlain(t *testing.T, path string, withWAL bool) ([]byte, []byte, int64)
 	execSQL(t, db, `INSERT INTO tbconversation VALUES (?, 2, ?, 3, ?, ?, 0, 1, 0, 0, ?, 1)`,
 		"g1", "项目群", now-100000, now-10000, `{"sceneGroupCode":"project"}`)
 	execSQL(t, db, `INSERT INTO tbconversation VALUES (?, 1, ?, 2, ?, ?, 1, 0, 0, 0, '', 1)`,
-		"42424242:77777777", "", now-100000, now-20000)
+		cid, "", now-100000, now-20000)
 	execSQL(t, db, `INSERT INTO tbmsg_000 VALUES (1, ?, 77777777, ?, 1, ?, 0, '', '', 0)`,
-		"42424242:77777777", now-60000, `{"text":"你好，这是第一条消息"}`)
-	execSQL(t, db, `INSERT INTO tbmsg_000 VALUES (2, ?, 42424242, ?, 1, ?, 0, '', '', 0)`,
-		"42424242:77777777", now-30000, `{"text":"收到"}`)
+		cid, now-60000, `{"text":"你好，这是第一条消息"}`)
+	execSQL(t, db, `INSERT INTO tbmsg_000 VALUES (2, ?, ?, ?, 1, ?, 0, '', '', 0)`,
+		cid, myUID, now-30000, `{"text":"收到"}`)
 	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (3, 'g1', 77777777, ?, 1, ?, 0, '', '', 0)`,
 		now-20000, `{"text":"群消息正文"}`)
 	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (4, 'g1', 77777777, ?, 1, ?, 1, '', '', 0)`,
@@ -193,27 +199,15 @@ func encryptWAL(key, data []byte) []byte {
 	return out
 }
 
-func deriveV3(uid, salt string) []byte {
-	dk, err := pbkdf2.Key(sha1.New, uid+salt, []byte("666DingTalk888")[:8], 1000, 32)
-	if err != nil {
-		panic(err)
-	}
-	sum := md5.Sum(dk)
-	return []byte(hex.EncodeToString(sum[:])[:16])
-}
-
-func deriveV2(uid string) []byte {
-	sum := md5.Sum([]byte(uid))
-	return []byte(hex.EncodeToString(sum[:])[:16])
-}
-
-func createV3(t *testing.T, home, uid, salt string) string {
+func createV3(t *testing.T, home string) string {
 	t.Helper()
+	uid := testUID
+	salt := testSalt
 	base := filepath.Join(home, ".config", "DingTalk")
 	acct := filepath.Join(base, "8126bcaa211aed172677_v3")
 	plain := filepath.Join(t.TempDir(), "plain.db")
-	rawDB, rawWAL, _ := buildPlain(t, plain, true)
-	key := deriveV3(uid, salt)
+	rawDB, rawWAL, _ := buildPlain(t, plain, true, uid)
+	key := []byte(testV3Key)
 	mustWrite(t, filepath.Join(acct, "DBFiles", "dingtalk.db"), encryptPages(key, rawDB))
 	if len(rawWAL) > 32 {
 		mustWrite(t, filepath.Join(acct, "DBFiles", "dingtalk.db-wal"), encryptWAL(key, rawWAL))
@@ -225,13 +219,14 @@ func createV3(t *testing.T, home, uid, salt string) string {
 	return acct
 }
 
-func createV2(t *testing.T, home, uid string) string {
+func createV2(t *testing.T, home string) string {
 	t.Helper()
+	uid := testUID
 	base := filepath.Join(home, ".config", "DingTalk")
 	acct := filepath.Join(base, uid+"_v2")
 	plain := filepath.Join(t.TempDir(), "plain.db")
-	rawDB, _, _ := buildPlain(t, plain, false)
-	mustWrite(t, filepath.Join(acct, "DBFiles", "dingtalk.db"), encryptPages(deriveV2(uid), rawDB))
+	rawDB, _, _ := buildPlain(t, plain, false, uid)
+	mustWrite(t, filepath.Join(acct, "DBFiles", "dingtalk.db"), encryptPages([]byte(testV2Key), rawDB))
 	return acct
 }
 
@@ -269,19 +264,48 @@ func snapshotDir(t *testing.T, root string) (map[string]fileStamp, []string) {
 	return out, names
 }
 
+func assertPrivateData(t *testing.T, root string) {
+	t.Helper()
+	err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			if info.Mode().Perm() != 0o700 {
+				t.Errorf("dir %s mode = %#o, want 0700", path, info.Mode().Perm())
+			}
+			return nil
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Errorf("file %s mode = %#o, want 0600", path, info.Mode().Perm())
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCLIReadsV3(t *testing.T) {
-	uid := "42424242"
-	salt := "testsaltvalue"
+	uid := testUID
+	salt := testSalt
 	home := t.TempDir()
-	acct := createV3(t, home, uid, salt)
+	acct := createV3(t, home)
+	cid := uid + ":" + testPeer
 	dataDir := filepath.Join(t.TempDir(), "data")
 
 	before, beforeNames := snapshotDir(t, acct)
+
+	_, stderr, code := runCLI(t, home, "sync", "--data", acct)
+	if code != 1 || !strings.Contains(stderr, "重叠") {
+		t.Fatalf("source data dir exit=%d stderr=%s", code, stderr)
+	}
 
 	stdout, stderr, code := runCLI(t, home, "sync", "--data", dataDir)
 	if code != 0 {
 		t.Fatalf("sync exit=%d stderr=%s", code, stderr)
 	}
+	assertPrivateData(t, dataDir)
 	var first struct {
 		Skipped           bool   `json:"skipped"`
 		DurationMS        int64  `json:"duration_ms"`
@@ -358,7 +382,7 @@ func TestCLIReadsV3(t *testing.T) {
 		t.Fatalf("text conversations exit=%d out=%s stderr=%s", code, stdout, stderr)
 	}
 
-	stdout, stderr, code = runCLI(t, home, "messages", "42424242:77777777", "--data", dataDir)
+	stdout, stderr, code = runCLI(t, home, "messages", cid, "--data", dataDir)
 	if code != 0 {
 		t.Fatalf("messages exit=%d stderr=%s", code, stderr)
 	}
@@ -385,7 +409,7 @@ func TestCLIReadsV3(t *testing.T) {
 		t.Fatalf("second message = %+v", msgs.Messages[1])
 	}
 
-	stdout, stderr, code = runCLI(t, home, "messages", "42424242:77777777", "--data", dataDir, "--format", "text")
+	stdout, stderr, code = runCLI(t, home, "messages", cid, "--data", dataDir, "--format", "text")
 	if code != 0 || !strings.Contains(stdout, "你好，这是第一条消息") || !strings.Contains(stdout, "我: 收到") {
 		t.Fatalf("text messages exit=%d out=%s stderr=%s", code, stdout, stderr)
 	}
@@ -416,7 +440,7 @@ func TestCLIReadsV3(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdout), &found); err != nil || found.Total != 1 {
 		t.Fatalf("search = %s (%v)", stdout, err)
 	}
-	if found.Messages[0].ConversationTitle != "张三" || found.Messages[0].CID != "42424242:77777777" {
+	if found.Messages[0].ConversationTitle != "张三" || found.Messages[0].CID != cid {
 		t.Fatalf("search result = %+v", found.Messages[0])
 	}
 
@@ -431,6 +455,46 @@ func TestCLIReadsV3(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(stdout), &found); err != nil || found.Total != 1 {
 		t.Fatalf("date search = %s (%v)", stdout, err)
+	}
+
+	stdout, _, code = runCLI(t, home, "search", "text", "--data", dataDir)
+	if code != 0 {
+		t.Fatalf("key search exit=%d", code)
+	}
+	if err := json.Unmarshal([]byte(stdout), &found); err != nil || found.Total != 0 {
+		t.Fatalf("json key search = %s (%v)", stdout, err)
+	}
+
+	stdout, _, code = runCLI(t, home, "search", "第一条", "--data", dataDir, "--to", "yesterday")
+	if code != 0 {
+		t.Fatalf("upper bound search exit=%d", code)
+	}
+	if err := json.Unmarshal([]byte(stdout), &found); err != nil || found.Total != 0 {
+		t.Fatalf("upper bound search = %s (%v)", stdout, err)
+	}
+
+	stdout, _, code = runCLI(t, home, "messages", "g1", "--data", dataDir, "--to", "yesterday")
+	if code != 0 {
+		t.Fatalf("upper bound messages exit=%d", code)
+	}
+	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil || msgs.Total != 0 {
+		t.Fatalf("upper bound messages = %s (%v)", stdout, err)
+	}
+
+	stdout, _, code = runCLI(t, home, "messages", "g1", "--data", dataDir, "--limit", "0", "--offset", "1")
+	if code != 0 {
+		t.Fatalf("unlimited offset messages exit=%d", code)
+	}
+	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil || msgs.Total != 2 || len(msgs.Messages) != 1 || msgs.Messages[0].Text != "群消息正文" {
+		t.Fatalf("unlimited offset messages = %s (%v)", stdout, err)
+	}
+
+	stdout, _, code = runCLI(t, home, "search", "消息", "--data", dataDir, "--limit", "0", "--offset", "1")
+	if code != 0 {
+		t.Fatalf("unlimited offset search exit=%d", code)
+	}
+	if err := json.Unmarshal([]byte(stdout), &found); err != nil || found.Total != 3 || len(found.Messages) != 2 {
+		t.Fatalf("unlimited offset search = %s (%v)", stdout, err)
 	}
 
 	_, stderr, code = runCLI(t, home, "messages", "g1", "--data", dataDir, "--date", "nonsense")
@@ -495,9 +559,9 @@ func TestCLIReadsV3(t *testing.T) {
 }
 
 func TestCLIReadsV2(t *testing.T) {
-	uid := "55555555"
+	uid := testUID
 	home := t.TempDir()
-	createV2(t, home, uid)
+	createV2(t, home)
 	dataDir := filepath.Join(t.TempDir(), "data")
 
 	stdout, stderr, code := runCLI(t, home, "sync", "--data", dataDir)
@@ -552,6 +616,46 @@ func TestCLIReadsV2(t *testing.T) {
 	}
 	if strings.Contains(stderr, uid) {
 		t.Fatalf("bad uid error leaks uid: %s", stderr)
+	}
+}
+
+func TestCLIWALChecksum(t *testing.T) {
+	home := t.TempDir()
+	acct := createV3(t, home)
+	wal := filepath.Join(acct, "DBFiles", "dingtalk.db-wal")
+	b, err := os.ReadFile(wal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b) < 32+24 {
+		t.Fatalf("wal too short: %d", len(b))
+	}
+	binary.BigEndian.PutUint32(b[32+16:32+20], 0xDEADBEEF)
+	if err := os.WriteFile(wal, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dataDir := filepath.Join(t.TempDir(), "data")
+	if _, stderr, code := runCLI(t, home, "sync", "--data", dataDir); code != 0 {
+		t.Fatalf("sync exit=%d stderr=%s", code, stderr)
+	}
+	stdout, stderr, code := runCLI(t, home, "messages", "g1", "--data", dataDir)
+	if code != 0 {
+		t.Fatalf("messages exit=%d stderr=%s", code, stderr)
+	}
+	var msgs struct {
+		Total    int `json:"total"`
+		Messages []struct {
+			Text string `json:"text"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil || msgs.Total != 1 {
+		t.Fatalf("messages = %s (%v)", stdout, err)
+	}
+	for _, m := range msgs.Messages {
+		if m.Text == "WAL 中的新消息" {
+			t.Fatalf("corrupt WAL frame accepted: %s", stdout)
+		}
 	}
 }
 

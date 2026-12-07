@@ -89,7 +89,7 @@ func (r *Reader) Messages(cid string, q Query) (int, []Message, error) {
 	}
 	query := `SELECT ` + msgCols + ` FROM "` + table + `" ` + where + ` ORDER BY createdAt ASC, mid ASC`
 	queryArgs := args
-	if q.Limit > 0 {
+	if q.Limit > 0 || q.Offset > 0 {
 		start, n := pageBounds(total, q.Offset, q.Limit)
 		if n == 0 {
 			return total, []Message{}, nil
@@ -117,7 +117,7 @@ func pageBounds(total, offset, limit int) (int, int) {
 		return 0, 0
 	}
 	n := limit
-	if total-offset < n {
+	if n <= 0 || total-offset < n {
 		n = total - offset
 	}
 	start := total - offset - n
@@ -127,11 +127,18 @@ func pageBounds(total, offset, limit int) (int, int) {
 	return start, n
 }
 
-func likePattern(s string) string {
-	s = strings.ReplaceAll(s, `\`, `\\`)
-	s = strings.ReplaceAll(s, `%`, `\%`)
-	s = strings.ReplaceAll(s, `_`, `\_`)
-	return "%" + s + "%"
+func searchableText(m Message) string {
+	var b strings.Builder
+	b.WriteString(m.Text)
+	for _, a := range m.Attachments {
+		b.WriteString("\n")
+		b.WriteString(a.Filename)
+		b.WriteString("\n")
+		b.WriteString(a.Markdown)
+		b.WriteString("\n")
+		b.WriteString(a.Description)
+	}
+	return b.String()
 }
 
 func (r *Reader) Search(keyword string, q Query) (int, []Message, error) {
@@ -157,8 +164,8 @@ func (r *Reader) Search(keyword string, q Query) (int, []Message, error) {
 	if err != nil {
 		return 0, nil, fmt.Errorf("%w：%v", ErrInvalidQuery, err)
 	}
-	conds := []string{"recallStatus = 0", `content LIKE ? ESCAPE '\'`}
-	args := []any{likePattern(keyword)}
+	conds := []string{"recallStatus = 0"}
+	args := []any{}
 	if from > 0 {
 		conds = append(conds, "createdAt >= ?")
 		args = append(args, from)
@@ -173,20 +180,6 @@ func (r *Reader) Search(keyword string, q Query) (int, []Message, error) {
 	}
 	where := " WHERE " + strings.Join(conds, " AND ")
 
-	var countParts []string
-	var countArgs []any
-	for _, t := range tables {
-		countParts = append(countParts, `SELECT 1 FROM "`+t+`"`+where)
-		countArgs = append(countArgs, args...)
-	}
-	var total int
-	if err := r.db.QueryRow(`SELECT count(*) FROM (`+strings.Join(countParts, " UNION ALL ")+`)`, countArgs...).Scan(&total); err != nil {
-		return 0, nil, err
-	}
-	if total == 0 {
-		return 0, []Message{}, nil
-	}
-
 	var parts []string
 	var rowArgs []any
 	for _, t := range tables {
@@ -194,17 +187,31 @@ func (r *Reader) Search(keyword string, q Query) (int, []Message, error) {
 		rowArgs = append(rowArgs, args...)
 	}
 	sqlText := `SELECT * FROM (` + strings.Join(parts, " UNION ALL ") + `) ORDER BY createdAt DESC, mid DESC`
-	if q.Limit > 0 {
-		sqlText += fmt.Sprintf(" LIMIT %d OFFSET %d", q.Limit, max(0, q.Offset))
-	}
 	rows, err := r.db.Query(sqlText, rowArgs...)
 	if err != nil {
 		return 0, nil, err
 	}
 	defer rows.Close()
-	msgs, err := r.scanMessages(rows, true)
-	if msgs == nil {
-		msgs = []Message{}
+	all, err := r.scanMessages(rows, true)
+	if err != nil {
+		return 0, nil, err
 	}
-	return total, msgs, err
+
+	needle := strings.ToLower(keyword)
+	hits := []Message{}
+	for _, m := range all {
+		if strings.Contains(strings.ToLower(searchableText(m)), needle) {
+			hits = append(hits, m)
+		}
+	}
+	total := len(hits)
+	offset := max(0, q.Offset)
+	if offset >= total {
+		return total, []Message{}, nil
+	}
+	end := total
+	if q.Limit > 0 {
+		end = min(offset+q.Limit, total)
+	}
+	return total, hits[offset:end], nil
 }

@@ -44,18 +44,28 @@ func parseRange(q Query) (int64, int64, error) {
 	if q.From == "" && q.To == "" {
 		return 0, 0, nil
 	}
-	f, err := parseDay(q.From)
-	if err != nil {
-		return 0, 0, err
-	}
-	t := dayStart(time.Now())
-	if q.To != "" {
-		if t, err = parseDay(q.To); err != nil {
+	var from, to time.Time
+	var err error
+	if q.From != "" {
+		if from, err = parseDay(q.From); err != nil {
 			return 0, 0, err
 		}
 	}
-	if t.Before(f) {
-		f, t = t, f
+	if q.To != "" {
+		if to, err = parseDay(q.To); err != nil {
+			return 0, 0, err
+		}
 	}
-	return f.UnixMilli(), t.AddDate(0, 0, 1).UnixMilli(), nil
+	if q.From != "" && q.To != "" && to.Before(from) {
+		from, to = to, from
+	}
+	var fromMS int64
+	if q.From != "" {
+		fromMS = from.UnixMilli()
+	}
+	var toMS int64
+	if q.To != "" {
+		toMS = to.AddDate(0, 0, 1).UnixMilli()
+	}
+	return fromMS, toMS, nil
 }

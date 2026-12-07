@@ -35,13 +35,25 @@ func ecbDecrypt(b cipher.Block, data []byte) {
 	}
 }
 
+func createPrivate(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
 func decryptPages(src, dst string, block cipher.Block) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.Create(dst)
+	out, err := createPrivate(dst)
 	if err != nil {
 		return err
 	}
@@ -110,8 +122,11 @@ func decryptWAL(src, dst string, block cipher.Block) (int, error) {
 		return 0, errors.New("无法识别的 WAL 页大小")
 	}
 	s0, s1 := walChecksum(hdr[:24], order, 0, 0)
+	if s0 != binary.BigEndian.Uint32(hdr[24:28]) || s1 != binary.BigEndian.Uint32(hdr[28:32]) {
+		return 0, errors.New("WAL 头校验失败")
+	}
 
-	out, err := os.Create(dst)
+	out, err := createPrivate(dst)
 	if err != nil {
 		return 0, err
 	}
@@ -131,8 +146,10 @@ func decryptWAL(src, dst string, block cipher.Block) (int, error) {
 		ecbDecrypt(block, page)
 		s0, s1 = walChecksum(fh[:8], order, s0, s1)
 		s0, s1 = walChecksum(page, order, s0, s1)
-		binary.BigEndian.PutUint32(fh[16:], s0)
-		binary.BigEndian.PutUint32(fh[20:], s1)
+		if s0 != binary.BigEndian.Uint32(fh[16:20]) || s1 != binary.BigEndian.Uint32(fh[20:24]) {
+			slog.Debug("WAL 帧校验失败，忽略其后的帧")
+			break
+		}
 		w.Write(fh)
 		w.Write(page)
 		frames++

@@ -61,6 +61,62 @@ func defaultDataDir() string {
 	return filepath.Join(os.TempDir(), "dingtalk-reader-cli")
 }
 
+func ensurePrivateDir(path string) error {
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		return err
+	}
+	return os.Chmod(path, 0o700)
+}
+
+func realPath(path string) string {
+	path = filepath.Clean(path)
+	var suffix []string
+	for {
+		resolved, err := filepath.EvalSymlinks(path)
+		if err == nil {
+			for i := len(suffix) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, suffix[i])
+			}
+			return filepath.Clean(resolved)
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			return filepath.Clean(path)
+		}
+		suffix = append(suffix, filepath.Base(path))
+		path = parent
+	}
+}
+
+func pathsOverlap(a, b string) bool {
+	within := func(parent, child string) bool {
+		rel, err := filepath.Rel(parent, child)
+		if err != nil {
+			return false
+		}
+		return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+	}
+	a, b = realPath(a), realPath(b)
+	return within(a, b) || within(b, a)
+}
+
+func (v *Vault) checkDataDir() error {
+	sources := []string{}
+	if v.dingtalkDir != "" {
+		sources = append(sources, v.dingtalkDir)
+	} else {
+		for _, a := range discoverAccounts() {
+			sources = append(sources, a.dir)
+		}
+	}
+	for _, src := range sources {
+		if pathsOverlap(v.dataDir, src) {
+			return fmt.Errorf("数据目录不能与钉钉账号目录重叠：%s", src)
+		}
+	}
+	return nil
+}
+
 func Open(o Options) (*Vault, error) {
 	dir := strings.TrimSpace(o.DataDir)
 	if dir == "" {
@@ -70,15 +126,25 @@ func Open(o Options) (*Vault, error) {
 	if err != nil {
 		return nil, err
 	}
+	dingtalkDir := ""
+	if o.DingTalkDir != "" {
+		dingtalkDir = filepath.Clean(o.DingTalkDir)
+		if a, err := filepath.Abs(dingtalkDir); err == nil {
+			dingtalkDir = a
+		}
+	}
 	v := &Vault{
 		dataDir:     abs,
-		dingtalkDir: filepath.Clean(o.DingTalkDir),
+		dingtalkDir: dingtalkDir,
 		uid:         strings.TrimSpace(o.UID),
 	}
-	if o.DingTalkDir == "" {
-		v.dingtalkDir = ""
+	if err := v.checkDataDir(); err != nil {
+		return nil, err
 	}
-	if err := os.MkdirAll(filepath.Join(abs, "decrypted"), 0o755); err != nil {
+	if err := os.MkdirAll(abs, 0o700); err != nil {
+		return nil, err
+	}
+	if err := ensurePrivateDir(filepath.Join(abs, "decrypted")); err != nil {
 		return nil, err
 	}
 	v.state = v.loadState()
@@ -139,7 +205,7 @@ func (v *Vault) SnapshotPath() string {
 
 func (v *Vault) publish(path string) error {
 	tmp := v.pointerPath() + ".tmp"
-	if err := os.WriteFile(tmp, []byte(filepath.Base(path)), 0o644); err != nil {
+	if err := os.WriteFile(tmp, []byte(filepath.Base(path)), 0o600); err != nil {
 		return err
 	}
 	return os.Rename(tmp, v.pointerPath())
@@ -162,7 +228,7 @@ func (v *Vault) cleanup() {
 func (v *Vault) lock() (func(), error) {
 	p := filepath.Join(v.dataDir, "sync.lock")
 	for i := 0; i < 2; i++ {
-		f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err == nil {
 			fmt.Fprintf(f, "%d", os.Getpid())
 			f.Close()

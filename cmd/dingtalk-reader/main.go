@@ -183,7 +183,11 @@ func openVault(g *globals) (*vault.Vault, error) {
 	if uid == "" {
 		uid = strings.TrimSpace(os.Getenv("DINGTALK_UID"))
 	}
-	return vault.Open(vault.Options{DataDir: g.data, DingTalkDir: dir, UID: uid})
+	data := g.data
+	if data == "" {
+		data = strings.TrimSpace(os.Getenv("DINGTALK_READER_DATA"))
+	}
+	return vault.Open(vault.Options{DataDir: data, DingTalkDir: dir, UID: uid})
 }
 
 func validateFormat(g *globals) error {
