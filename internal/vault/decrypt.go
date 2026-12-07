@@ -95,6 +95,14 @@ func walChecksum(data []byte, order binary.ByteOrder, s0, s1 uint32) (uint32, ui
 	return s0, s1
 }
 
+func validWALPageSize(ps int) bool {
+	switch ps {
+	case 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536:
+		return true
+	}
+	return false
+}
+
 func decryptWAL(src, dst string, block cipher.Block) (int, error) {
 	in, err := os.Open(src)
 	if err != nil {
@@ -119,7 +127,7 @@ func decryptWAL(src, dst string, block cipher.Block) (int, error) {
 	if ps == 1 {
 		ps = 65536
 	}
-	if ps <= 0 || ps%aes.BlockSize != 0 {
+	if !validWALPageSize(ps) || ps != pageSize {
 		return 0, errors.New("无法识别的 WAL 页大小")
 	}
 	s0, s1 := walChecksum(hdr[:24], order, 0, 0)

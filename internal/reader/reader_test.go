@@ -271,26 +271,70 @@ func TestMessages(t *testing.T) {
 
 func TestNonPositiveDateBounds(t *testing.T) {
 	f := buildFixture(t)
-	r := openFixture(t, f)
-	for _, q := range []Query{
-		{To: "1969-12-31", Limit: 50},
-		{Date: "1969-12-31", Limit: 50},
-		{From: "1969-12-31", To: "1969-12-31", Limit: 50},
+	day := time.Date(1969, 12, 31, 0, 0, 0, 0, time.Local)
+	if day.UnixMilli() >= 0 {
+		t.Fatalf("lower bound %d is not negative", day.UnixMilli())
+	}
+
+	db, err := sqlitex.Open(f.path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, m := range []struct {
+		at   time.Time
+		text string
+	}{
+		{day.Add(-time.Second), "边界消息 之前"},
+		{day, "边界消息 起点"},
+		{day.Add(23 * time.Hour), "边界消息 上界前"},
+		{day.Add(24 * time.Hour), "边界消息 上界"},
+		{time.Now(), "边界消息 现代"},
 	} {
-		if total, _, err := r.Messages(f.cids["single"], q); err != nil || total != 0 {
-			t.Fatalf("messages %+v total=%d err=%v", q, total, err)
+		insert(t, db, `INSERT INTO tbmsg_000 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0)`,
+			1001+i, f.cids["single"], "99999999", m.at.UnixMilli(), `{"text":"`+m.text+`"}`)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := openFixture(t, f)
+
+	want := map[int64]string{1002: "边界消息 起点", 1003: "边界消息 上界前"}
+	check := func(name string, total int, msgs []Message, err error) {
+		t.Helper()
+		if err != nil || total != len(want) || len(msgs) != len(want) {
+			t.Fatalf("%s total=%d len=%d err=%v", name, total, len(msgs), err)
 		}
-		if total, _, err := r.Search("测试", q); err != nil || total != 0 {
-			t.Fatalf("search %+v total=%d err=%v", q, total, err)
+		for _, m := range msgs {
+			if want[m.ID] != m.Text {
+				t.Fatalf("%s returned message %+v", name, m)
+			}
 		}
 	}
+
+	total, msgs, err := r.Messages(f.cids["single"], Query{From: "1969-12-31", To: "1969-12-31", Limit: 50})
+	check("messages range", total, msgs, err)
+	total, msgs, err = r.Search("边界消息", Query{CID: f.cids["single"], From: "1969-12-31", To: "1969-12-31", Limit: 50})
+	check("search range", total, msgs, err)
+
+	for _, q := range []Query{
+		{To: "1969-12-29", Limit: 50},
+		{Date: "1969-12-29", Limit: 50},
+	} {
+		if total, msgs, err := r.Messages(f.cids["single"], q); err != nil || total != 0 || len(msgs) != 0 {
+			t.Fatalf("messages %+v total=%d len=%d err=%v", q, total, len(msgs), err)
+		}
+		if total, msgs, err := r.Search("边界消息", Query{CID: f.cids["single"], To: q.To, Date: q.Date, Limit: 50}); err != nil || total != 0 || len(msgs) != 0 {
+			t.Fatalf("search %+v total=%d len=%d err=%v", q, total, len(msgs), err)
+		}
+	}
+
 	from, _, hasFrom, _, err := parseRange(Query{From: "1969-12-31"})
-	if err != nil || !hasFrom || from >= 0 {
-		t.Fatalf("negative lower bound = %d,%v,%v", from, hasFrom, err)
+	if err != nil || !hasFrom || from != day.UnixMilli() {
+		t.Fatalf("lower bound = %d,%v,%v, want %d", from, hasFrom, err, day.UnixMilli())
 	}
 	_, to, _, hasTo, err := parseRange(Query{To: "1969-12-31"})
-	if err != nil || !hasTo || to > 0 {
-		t.Fatalf("negative upper bound = %d,%v,%v", to, hasTo, err)
+	if err != nil || !hasTo || to != day.AddDate(0, 0, 1).UnixMilli() {
+		t.Fatalf("upper bound = %d,%v,%v, want %d", to, hasTo, err, day.AddDate(0, 0, 1).UnixMilli())
 	}
 }
 

@@ -3,6 +3,7 @@ package vault
 import (
 	"bytes"
 	"crypto/aes"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"os"
@@ -191,6 +192,46 @@ func assertVectorRows(t *testing.T, path string, wantWAL bool) {
 	}
 	if len(ids) != 1 || ids[0] != 1 {
 		t.Fatalf("rows = %v, want only the base row", ids)
+	}
+}
+
+func setWALHeaderChecksum(hdr []byte) {
+	var order binary.ByteOrder = binary.BigEndian
+	if binary.BigEndian.Uint32(hdr) == 0x377F0682 {
+		order = binary.LittleEndian
+	}
+	var s0, s1 uint32
+	for i := 0; i < 24; i += 8 {
+		s0 += order.Uint32(hdr[i:]) + s1
+		s1 += order.Uint32(hdr[i+4:]) + s0
+	}
+	binary.BigEndian.PutUint32(hdr[24:28], s0)
+	binary.BigEndian.PutUint32(hdr[28:32], s1)
+}
+
+func TestDecryptWALRejectsInvalidPageSize(t *testing.T) {
+	_, key, _, walBytes := loadKnownVector(t)
+	orig := bytes.Clone(walBytes)
+	setWALHeaderChecksum(walBytes)
+	if !bytes.Equal(walBytes[24:32], orig[24:32]) {
+		t.Fatal("WAL header checksum helper disagrees with vector")
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ps := range []uint32{16, 8192} {
+		tampered := bytes.Clone(walBytes)
+		binary.BigEndian.PutUint32(tampered[8:12], ps)
+		setWALHeaderChecksum(tampered)
+		dir := t.TempDir()
+		src := filepath.Join(dir, "enc.db-wal")
+		if err := os.WriteFile(src, tampered, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := decryptWAL(src, filepath.Join(dir, "plain.db-wal"), block); err == nil {
+			t.Fatalf("page size %d accepted", ps)
+		}
 	}
 }
 
