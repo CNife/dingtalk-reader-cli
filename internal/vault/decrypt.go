@@ -95,7 +95,7 @@ func walChecksum(data []byte, order binary.ByteOrder, s0, s1 uint32) (uint32, ui
 	return s0, s1
 }
 
-func validWALPageSize(ps int) bool {
+func validPageSize(ps int) bool {
 	switch ps {
 	case 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536:
 		return true
@@ -103,7 +103,30 @@ func validWALPageSize(ps int) bool {
 	return false
 }
 
-func decryptWAL(src, dst string, block cipher.Block) (int, error) {
+func sqlitePageSize(path string) (int, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	hdr := make([]byte, 18)
+	if _, err := io.ReadFull(f, hdr); err != nil {
+		return 0, err
+	}
+	if string(hdr[:16]) != "SQLite format 3\x00" {
+		return 0, errors.New("解密后的数据库头部无效")
+	}
+	ps := int(binary.BigEndian.Uint16(hdr[16:18]))
+	if ps == 1 {
+		ps = 65536
+	}
+	if !validPageSize(ps) {
+		return 0, errors.New("无法识别的数据库页大小")
+	}
+	return ps, nil
+}
+
+func decryptWAL(src, dst string, block cipher.Block, expectedPageSize int) (int, error) {
 	in, err := os.Open(src)
 	if err != nil {
 		return 0, err
@@ -127,7 +150,7 @@ func decryptWAL(src, dst string, block cipher.Block) (int, error) {
 	if ps == 1 {
 		ps = 65536
 	}
-	if !validWALPageSize(ps) || ps != pageSize {
+	if !validPageSize(ps) || ps != expectedPageSize {
 		return 0, errors.New("无法识别的 WAL 页大小")
 	}
 	s0, s1 := walChecksum(hdr[:24], order, 0, 0)
@@ -263,15 +286,20 @@ func buildSnapshot(accountDir, uid, outDir string) (*buildResult, error) {
 		} else {
 			lastErr = nil
 			frames = 0
-			st, werr := os.Stat(src + "-wal")
-			switch {
-			case werr != nil && !os.IsNotExist(werr):
-				lastErr = errWALIO
-			case werr == nil && st.Size() > 0 && st.Size() < walHeaderSize:
-				lastErr = errWALIO
-			case werr == nil && st.Size() >= walHeaderSize:
-				if frames, werr = decryptWAL(src+"-wal", out+"-wal", block); werr != nil {
+			dbPageSize, perr := sqlitePageSize(out)
+			if perr != nil {
+				lastErr = errDecryptIO
+			} else {
+				st, werr := os.Stat(src + "-wal")
+				switch {
+				case werr != nil && !os.IsNotExist(werr):
 					lastErr = errWALIO
+				case werr == nil && st.Size() > 0 && st.Size() < walHeaderSize:
+					lastErr = errWALIO
+				case werr == nil && st.Size() >= walHeaderSize:
+					if frames, werr = decryptWAL(src+"-wal", out+"-wal", block, dbPageSize); werr != nil {
+						lastErr = errWALIO
+					}
 				}
 			}
 		}

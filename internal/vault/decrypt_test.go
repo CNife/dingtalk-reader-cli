@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -122,7 +123,7 @@ func TestKnownVectorDecryptAndReplay(t *testing.T) {
 	if err := os.WriteFile(walSrc, walBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	frames, err := decryptWAL(walSrc, dst+"-wal", block)
+	frames, err := decryptWAL(walSrc, dst+"-wal", block, 4096)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +154,7 @@ func TestKnownVectorRejectsTamperedFrame(t *testing.T) {
 	if err := os.WriteFile(walSrc, tampered, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	frames, err := decryptWAL(walSrc, dst+"-wal", block)
+	frames, err := decryptWAL(walSrc, dst+"-wal", block, 4096)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,9 +230,86 @@ func TestDecryptWALRejectsInvalidPageSize(t *testing.T) {
 		if err := os.WriteFile(src, tampered, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := decryptWAL(src, filepath.Join(dir, "plain.db-wal"), block); err == nil {
+		if _, err := decryptWAL(src, filepath.Join(dir, "plain.db-wal"), block, 4096); err == nil {
 			t.Fatalf("page size %d accepted", ps)
 		}
+	}
+}
+
+func TestDecryptWALBindsToMainDBPageSize(t *testing.T) {
+	_, key, dbBytes, walBytes := loadKnownVector(t)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	src := filepath.Join(dir, "enc.db")
+	dst := filepath.Join(dir, "plain.db")
+	if err := os.WriteFile(src, dbBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := decryptPages(src, dst, block); err != nil {
+		t.Fatal(err)
+	}
+	if ps, err := sqlitePageSize(dst); err != nil || ps != 4096 {
+		t.Fatalf("page size = %d, %v; want 4096", ps, err)
+	}
+	setWALHeaderChecksum(walBytes)
+	walSrc := filepath.Join(dir, "enc.db-wal")
+	if err := os.WriteFile(walSrc, walBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if frames, err := decryptWAL(walSrc, filepath.Join(dir, "ok.db-wal"), block, 4096); err != nil || frames != 1 {
+		t.Fatalf("matching page size frames = %d, err = %v", frames, err)
+	}
+
+	plain, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copyPlain := bytes.Clone(plain)
+	binary.BigEndian.PutUint16(copyPlain[16:18], 8192)
+	if err := os.WriteFile(dst, copyPlain, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ps, err := sqlitePageSize(dst); err != nil || ps != 8192 {
+		t.Fatalf("page size = %d, %v; want 8192", ps, err)
+	}
+	if frames, err := decryptWAL(walSrc, filepath.Join(dir, "mismatch.db-wal"), block, 8192); err == nil {
+		t.Fatalf("WAL page size 4096 accepted for main DB page size 8192 (frames = %d)", frames)
+	}
+}
+
+func TestSQLitePageSizeFromHeader(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		raw  uint16
+		want int
+	}{
+		{512, 512},
+		{8192, 8192},
+		{1, 65536},
+	} {
+		path := filepath.Join(dir, fmt.Sprintf("page_%d.db", tc.raw))
+		hdr := make([]byte, 100)
+		copy(hdr, "SQLite format 3\x00")
+		binary.BigEndian.PutUint16(hdr[16:18], tc.raw)
+		if err := os.WriteFile(path, hdr, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := sqlitePageSize(path); err != nil || got != tc.want {
+			t.Fatalf("raw %d: page size = %d, %v; want %d", tc.raw, got, err, tc.want)
+		}
+	}
+	path := filepath.Join(dir, "invalid.db")
+	hdr := make([]byte, 100)
+	copy(hdr, "SQLite format 3\x00")
+	binary.BigEndian.PutUint16(hdr[16:18], 3000)
+	if err := os.WriteFile(path, hdr, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sqlitePageSize(path); err == nil {
+		t.Fatal("invalid page size accepted")
 	}
 }
 

@@ -120,7 +120,7 @@ func buildPlain(t *testing.T, path string, withWAL bool, myUID string) ([]byte, 
 	} {
 		execSQL(t, db, q)
 	}
-	now := time.Now().UnixMilli()
+	now := time.Date(time.Now().Year(), time.Now().Month(), time.Now().Day(), 10, 0, 0, 0, time.Local).UnixMilli()
 	for _, u := range []struct {
 		uid, nick, real string
 		userType        int

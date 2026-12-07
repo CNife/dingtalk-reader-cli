@@ -56,7 +56,7 @@ func buildFixture(t *testing.T) fixture {
 	botSingle := myUID + ":" + bot
 	group := "g1"
 	plain := "g2"
-	base := time.Now().Add(-3 * time.Hour).Truncate(time.Second)
+	base := time.Date(time.Now().Year(), time.Now().Month(), time.Now().Day(), 10, 0, 0, 0, time.Local)
 	ms := func(offset int64) int64 { return base.UnixMilli() + offset*1000 }
 
 	for _, u := range []struct {
