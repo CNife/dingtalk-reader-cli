@@ -3,6 +3,7 @@ package vault
 import (
 	"bytes"
 	"crypto/aes"
+	"crypto/cipher"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -236,47 +237,193 @@ func TestDecryptWALRejectsInvalidPageSize(t *testing.T) {
 	}
 }
 
-func TestDecryptWALBindsToMainDBPageSize(t *testing.T) {
-	_, key, dbBytes, walBytes := loadKnownVector(t)
-	block, err := aes.NewCipher(key)
+func ecbEncrypt(b cipher.Block, data []byte) {
+	for i := 0; i+aes.BlockSize <= len(data); i += aes.BlockSize {
+		b.Encrypt(data[i:i+aes.BlockSize], data[i:i+aes.BlockSize])
+	}
+}
+
+func encryptedAccount(t *testing.T, pageSize int) (string, string, int) {
+	t.Helper()
+	uid := "123456789"
+	accountDir := filepath.Join(t.TempDir(), uid+"_v2")
+	dbDir := filepath.Join(accountDir, "DBFiles")
+	if err := os.MkdirAll(dbDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(dbDir, "dingtalk.db")
+	db, err := sqlitex.Open(dbPath, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir := t.TempDir()
-	src := filepath.Join(dir, "enc.db")
-	dst := filepath.Join(dir, "plain.db")
-	if err := os.WriteFile(src, dbBytes, 0o600); err != nil {
+	db.SetMaxOpenConns(1)
+	for _, stmt := range []string{
+		fmt.Sprintf("PRAGMA page_size = %d", pageSize),
+		"PRAGMA journal_mode = WAL",
+		`CREATE TABLE tbconversation(cid TEXT)`,
+		`CREATE TABLE tbmsg_000(mid INTEGER PRIMARY KEY)`,
+		`INSERT INTO tbconversation VALUES('c1')`,
+		`INSERT INTO tbmsg_000 VALUES(1)`,
+		`INSERT INTO tbmsg_000 VALUES(999)`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+	}
+	var gotPageSize int
+	if err := db.QueryRow("PRAGMA page_size").Scan(&gotPageSize); err != nil {
+		db.Close()
 		t.Fatal(err)
 	}
-	if err := decryptPages(src, dst, block); err != nil {
+	dbBytes, err := os.ReadFile(dbPath)
+	if err != nil {
+		db.Close()
 		t.Fatal(err)
 	}
-	if ps, err := sqlitePageSize(dst); err != nil || ps != 4096 {
-		t.Fatalf("page size = %d, %v; want 4096", ps, err)
-	}
-	setWALHeaderChecksum(walBytes)
-	walSrc := filepath.Join(dir, "enc.db-wal")
-	if err := os.WriteFile(walSrc, walBytes, 0o600); err != nil {
+	walBytes, err := os.ReadFile(dbPath + "-wal")
+	db.Close()
+	if err != nil {
 		t.Fatal(err)
 	}
-	if frames, err := decryptWAL(walSrc, filepath.Join(dir, "ok.db-wal"), block, 4096); err != nil || frames != 1 {
-		t.Fatalf("matching page size frames = %d, err = %v", frames, err)
+	if gotPageSize != pageSize {
+		t.Fatalf("page size = %d, want %d", gotPageSize, pageSize)
+	}
+	frames := (len(walBytes) - walHeaderSize) / (walFrameHdrSize + pageSize)
+	if frames == 0 {
+		t.Fatal("fixture WAL has no frames")
+	}
+	block, err := aes.NewCipher(deriveKeyV2(uid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecbEncrypt(block, dbBytes)
+	if err := os.WriteFile(dbPath, dbBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	walBytes = encryptWALPages(walBytes, pageSize, block)
+	if err := os.WriteFile(dbPath+"-wal", walBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return accountDir, uid, frames
+}
+
+func encryptWALPages(wal []byte, pageSize int, block cipher.Block) []byte {
+	out := bytes.Clone(wal)
+	var order binary.ByteOrder = binary.BigEndian
+	if binary.BigEndian.Uint32(out) == 0x377F0682 {
+		order = binary.LittleEndian
+	}
+	s0 := binary.BigEndian.Uint32(out[24:28])
+	s1 := binary.BigEndian.Uint32(out[28:32])
+	for off := walHeaderSize; off+walFrameHdrSize+pageSize <= len(out); off += walFrameHdrSize + pageSize {
+		fh := out[off : off+walFrameHdrSize]
+		page := out[off+walFrameHdrSize : off+walFrameHdrSize+pageSize]
+		ecbEncrypt(block, page)
+		s0, s1 = walChecksum(fh[:8], order, s0, s1)
+		s0, s1 = walChecksum(page, order, s0, s1)
+		binary.BigEndian.PutUint32(fh[16:20], s0)
+		binary.BigEndian.PutUint32(fh[20:24], s1)
+	}
+	return out
+}
+
+func TestBuildSnapshotBindsWALToMainDBPageSize(t *testing.T) {
+	for _, pageSize := range []int{4096, 8192} {
+		t.Run(fmt.Sprintf("matching_%d", pageSize), func(t *testing.T) {
+			accountDir, uid, frames := encryptedAccount(t, pageSize)
+			res, err := buildSnapshot(accountDir, uid, t.TempDir())
+			if err != nil {
+				t.Fatalf("matching %d-byte page sizes rejected: %v", pageSize, err)
+			}
+			if res.walFrames != frames {
+				t.Fatalf("replayed frames = %d, want %d", res.walFrames, frames)
+			}
+			db, err := sqlitex.Open(res.path, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var mids int
+			if err := db.QueryRow(`SELECT count(*) FROM tbmsg_000 WHERE mid IN (1, 999)`).Scan(&mids); err != nil {
+				db.Close()
+				t.Fatal(err)
+			}
+			db.Close()
+			if mids != 2 {
+				t.Fatalf("snapshot rows = %d, want 2 (WAL replay missing)", mids)
+			}
+		})
 	}
 
-	plain, err := os.ReadFile(dst)
+	t.Run("mismatch", func(t *testing.T) {
+		accountDir, uid, _ := encryptedAccount(t, 8192)
+		walPath := filepath.Join(accountDir, "DBFiles", "dingtalk.db-wal")
+		tampered, err := os.ReadFile(walPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		binary.BigEndian.PutUint32(tampered[8:12], 4096)
+		if err := os.WriteFile(walPath, tampered, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		badDir := t.TempDir()
+		if _, err := buildSnapshot(accountDir, uid, badDir); err == nil {
+			t.Fatal("WAL page size 4096 accepted for main DB page size 8192")
+		}
+		entries, err := os.ReadDir(badDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("rejected snapshot published %d files", len(entries))
+		}
+	})
+}
+
+func TestDecryptPagesSmallAndNonBlockMultiple(t *testing.T) {
+	block, err := aes.NewCipher([]byte("0123456789abcdef"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	copyPlain := bytes.Clone(plain)
-	binary.BigEndian.PutUint16(copyPlain[16:18], 8192)
-	if err := os.WriteFile(dst, copyPlain, 0o600); err != nil {
+	cases := map[string]int{
+		"nine_512_pages": 9 * 512,
+		"two_512_pages":  2 * 512,
+		"one_page_size":  512,
+	}
+	for name, size := range cases {
+		t.Run(name, func(t *testing.T) {
+			plain := make([]byte, size)
+			for i := range plain {
+				plain[i] = byte(i*7 + 3)
+			}
+			cipherText := bytes.Clone(plain)
+			ecbEncrypt(block, cipherText)
+			dir := t.TempDir()
+			src := filepath.Join(dir, "enc.db")
+			dst := filepath.Join(dir, "plain.db")
+			if err := os.WriteFile(src, cipherText, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := decryptPages(src, dst, block); err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(dst)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, plain) {
+				t.Fatalf("%d-byte database not fully decrypted", size)
+			}
+		})
+	}
+
+	dir := t.TempDir()
+	src := filepath.Join(dir, "truncated.db")
+	if err := os.WriteFile(src, bytes.Repeat([]byte{0xAA}, 100), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if ps, err := sqlitePageSize(dst); err != nil || ps != 8192 {
-		t.Fatalf("page size = %d, %v; want 8192", ps, err)
-	}
-	if frames, err := decryptWAL(walSrc, filepath.Join(dir, "mismatch.db-wal"), block, 8192); err == nil {
-		t.Fatalf("WAL page size 4096 accepted for main DB page size 8192 (frames = %d)", frames)
+	if err := decryptPages(src, filepath.Join(dir, "out.db"), block); err == nil {
+		t.Fatal("truncated database tail accepted")
 	}
 }
 

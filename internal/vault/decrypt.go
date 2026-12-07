@@ -17,7 +17,6 @@ import (
 )
 
 const (
-	pageSize        = 4096
 	walHeaderSize   = 32
 	walFrameHdrSize = 24
 )
@@ -60,25 +59,32 @@ func decryptPages(src, dst string, block cipher.Block) error {
 	}
 	w := bufio.NewWriterSize(out, 1<<20)
 	r := bufio.NewReaderSize(in, 1<<20)
-	page := make([]byte, pageSize)
+	buf := make([]byte, 16*4096)
+	carry := 0
 	for {
-		n, err := io.ReadFull(r, page)
-		if n == pageSize {
-			ecbDecrypt(block, page)
-		}
-		if n > 0 {
-			if _, werr := w.Write(page[:n]); werr != nil {
+		n, err := r.Read(buf[carry:])
+		total := carry + n
+		full := total - total%aes.BlockSize
+		ecbDecrypt(block, buf[:full])
+		if full > 0 {
+			if _, werr := w.Write(buf[:full]); werr != nil {
 				out.Close()
 				return werr
 			}
 		}
-		if err == io.EOF || err == io.ErrUnexpectedEOF {
+		carry = total - full
+		copy(buf, buf[full:total])
+		if err == io.EOF {
 			break
 		}
 		if err != nil {
 			out.Close()
 			return err
 		}
+	}
+	if carry != 0 {
+		out.Close()
+		return errors.New("解密后的数据库长度无效")
 	}
 	if err := w.Flush(); err != nil {
 		out.Close()
