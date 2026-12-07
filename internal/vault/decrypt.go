@@ -259,7 +259,9 @@ func buildSnapshot(accountDir, uid, outDir string) (*buildResult, error) {
 			switch {
 			case werr != nil && !os.IsNotExist(werr):
 				lastErr = errWALIO
-			case werr == nil && st.Size() > walHeaderSize:
+			case werr == nil && st.Size() > 0 && st.Size() < walHeaderSize:
+				lastErr = errWALIO
+			case werr == nil && st.Size() >= walHeaderSize:
 				if frames, werr = decryptWAL(src+"-wal", out+"-wal", block); werr != nil {
 					lastErr = errWALIO
 				}

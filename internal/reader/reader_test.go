@@ -269,6 +269,31 @@ func TestMessages(t *testing.T) {
 	}
 }
 
+func TestNonPositiveDateBounds(t *testing.T) {
+	f := buildFixture(t)
+	r := openFixture(t, f)
+	for _, q := range []Query{
+		{To: "1969-12-31", Limit: 50},
+		{Date: "1969-12-31", Limit: 50},
+		{From: "1969-12-31", To: "1969-12-31", Limit: 50},
+	} {
+		if total, _, err := r.Messages(f.cids["single"], q); err != nil || total != 0 {
+			t.Fatalf("messages %+v total=%d err=%v", q, total, err)
+		}
+		if total, _, err := r.Search("测试", q); err != nil || total != 0 {
+			t.Fatalf("search %+v total=%d err=%v", q, total, err)
+		}
+	}
+	from, _, hasFrom, _, err := parseRange(Query{From: "1969-12-31"})
+	if err != nil || !hasFrom || from >= 0 {
+		t.Fatalf("negative lower bound = %d,%v,%v", from, hasFrom, err)
+	}
+	_, to, _, hasTo, err := parseRange(Query{To: "1969-12-31"})
+	if err != nil || !hasTo || to > 0 {
+		t.Fatalf("negative upper bound = %d,%v,%v", to, hasTo, err)
+	}
+}
+
 func TestMessageTypes(t *testing.T) {
 	f := buildFixture(t)
 	r := openFixture(t, f)

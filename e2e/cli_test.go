@@ -735,6 +735,28 @@ func TestCLIWALChecksum(t *testing.T) {
 	}
 }
 
+func TestCLITruncatedWALHeader(t *testing.T) {
+	home := t.TempDir()
+	acct := createV3(t, home)
+	wal := filepath.Join(acct, "DBFiles", "dingtalk.db-wal")
+	b, err := os.ReadFile(wal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b) <= 32 {
+		t.Fatalf("wal too short: %d", len(b))
+	}
+	if err := os.WriteFile(wal, b[:16], 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dataDir := filepath.Join(t.TempDir(), "data")
+	_, stderr, code := runCLI(t, home, "sync", "--data", dataDir)
+	if code == 0 {
+		t.Fatalf("truncated WAL header accepted: %s", stderr)
+	}
+}
+
 func TestCLIPrivateDataDir(t *testing.T) {
 	home := t.TempDir()
 	createV3(t, home)

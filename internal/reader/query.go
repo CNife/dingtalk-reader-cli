@@ -63,7 +63,7 @@ func (r *Reader) Messages(cid string, q Query) (int, []Message, error) {
 		return 0, nil, fmt.Errorf("%w：%v", ErrInvalidQuery, err)
 	}
 	table := r.cidTable[cid]
-	from, to, err := parseRange(q)
+	from, to, hasFrom, hasTo, err := parseRange(q)
 	if err != nil {
 		return 0, nil, fmt.Errorf("%w：%v", ErrInvalidQuery, err)
 	}
@@ -72,11 +72,11 @@ func (r *Reader) Messages(cid string, q Query) (int, []Message, error) {
 	}
 	where := `WHERE cid = ? AND recallStatus = 0`
 	args := []any{cid}
-	if from > 0 {
+	if hasFrom {
 		where += ` AND createdAt >= ?`
 		args = append(args, from)
 	}
-	if to > 0 {
+	if hasTo {
 		where += ` AND createdAt < ?`
 		args = append(args, to)
 	}
@@ -135,7 +135,7 @@ func (r *Reader) Search(keyword string, q Query) (int, []Message, error) {
 	if err := validateQuery(q); err != nil {
 		return 0, nil, fmt.Errorf("%w：%v", ErrInvalidQuery, err)
 	}
-	from, to, err := parseRange(q)
+	from, to, hasFrom, hasTo, err := parseRange(q)
 	if err != nil {
 		return 0, nil, fmt.Errorf("%w：%v", ErrInvalidQuery, err)
 	}
@@ -152,11 +152,11 @@ func (r *Reader) Search(keyword string, q Query) (int, []Message, error) {
 	}
 	conds := []string{"recallStatus = 0"}
 	args := []any{}
-	if from > 0 {
+	if hasFrom {
 		conds = append(conds, "createdAt >= ?")
 		args = append(args, from)
 	}
-	if to > 0 {
+	if hasTo {
 		conds = append(conds, "createdAt < ?")
 		args = append(args, to)
 	}
