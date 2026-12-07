@@ -207,14 +207,13 @@ func TestPointerBindsSnapshotAndUID(t *testing.T) {
 	if err := v.publish(snap, "123456789"); err != nil {
 		t.Fatal(err)
 	}
-	if got := v.SnapshotPath(); got != snap {
-		t.Fatalf("SnapshotPath = %q, want %q", got, snap)
+	if path, uid, err := v.Current(); err != nil || path != snap || uid != "123456789" {
+		t.Fatalf("Current = %q, %q, %v; want %q, 123456789", path, uid, err, snap)
 	}
-	if got := v.SnapshotUID(); got != "123456789" {
-		t.Fatalf("SnapshotUID = %q, want 123456789", got)
+	if err := os.Remove(snap); err != nil {
+		t.Fatal(err)
 	}
-	v.uid = ""
-	if got := v.UID(); got != "123456789" {
-		t.Fatalf("UID = %q, want pointer UID", got)
+	if _, _, err := v.Current(); err == nil {
+		t.Fatal("Current succeeded after snapshot removal")
 	}
 }

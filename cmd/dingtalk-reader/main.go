@@ -164,6 +164,8 @@ func newFlagSet(name string, g *globals) *flag.FlagSet {
 	return fs
 }
 
+var errVersion = errors.New("version")
+
 func parseFlags(fs *flag.FlagSet, args []string) ([]string, error) {
 	var flagArgs, positional []string
 	for i := 0; i < len(args); i++ {
@@ -175,6 +177,9 @@ func parseFlags(fs *flag.FlagSet, args []string) ([]string, error) {
 		if !strings.HasPrefix(a, "-") || a == "-" {
 			positional = append(positional, a)
 			continue
+		}
+		if a == "-version" || a == "--version" {
+			return nil, errVersion
 		}
 		flagArgs = append(flagArgs, a)
 		name := strings.TrimLeft(a, "-")
@@ -460,20 +465,27 @@ func openReader(g *globals, v *vault.Vault, refresh bool) (*reader.Reader, int) 
 			return nil, fail(err)
 		}
 	}
-	path := v.SnapshotPath()
-	if path == "" {
-		fmt.Fprintln(os.Stderr, "错误:", errNoSnapshot)
-		return nil, exitNoSnapshot
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		path, uid, err := v.Current()
+		if err != nil {
+			if os.IsNotExist(err) && attempt == 0 {
+				fmt.Fprintln(os.Stderr, "错误:", errNoSnapshot)
+				return nil, exitNoSnapshot
+			}
+			lastErr = err
+			continue
+		}
+		if explicit := v.ExplicitUID(); explicit != "" && explicit != uid {
+			return nil, fail(errors.New("指定的 UID 与现有快照不一致，请先运行 sync"))
+		}
+		r, err := reader.Open(path, uid)
+		if err == nil {
+			return r, exitOK
+		}
+		lastErr = err
 	}
-	uid := v.SnapshotUID()
-	if u := v.UID(); u != uid {
-		return nil, fail(errors.New("指定的 UID 与现有快照不一致，请先运行 sync"))
-	}
-	r, err := reader.Open(path, uid)
-	if err != nil {
-		return nil, fail(err)
-	}
-	return r, exitOK
+	return nil, fail(lastErr)
 }
 
 func messageLine(m reader.Message, withConv bool) string {
@@ -555,6 +567,10 @@ func parameterError(err error) int {
 func usageError(err error) int {
 	if errors.Is(err, flag.ErrHelp) {
 		fmt.Print(usageText)
+		return exitOK
+	}
+	if errors.Is(err, errVersion) {
+		fmt.Println(version)
 		return exitOK
 	}
 	fmt.Fprintln(os.Stderr, "错误:", err)

@@ -818,6 +818,18 @@ func TestCLIOptionParsing(t *testing.T) {
 		t.Fatalf("option --help exit=%d out=%s", code, stdout)
 	}
 
+	for _, args := range [][]string{
+		{"conversations", "--data", dataDir, "--version"},
+		{"sync", "--data", dataDir, "--version"},
+		{"messages", "g1", "--data", dataDir, "--version"},
+		{"search", "q", "--data", dataDir, "--version"},
+	} {
+		stdout, stderr, code := runCLI(t, home, args...)
+		if code != 0 || strings.TrimSpace(stdout) != "0.1.0" {
+			t.Fatalf("%v exit=%d out=%q stderr=%s", args, code, stdout, stderr)
+		}
+	}
+
 	_, stderr, code := runCLI(t, home, "messages", "g1", "--data", dataDir, "--uid", "11111111")
 	if code != 1 || !strings.Contains(stderr, "UID") {
 		t.Fatalf("mismatched uid exit=%d stderr=%s", code, stderr)

@@ -182,11 +182,8 @@ func (v *Vault) readPointer() (pointer, error) {
 	return p, nil
 }
 
-func (v *Vault) UID() string {
-	if v.uid != "" {
-		return v.uid
-	}
-	return v.SnapshotUID()
+func (v *Vault) ExplicitUID() string {
+	return v.uid
 }
 
 func (v *Vault) SnapshotUID() string {
@@ -195,6 +192,18 @@ func (v *Vault) SnapshotUID() string {
 		return ""
 	}
 	return p.UID
+}
+
+func (v *Vault) Current() (string, string, error) {
+	p, err := v.readPointer()
+	if err != nil {
+		return "", "", err
+	}
+	path := filepath.Join(v.dataDir, "decrypted", p.Snapshot)
+	if _, err := os.Stat(path); err != nil {
+		return "", "", err
+	}
+	return path, p.UID, nil
 }
 
 func (v *Vault) statePath() string {
@@ -238,18 +247,6 @@ func (v *Vault) saveState() error {
 	return os.Rename(tmp, v.statePath())
 }
 
-func (v *Vault) SnapshotPath() string {
-	p, err := v.readPointer()
-	if err != nil {
-		return ""
-	}
-	path := filepath.Join(v.dataDir, "decrypted", p.Snapshot)
-	if _, err := os.Stat(path); err != nil {
-		return ""
-	}
-	return path
-}
-
 func (v *Vault) publish(path, uid string) error {
 	b, err := json.Marshal(pointer{Snapshot: filepath.Base(path), UID: uid})
 	if err != nil {
@@ -263,7 +260,10 @@ func (v *Vault) publish(path, uid string) error {
 }
 
 func (v *Vault) cleanup() {
-	cur := filepath.Base(v.SnapshotPath())
+	cur := ""
+	if p, err := v.readPointer(); err == nil {
+		cur = p.Snapshot
+	}
 	files, _ := filepath.Glob(filepath.Join(v.dataDir, "decrypted", "dingtalk_*.db*"))
 	for _, f := range files {
 		if strings.HasPrefix(filepath.Base(f), cur) {
@@ -332,8 +332,8 @@ func (v *Vault) Sync(force bool) (*SyncResult, error) {
 		return nil, errNoSource
 	}
 	v.uid = uid
-	cur := v.SnapshotPath()
-	if !force && cur != "" && v.state.Fingerprint == fp && filepath.Base(cur) == v.state.Snapshot && v.SnapshotUID() == uid {
+	curPath, curUID, curErr := v.Current()
+	if !force && curErr == nil && v.state.Fingerprint == fp && curUID == uid && filepath.Base(curPath) == v.state.Snapshot {
 		v.uid = uid
 		v.state.SyncedAt = time.Now().UnixMilli()
 		if err := v.saveState(); err != nil {
