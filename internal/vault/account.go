@@ -334,7 +334,7 @@ func (v *Vault) resolve() (string, string, error) {
 		}
 		preferred := v.uid
 		if preferred == "" {
-			preferred = v.state.UID
+			preferred = v.SnapshotUID()
 		}
 		dir = accts[0].dir
 		if preferred != "" && !checkKey(dir, preferred) {
@@ -352,7 +352,7 @@ func (v *Vault) resolve() (string, string, error) {
 	}
 	uid := v.uid
 	if uid == "" {
-		uid = v.state.UID
+		uid = v.SnapshotUID()
 	}
 	if uid != "" && checkKey(dir, uid) {
 		return dir, uid, nil

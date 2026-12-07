@@ -142,11 +142,19 @@ func decryptWAL(src, dst string, block cipher.Block) (int, error) {
 	outS0, outS1 := s0, s1
 	for {
 		if _, err := io.ReadFull(r, fh); err != nil {
-			break
+			if err == io.EOF || err == io.ErrUnexpectedEOF {
+				break
+			}
+			out.Close()
+			return 0, err
 		}
 		if _, err := io.ReadFull(r, page); err != nil {
-			slog.Debug("忽略复制时写了一半的 WAL 帧")
-			break
+			if err == io.EOF || err == io.ErrUnexpectedEOF {
+				slog.Debug("忽略复制时写了一半的 WAL 帧")
+				break
+			}
+			out.Close()
+			return 0, err
 		}
 		copy(raw, page)
 		origS0, origS1 = walChecksum(fh[:8], order, origS0, origS1)
@@ -247,8 +255,12 @@ func buildSnapshot(accountDir, uid, outDir string) (*buildResult, error) {
 		} else {
 			lastErr = nil
 			frames = 0
-			if st, err := os.Stat(src + "-wal"); err == nil && st.Size() > walHeaderSize {
-				if frames, err = decryptWAL(src+"-wal", out+"-wal", block); err != nil {
+			st, werr := os.Stat(src + "-wal")
+			switch {
+			case werr != nil && !os.IsNotExist(werr):
+				lastErr = errWALIO
+			case werr == nil && st.Size() > walHeaderSize:
+				if frames, werr = decryptWAL(src+"-wal", out+"-wal", block); werr != nil {
 					lastErr = errWALIO
 				}
 			}

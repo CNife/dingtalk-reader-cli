@@ -61,12 +61,12 @@ func main() {
 }
 
 func run(args []string) int {
-	for _, a := range args {
-		switch a {
-		case "-h", "--help":
+	if special, ok := leadingSpecial(args); ok {
+		switch special {
+		case "help":
 			fmt.Print(usageText)
 			return exitOK
-		case "-version", "--version":
+		case "version":
 			fmt.Println(version)
 			return exitOK
 		}
@@ -101,6 +101,29 @@ var valueFlags = map[string]bool{
 	"data": true, "dingtalk-dir": true, "uid": true, "format": true,
 	"keyword": true, "type": true, "limit": true, "offset": true,
 	"date": true, "from": true, "to": true, "cid": true,
+}
+
+func leadingSpecial(args []string) (string, bool) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" || !strings.HasPrefix(a, "-") || a == "-" {
+			return "", false
+		}
+		switch a {
+		case "-h", "--help":
+			return "help", true
+		case "-version", "--version":
+			return "version", true
+		}
+		name := strings.TrimLeft(a, "-")
+		if strings.ContainsRune(name, '=') {
+			continue
+		}
+		if valueFlags[name] {
+			i++
+		}
+	}
+	return "", false
 }
 
 func splitCommand(args []string) (string, []string) {
@@ -442,7 +465,11 @@ func openReader(g *globals, v *vault.Vault, refresh bool) (*reader.Reader, int) 
 		fmt.Fprintln(os.Stderr, "错误:", errNoSnapshot)
 		return nil, exitNoSnapshot
 	}
-	r, err := reader.Open(path, v.UID())
+	uid := v.SnapshotUID()
+	if u := v.UID(); u != uid {
+		return nil, fail(errors.New("指定的 UID 与现有快照不一致，请先运行 sync"))
+	}
+	r, err := reader.Open(path, uid)
 	if err != nil {
 		return nil, fail(err)
 	}

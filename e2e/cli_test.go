@@ -795,6 +795,35 @@ func TestCLIKnownVector(t *testing.T) {
 	}
 }
 
+func TestCLIOptionParsing(t *testing.T) {
+	home := t.TempDir()
+	createV2(t, home)
+	dataDir := filepath.Join(t.TempDir(), "data")
+	if _, stderr, code := runCLI(t, home, "sync", "--data", dataDir); code != 0 {
+		t.Fatalf("sync exit=%d stderr=%s", code, stderr)
+	}
+
+	for _, literal := range []string{"--help", "--version"} {
+		stdout, stderr, code := runCLI(t, home, "search", "--data", dataDir, "--", literal)
+		var found struct {
+			Total int `json:"total"`
+		}
+		if code != 0 || json.Unmarshal([]byte(stdout), &found) != nil || found.Total != 0 {
+			t.Fatalf("search -- %s exit=%d out=%s stderr=%s", literal, code, stdout, stderr)
+		}
+	}
+
+	stdout, _, code := runCLI(t, home, "conversations", "--data", dataDir, "--help")
+	if code != 0 || !strings.Contains(stdout, "用法:") {
+		t.Fatalf("option --help exit=%d out=%s", code, stdout)
+	}
+
+	_, stderr, code := runCLI(t, home, "messages", "g1", "--data", dataDir, "--uid", "11111111")
+	if code != 1 || !strings.Contains(stderr, "UID") {
+		t.Fatalf("mismatched uid exit=%d stderr=%s", code, stderr)
+	}
+}
+
 func TestCLIUsage(t *testing.T) {
 	home := t.TempDir()
 	dataDir := filepath.Join(t.TempDir(), "data")

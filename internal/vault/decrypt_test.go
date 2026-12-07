@@ -193,3 +193,28 @@ func assertVectorRows(t *testing.T, path string, wantWAL bool) {
 		t.Fatalf("rows = %v, want only the base row", ids)
 	}
 }
+
+func TestPointerBindsSnapshotAndUID(t *testing.T) {
+	dir := t.TempDir()
+	v := &Vault{dataDir: dir}
+	if err := ensurePrivateDir(filepath.Join(dir, "decrypted")); err != nil {
+		t.Fatal(err)
+	}
+	snap := filepath.Join(dir, "decrypted", "dingtalk_1.db")
+	if err := os.WriteFile(snap, []byte("snapshot"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.publish(snap, "123456789"); err != nil {
+		t.Fatal(err)
+	}
+	if got := v.SnapshotPath(); got != snap {
+		t.Fatalf("SnapshotPath = %q, want %q", got, snap)
+	}
+	if got := v.SnapshotUID(); got != "123456789" {
+		t.Fatalf("SnapshotUID = %q, want 123456789", got)
+	}
+	v.uid = ""
+	if got := v.UID(); got != "123456789" {
+		t.Fatalf("UID = %q, want pointer UID", got)
+	}
+}

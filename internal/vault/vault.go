@@ -41,7 +41,6 @@ type Vault struct {
 
 type state struct {
 	Fingerprint   string `json:"fingerprint,omitempty"`
-	UID           string `json:"uid,omitempty"`
 	Snapshot      string `json:"snapshot,omitempty"`
 	LatestMS      int64  `json:"latest_message_ms,omitempty"`
 	Conversations int    `json:"conversations,omitempty"`
@@ -161,11 +160,41 @@ func Open(o Options) (*Vault, error) {
 	return v, nil
 }
 
+type pointer struct {
+	Snapshot string `json:"snapshot"`
+	UID      string `json:"uid"`
+}
+
+func (v *Vault) readPointer() (pointer, error) {
+	var p pointer
+	b, err := os.ReadFile(v.pointerPath())
+	if err != nil {
+		return pointer{}, err
+	}
+	if err := json.Unmarshal(b, &p); err != nil {
+		return pointer{}, err
+	}
+	p.Snapshot = filepath.Base(strings.TrimSpace(p.Snapshot))
+	p.UID = strings.TrimSpace(p.UID)
+	if p.Snapshot == "" || p.Snapshot == "." || p.Snapshot == string(filepath.Separator) {
+		return pointer{}, errors.New("快照指针无效")
+	}
+	return p, nil
+}
+
 func (v *Vault) UID() string {
 	if v.uid != "" {
 		return v.uid
 	}
-	return v.state.UID
+	return v.SnapshotUID()
+}
+
+func (v *Vault) SnapshotUID() string {
+	p, err := v.readPointer()
+	if err != nil {
+		return ""
+	}
+	return p.UID
 }
 
 func (v *Vault) statePath() string {
@@ -210,24 +239,24 @@ func (v *Vault) saveState() error {
 }
 
 func (v *Vault) SnapshotPath() string {
-	b, err := os.ReadFile(v.pointerPath())
+	p, err := v.readPointer()
 	if err != nil {
 		return ""
 	}
-	name := filepath.Base(strings.TrimSpace(string(b)))
-	if name == "" || name == "." || name == string(filepath.Separator) {
+	path := filepath.Join(v.dataDir, "decrypted", p.Snapshot)
+	if _, err := os.Stat(path); err != nil {
 		return ""
 	}
-	p := filepath.Join(v.dataDir, "decrypted", name)
-	if _, err := os.Stat(p); err != nil {
-		return ""
-	}
-	return p
+	return path
 }
 
-func (v *Vault) publish(path string) error {
+func (v *Vault) publish(path, uid string) error {
+	b, err := json.Marshal(pointer{Snapshot: filepath.Base(path), UID: uid})
+	if err != nil {
+		return err
+	}
 	tmp := v.pointerPath() + ".tmp"
-	if err := writePrivateFile(tmp, []byte(filepath.Base(path))); err != nil {
+	if err := writePrivateFile(tmp, b); err != nil {
 		return err
 	}
 	return os.Rename(tmp, v.pointerPath())
@@ -275,7 +304,7 @@ func fingerprint(accountDir, uid string) string {
 	for i, name := range []string{"dingtalk.db", "dingtalk.db-wal"} {
 		st, err := os.Stat(filepath.Join(dbDir, name))
 		if err != nil {
-			if i == 0 {
+			if i == 0 || !os.IsNotExist(err) {
 				return ""
 			}
 			b.WriteString("|" + name + ":-")
@@ -304,9 +333,8 @@ func (v *Vault) Sync(force bool) (*SyncResult, error) {
 	}
 	v.uid = uid
 	cur := v.SnapshotPath()
-	if !force && cur != "" && v.state.Fingerprint == fp && filepath.Base(cur) == v.state.Snapshot {
+	if !force && cur != "" && v.state.Fingerprint == fp && filepath.Base(cur) == v.state.Snapshot && v.SnapshotUID() == uid {
 		v.uid = uid
-		v.state.UID = uid
 		v.state.SyncedAt = time.Now().UnixMilli()
 		if err := v.saveState(); err != nil {
 			return nil, err
@@ -330,14 +358,13 @@ func (v *Vault) Sync(force bool) (*SyncResult, error) {
 		removeSnapshot(res.path)
 		return nil, err
 	}
-	if err := v.publish(res.path); err != nil {
+	if err := v.publish(res.path, uid); err != nil {
 		removeSnapshot(res.path)
 		return nil, err
 	}
 	v.cleanup()
 	v.state = state{
 		Fingerprint:   res.fingerprint,
-		UID:           uid,
 		Snapshot:      filepath.Base(res.path),
 		LatestMS:      stats.latestMS,
 		Conversations: stats.conversations,
