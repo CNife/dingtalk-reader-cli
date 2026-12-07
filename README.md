@@ -61,6 +61,8 @@ dingtalk-reader search 周报 --cid g123 --format text
 
 读取命令（`conversations` / `messages` / `search`）默认直接读已有快照，不访问钉钉数据库。需要实时数据时显式加 `--sync`。尚无快照且未加 `--sync` 时，命令以退出码 3 结束并提示先执行 `dingtalk-reader sync`。
 
+快照会记录同步时的账号 UID；显式指定 `--uid`（或 `DINGTALK_UID`）且与快照不一致时，读取命令以退出码 1 结束，需先重新 `sync`。
+
 `sync` 会比较 `dingtalk.db` 与 `dingtalk.db-wal` 的大小和修改时间；未变化时直接短路，输出 `skipped: true`。
 
 ### 全局参数
