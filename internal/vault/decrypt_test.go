@@ -380,6 +380,36 @@ func TestBuildSnapshotBindsWALToMainDBPageSize(t *testing.T) {
 	})
 }
 
+func TestBuildSnapshotRejectsAESAlignedButPageMisalignedDatabase(t *testing.T) {
+	accountDir, uid, _ := encryptedAccount(t, 4096)
+	dbPath := filepath.Join(accountDir, "DBFiles", "dingtalk.db")
+	enc, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(enc)%4096 != 0 || len(enc) < 4096 {
+		t.Fatalf("fixture database is %d bytes, want whole 4096-byte pages", len(enc))
+	}
+	truncated := enc[:len(enc)-aes.BlockSize]
+	if len(truncated)%aes.BlockSize != 0 {
+		t.Fatalf("truncated database is %d bytes, want AES block aligned", len(truncated))
+	}
+	if err := os.WriteFile(dbPath, truncated, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outDir := t.TempDir()
+	if _, err := buildSnapshot(accountDir, uid, outDir); err == nil {
+		t.Fatal("AES block aligned but non-page aligned database accepted")
+	}
+	entries, err := os.ReadDir(outDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("rejected snapshot published %d files", len(entries))
+	}
+}
+
 func TestDecryptPagesSmallAndNonBlockMultiple(t *testing.T) {
 	block, err := aes.NewCipher([]byte("0123456789abcdef"))
 	if err != nil {

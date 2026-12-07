@@ -132,6 +132,17 @@ func sqlitePageSize(path string) (int, error) {
 	return ps, nil
 }
 
+func checkPageAligned(path string, pageSize int) error {
+	st, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if st.Size() < int64(pageSize) || st.Size()%int64(pageSize) != 0 {
+		return errors.New("解密后的数据库长度不是完整页")
+	}
+	return nil
+}
+
 func decryptWAL(src, dst string, block cipher.Block, expectedPageSize int) (int, error) {
 	in, err := os.Open(src)
 	if err != nil {
@@ -293,6 +304,9 @@ func buildSnapshot(accountDir, uid, outDir string) (*buildResult, error) {
 			lastErr = nil
 			frames = 0
 			dbPageSize, perr := sqlitePageSize(out)
+			if perr == nil {
+				perr = checkPageAligned(out, dbPageSize)
+			}
 			if perr != nil {
 				lastErr = errDecryptIO
 			} else {
