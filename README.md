@@ -30,6 +30,10 @@ go install github.com/CNife/dingtalk-reader-cli/cmd/dingtalk-reader@latest
 
 明文快照位于 `<data>/decrypted/dingtalk_<时间戳>.db`，`<data>/decrypted/current` 指向当前快照。旧快照会在同步后自动清理。
 
+## AI 技能
+
+[`skills/dingtalk-reader/SKILL.md`](skills/dingtalk-reader/SKILL.md) 供 Agent 按快照策略同步、两步定位会话、选择翻页方向与输出格式；参数细节仍以 `--help` 为准。
+
 ## 用法
 
 ```sh
