@@ -1,0 +1,320 @@
+package vault
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/CNife/dingtalk-reader-cli/internal/sqlitex"
+)
+
+type Options struct {
+	DataDir     string
+	DingTalkDir string
+	UID         string
+}
+
+type SyncResult struct {
+	Skipped           bool   `json:"skipped"`
+	DurationMS        int64  `json:"duration_ms"`
+	WALFrames         int    `json:"wal_frames"`
+	LatestMessageTime int64  `json:"latest_message_time"`
+	LatestMessageAt   string `json:"latest_message_at,omitempty"`
+	Conversations     int    `json:"conversations"`
+	Users             int    `json:"users"`
+}
+
+type Vault struct {
+	dataDir     string
+	dingtalkDir string
+	uid         string
+	state       state
+}
+
+type state struct {
+	Fingerprint   string `json:"fingerprint,omitempty"`
+	UID           string `json:"uid,omitempty"`
+	Snapshot      string `json:"snapshot,omitempty"`
+	LatestMS      int64  `json:"latest_message_ms,omitempty"`
+	Conversations int    `json:"conversations,omitempty"`
+	Users         int    `json:"users,omitempty"`
+	SyncedAt      int64  `json:"synced_at,omitempty"`
+}
+
+var errBusy = errors.New("另一个同步正在进行，请稍后重试")
+
+func defaultDataDir() string {
+	if x := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); x != "" {
+		return filepath.Join(x, "dingtalk-reader-cli")
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		return filepath.Join(home, ".local", "share", "dingtalk-reader-cli")
+	}
+	return filepath.Join(os.TempDir(), "dingtalk-reader-cli")
+}
+
+func Open(o Options) (*Vault, error) {
+	dir := strings.TrimSpace(o.DataDir)
+	if dir == "" {
+		dir = defaultDataDir()
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	v := &Vault{
+		dataDir:     abs,
+		dingtalkDir: filepath.Clean(o.DingTalkDir),
+		uid:         strings.TrimSpace(o.UID),
+	}
+	if o.DingTalkDir == "" {
+		v.dingtalkDir = ""
+	}
+	if err := os.MkdirAll(filepath.Join(abs, "decrypted"), 0o755); err != nil {
+		return nil, err
+	}
+	v.state = v.loadState()
+	return v, nil
+}
+
+func (v *Vault) UID() string {
+	if v.uid != "" {
+		return v.uid
+	}
+	return v.state.UID
+}
+
+func (v *Vault) statePath() string {
+	return filepath.Join(v.dataDir, "sync_state.json")
+}
+
+func (v *Vault) pointerPath() string {
+	return filepath.Join(v.dataDir, "decrypted", "current")
+}
+
+func (v *Vault) loadState() state {
+	var s state
+	b, err := os.ReadFile(v.statePath())
+	if err == nil {
+		json.Unmarshal(b, &s)
+	}
+	return s
+}
+
+func (v *Vault) saveState() error {
+	b, err := json.MarshalIndent(v.state, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := v.statePath() + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, v.statePath())
+}
+
+func (v *Vault) SnapshotPath() string {
+	b, err := os.ReadFile(v.pointerPath())
+	if err != nil {
+		return ""
+	}
+	name := filepath.Base(strings.TrimSpace(string(b)))
+	if name == "" || name == "." || name == string(filepath.Separator) {
+		return ""
+	}
+	p := filepath.Join(v.dataDir, "decrypted", name)
+	if _, err := os.Stat(p); err != nil {
+		return ""
+	}
+	return p
+}
+
+func (v *Vault) publish(path string) error {
+	tmp := v.pointerPath() + ".tmp"
+	if err := os.WriteFile(tmp, []byte(filepath.Base(path)), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, v.pointerPath())
+}
+
+func (v *Vault) cleanup() {
+	cur := filepath.Base(v.SnapshotPath())
+	files, _ := filepath.Glob(filepath.Join(v.dataDir, "decrypted", "dingtalk_*.db*"))
+	for _, f := range files {
+		if strings.HasPrefix(filepath.Base(f), cur) {
+			continue
+		}
+		if st, err := os.Stat(f); err == nil && time.Since(st.ModTime()) < 10*time.Second {
+			continue
+		}
+		os.Remove(f)
+	}
+}
+
+func (v *Vault) lock() (func(), error) {
+	p := filepath.Join(v.dataDir, "sync.lock")
+	for i := 0; i < 2; i++ {
+		f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err == nil {
+			fmt.Fprintf(f, "%d", os.Getpid())
+			f.Close()
+			return func() { os.Remove(p) }, nil
+		}
+		if st, serr := os.Stat(p); serr == nil && time.Since(st.ModTime()) > 10*time.Minute {
+			os.Remove(p)
+			continue
+		}
+		return nil, errBusy
+	}
+	return nil, errBusy
+}
+
+func fingerprint(accountDir, uid string) string {
+	dbDir := filepath.Join(accountDir, "DBFiles")
+	var b strings.Builder
+	b.WriteString("v1|")
+	b.WriteString(filepath.Clean(accountDir))
+	b.WriteString("|")
+	b.WriteString(uid)
+	for i, name := range []string{"dingtalk.db", "dingtalk.db-wal"} {
+		st, err := os.Stat(filepath.Join(dbDir, name))
+		if err != nil {
+			if i == 0 {
+				return ""
+			}
+			b.WriteString("|" + name + ":-")
+			continue
+		}
+		b.WriteString("|" + name + ":" + strconv.FormatInt(st.Size(), 10) + ":" + strconv.FormatInt(st.ModTime().UnixNano(), 10))
+	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(sum[:])
+}
+
+func (v *Vault) Sync(force bool) (*SyncResult, error) {
+	start := time.Now()
+	unlock, err := v.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	dir, uid, err := v.resolve()
+	if err != nil {
+		return nil, err
+	}
+	fp := fingerprint(dir, uid)
+	if fp == "" {
+		return nil, errNoSource
+	}
+	v.uid = uid
+	cur := v.SnapshotPath()
+	if !force && cur != "" && v.state.Fingerprint == fp && filepath.Base(cur) == v.state.Snapshot {
+		v.uid = uid
+		v.state.UID = uid
+		v.state.SyncedAt = time.Now().UnixMilli()
+		if err := v.saveState(); err != nil {
+			return nil, err
+		}
+		slog.Debug("钉钉数据未变化，跳过解密", "duration_ms", time.Since(start).Milliseconds())
+		return &SyncResult{
+			Skipped:           true,
+			DurationMS:        time.Since(start).Milliseconds(),
+			LatestMessageTime: v.state.LatestMS,
+			LatestMessageAt:   formatMS(v.state.LatestMS),
+			Conversations:     v.state.Conversations,
+			Users:             v.state.Users,
+		}, nil
+	}
+	res, err := buildSnapshot(dir, uid, filepath.Join(v.dataDir, "decrypted"))
+	if err != nil {
+		return nil, err
+	}
+	stats, err := inspectSnapshot(res.path)
+	if err != nil {
+		removeSnapshot(res.path)
+		return nil, err
+	}
+	if err := v.publish(res.path); err != nil {
+		removeSnapshot(res.path)
+		return nil, err
+	}
+	v.cleanup()
+	v.state = state{
+		Fingerprint:   fp,
+		UID:           uid,
+		Snapshot:      filepath.Base(res.path),
+		LatestMS:      stats.latestMS,
+		Conversations: stats.conversations,
+		Users:         stats.users,
+		SyncedAt:      time.Now().UnixMilli(),
+	}
+	if err := v.saveState(); err != nil {
+		return nil, err
+	}
+	slog.Debug("解密完成", "duration_ms", time.Since(start).Milliseconds(), "wal_frames", res.walFrames,
+		"conversations", stats.conversations, "users", stats.users)
+	return &SyncResult{
+		DurationMS:        time.Since(start).Milliseconds(),
+		WALFrames:         res.walFrames,
+		LatestMessageTime: stats.latestMS,
+		LatestMessageAt:   formatMS(stats.latestMS),
+		Conversations:     stats.conversations,
+		Users:             stats.users,
+	}, nil
+}
+
+type snapshotStats struct {
+	conversations int
+	users         int
+	latestMS      int64
+}
+
+func inspectSnapshot(path string) (*snapshotStats, error) {
+	db, err := sqlitex.Open(path, "mode=ro&immutable=1")
+	if err != nil {
+		return nil, fmt.Errorf("无法读取解密后的快照")
+	}
+	defer db.Close()
+	st := &snapshotStats{}
+	if err := db.QueryRow(`SELECT count(*) FROM tbconversation WHERE status = 1`).Scan(&st.conversations); err != nil {
+		if err := db.QueryRow(`SELECT count(*) FROM tbconversation`).Scan(&st.conversations); err != nil {
+			return nil, fmt.Errorf("无法读取会话表")
+		}
+	}
+	db.QueryRow(`SELECT count(*) FROM tbuser_profile_v2`).Scan(&st.users)
+	rows, err := db.Query(`SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'tbmsg\_%' ESCAPE '\'`)
+	if err != nil {
+		return nil, fmt.Errorf("无法读取消息表")
+	}
+	var tables []string
+	for rows.Next() {
+		var n string
+		if rows.Scan(&n) == nil && len(n) == len("tbmsg_000") {
+			tables = append(tables, n)
+		}
+	}
+	rows.Close()
+	for _, t := range tables {
+		var mx any
+		db.QueryRow(`SELECT MAX(createdAt) FROM "` + t + `"`).Scan(&mx)
+		if v := sqlitex.Int(mx); v > st.latestMS {
+			st.latestMS = v
+		}
+	}
+	return st, nil
+}
+
+func formatMS(ms int64) string {
+	if ms == 0 {
+		return ""
+	}
+	return time.UnixMilli(ms).Format("2006-01-02 15:04:05")
+}

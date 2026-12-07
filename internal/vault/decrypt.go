@@ -1,0 +1,241 @@
+package vault
+
+import (
+	"bufio"
+	"crypto/aes"
+	"crypto/cipher"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/CNife/dingtalk-reader-cli/internal/sqlitex"
+)
+
+const (
+	pageSize        = 4096
+	walHeaderSize   = 32
+	walFrameHdrSize = 24
+)
+
+type buildResult struct {
+	path      string
+	walFrames int
+	size      int64
+	duration  time.Duration
+}
+
+func ecbDecrypt(b cipher.Block, data []byte) {
+	for i := 0; i+aes.BlockSize <= len(data); i += aes.BlockSize {
+		b.Decrypt(data[i:i+aes.BlockSize], data[i:i+aes.BlockSize])
+	}
+}
+
+func decryptPages(src, dst string, block cipher.Block) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	w := bufio.NewWriterSize(out, 1<<20)
+	r := bufio.NewReaderSize(in, 1<<20)
+	page := make([]byte, pageSize)
+	for {
+		n, err := io.ReadFull(r, page)
+		if n == pageSize {
+			ecbDecrypt(block, page)
+		}
+		if n > 0 {
+			if _, werr := w.Write(page[:n]); werr != nil {
+				out.Close()
+				return werr
+			}
+		}
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
+			break
+		}
+		if err != nil {
+			out.Close()
+			return err
+		}
+	}
+	if err := w.Flush(); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+func walChecksum(data []byte, order binary.ByteOrder, s0, s1 uint32) (uint32, uint32) {
+	for i := 0; i+8 <= len(data); i += 8 {
+		s0 += order.Uint32(data[i:]) + s1
+		s1 += order.Uint32(data[i+4:]) + s0
+	}
+	return s0, s1
+}
+
+func decryptWAL(src, dst string, block cipher.Block) (int, error) {
+	in, err := os.Open(src)
+	if err != nil {
+		return 0, err
+	}
+	defer in.Close()
+	r := bufio.NewReaderSize(in, 1<<20)
+	hdr := make([]byte, walHeaderSize)
+	if _, err := io.ReadFull(r, hdr); err != nil {
+		return 0, err
+	}
+	var order binary.ByteOrder
+	switch binary.BigEndian.Uint32(hdr) {
+	case 0x377F0682:
+		order = binary.LittleEndian
+	case 0x377F0683:
+		order = binary.BigEndian
+	default:
+		return 0, errors.New("无法识别的 WAL 格式")
+	}
+	ps := int(binary.BigEndian.Uint32(hdr[8:12]))
+	if ps == 1 {
+		ps = 65536
+	}
+	if ps <= 0 || ps%aes.BlockSize != 0 {
+		return 0, errors.New("无法识别的 WAL 页大小")
+	}
+	s0, s1 := walChecksum(hdr[:24], order, 0, 0)
+
+	out, err := os.Create(dst)
+	if err != nil {
+		return 0, err
+	}
+	w := bufio.NewWriterSize(out, 1<<20)
+	w.Write(hdr)
+	fh := make([]byte, walFrameHdrSize)
+	page := make([]byte, ps)
+	frames := 0
+	for {
+		if _, err := io.ReadFull(r, fh); err != nil {
+			break
+		}
+		if _, err := io.ReadFull(r, page); err != nil {
+			slog.Debug("忽略复制时写了一半的 WAL 帧")
+			break
+		}
+		ecbDecrypt(block, page)
+		s0, s1 = walChecksum(fh[:8], order, s0, s1)
+		s0, s1 = walChecksum(page, order, s0, s1)
+		binary.BigEndian.PutUint32(fh[16:], s0)
+		binary.BigEndian.PutUint32(fh[20:], s1)
+		w.Write(fh)
+		w.Write(page)
+		frames++
+	}
+	if err := w.Flush(); err != nil {
+		out.Close()
+		return frames, err
+	}
+	return frames, out.Close()
+}
+
+func finalize(path, requiredTable string) error {
+	db, err := sqlitex.Open(path, "")
+	if err != nil {
+		return fmt.Errorf("解密后的数据库无法打开：密钥不匹配或数据损坏")
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	var mode string
+	if err := db.QueryRow("PRAGMA wal_checkpoint(TRUNCATE)").Scan(new(int), new(int), new(int)); err != nil {
+		return fmt.Errorf("解密后的数据库无效：密钥不匹配或数据损坏")
+	}
+	if err := db.QueryRow("PRAGMA journal_mode=DELETE").Scan(&mode); err != nil {
+		return fmt.Errorf("解密后的数据库无法切换日志模式")
+	}
+	var n int
+	if err := db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?", requiredTable).Scan(&n); err != nil {
+		return fmt.Errorf("解密后的数据库无法读取表结构")
+	}
+	if n == 0 {
+		return fmt.Errorf("不支持的钉钉数据库结构（缺少 %s 表）", requiredTable)
+	}
+	if err := db.QueryRow(`SELECT count(*) FROM "` + requiredTable + `"`).Scan(&n); err != nil {
+		return fmt.Errorf("解密后的数据库已损坏")
+	}
+	return nil
+}
+
+func uniqueSnapshotPath(outDir string) string {
+	base := time.Now().UnixMilli()
+	for i := 0; ; i++ {
+		name := fmt.Sprintf("dingtalk_%d.db", base)
+		if i > 0 {
+			name = fmt.Sprintf("dingtalk_%d_%d.db", base, i)
+		}
+		p := filepath.Join(outDir, name)
+		if _, err := os.Stat(p); os.IsNotExist(err) {
+			return p
+		}
+		base++
+	}
+}
+
+func removeSnapshot(p string) {
+	for _, s := range []string{"", "-wal", "-shm", "-journal"} {
+		os.Remove(p + s)
+	}
+}
+
+func buildSnapshot(accountDir, uid, outDir string) (*buildResult, error) {
+	start := time.Now()
+	key, err := keyFor(accountDir, uid)
+	if err != nil {
+		return nil, fmt.Errorf("读取账号密钥失败：user_config 缺失或已损坏")
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, fmt.Errorf("初始化解密失败")
+	}
+	src := filepath.Join(accountDir, "DBFiles", "dingtalk.db")
+	if _, err := os.Stat(src); err != nil {
+		return nil, errNoSource
+	}
+	out := uniqueSnapshotPath(outDir)
+	var frames int
+	var lastErr error
+	for attempt := 1; attempt <= 3; attempt++ {
+		if err := decryptPages(src, out, block); err != nil {
+			lastErr = errDecryptIO
+		} else {
+			lastErr = nil
+			frames = 0
+			if st, err := os.Stat(src + "-wal"); err == nil && st.Size() > walHeaderSize {
+				if frames, err = decryptWAL(src+"-wal", out+"-wal", block); err != nil {
+					lastErr = errWALIO
+				}
+			}
+		}
+		if lastErr == nil {
+			lastErr = finalize(out, "tbconversation")
+		}
+		if lastErr == nil {
+			for _, s := range []string{"-wal", "-shm"} {
+				if st, err := os.Stat(out + s); err == nil && st.Size() == 0 {
+					os.Remove(out + s)
+				}
+			}
+			st, _ := os.Stat(out)
+			return &buildResult{path: out, walFrames: frames, size: st.Size(), duration: time.Since(start)}, nil
+		}
+		removeSnapshot(out)
+		slog.Debug("解密尝试失败", "attempt", attempt)
+		time.Sleep(time.Duration(attempt) * time.Second)
+	}
+	return nil, lastErr
+}
