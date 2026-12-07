@@ -1,0 +1,3 @@
+commands:
+  test: "go test ./..."
+  lint: "go vet ./..."
