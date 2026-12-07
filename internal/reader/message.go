@@ -107,6 +107,9 @@ type Message struct {
 	MentionsMe        bool              `json:"mentions_me"`
 	MentionsAll       bool              `json:"mentions_all"`
 	IsSystem          bool              `json:"is_system"`
+
+	searchText  string
+	blurredPath string
 }
 
 const msgCols = `mid, cid, senderId, createdAt, contentType, content, recallStatus, atIds, attachments, creatorType`
@@ -117,19 +120,27 @@ type rowsScanner interface {
 	Err() error
 }
 
+func (r *Reader) scanMessage(rows rowsScanner, withImages bool) (Message, error) {
+	var mid, cid, sender, created, ct, content, recall, atIDs, atts, creator any
+	if err := rows.Scan(&mid, &cid, &sender, &created, &ct, &content, &recall, &atIDs, &atts, &creator); err != nil {
+		return Message{}, err
+	}
+	m := r.parseMessage(sqlitex.Int(mid), sqlitex.Str(cid), sqlitex.Int(sender), sqlitex.Int(created),
+		sqlitex.Int(ct), sqlitex.Str(content), sqlitex.Int(recall), sqlitex.Str(atIDs), sqlitex.Str(atts), withImages)
+	if sqlitex.Int(creator) == 2 || m.ContentType == 102 || m.ContentType == 104 || m.ContentType == 1202 {
+		m.IsSystem, m.IsMine, m.MentionsMe = true, false, false
+	}
+	m.ConversationTitle = r.ConvTitle(m.CID)
+	return m, nil
+}
+
 func (r *Reader) scanMessages(rows rowsScanner, withImages bool) ([]Message, error) {
 	out := []Message{}
 	for rows.Next() {
-		var mid, cid, sender, created, ct, content, recall, atIDs, atts, creator any
-		if err := rows.Scan(&mid, &cid, &sender, &created, &ct, &content, &recall, &atIDs, &atts, &creator); err != nil {
+		m, err := r.scanMessage(rows, withImages)
+		if err != nil {
 			return nil, err
 		}
-		m := r.parseMessage(sqlitex.Int(mid), sqlitex.Str(cid), sqlitex.Int(sender), sqlitex.Int(created),
-			sqlitex.Int(ct), sqlitex.Str(content), sqlitex.Int(recall), sqlitex.Str(atIDs), sqlitex.Str(atts), withImages)
-		if sqlitex.Int(creator) == 2 || m.ContentType == 102 || m.ContentType == 104 || m.ContentType == 1202 {
-			m.IsSystem, m.IsMine, m.MentionsMe = true, false, false
-		}
-		m.ConversationTitle = r.ConvTitle(m.CID)
 		out = append(out, m)
 	}
 	return out, rows.Err()
@@ -211,10 +222,18 @@ func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, 
 	}
 
 	m.Attachments = parseAttachments(attRaw, content)
-	if withImages && (ct == CTImage || strings.Contains(m.Text, "[图片]")) {
-		m.ImageInfo = r.imageInfo(cid, mid, content)
+	m.searchText = buildSearchText(content, attRaw, m.Text, card)
+	m.blurredPath = sqlitex.Str(content["blurredPath"])
+	if withImages {
+		r.attachImage(&m)
 	}
 	return m
+}
+
+func (r *Reader) attachImage(m *Message) {
+	if m.ContentType == CTImage || strings.Contains(m.Text, "[图片]") {
+		m.ImageInfo = r.imageInfo(m.CID, m.ID, map[string]any{"blurredPath": m.blurredPath})
+	}
 }
 
 func asMap(v any) map[string]any {
@@ -395,6 +414,70 @@ func parseAttachments(raw string, content map[string]any) []Attachment {
 }
 
 var thumbSuffix = regexp.MustCompile(`_\d+x\d+q\d+\.[a-z]+_(\.[a-z]+)?$`)
+
+var searchTextKeys = []string{"markdown", "title", "desc", "searchDesc", "interactiveCardLastMessage", "f_name", "filename", "h_tl", "b_tl", "b_content", "author"}
+
+func writeSearchValue(b *strings.Builder, s string) {
+	if s != "" {
+		b.WriteString("\n")
+		b.WriteString(s)
+	}
+}
+
+func writeSearchExtension(b *strings.Builder, ext map[string]any) {
+	for _, k := range searchTextKeys {
+		writeSearchValue(b, sqlitex.Str(ext[k]))
+	}
+	if i18n := asMap(ext["LastMessageI18n"]); len(i18n) > 0 {
+		writeSearchValue(b, sqlitex.Str(i18n["zh_CN"]))
+	}
+	if raw := sqlitex.Str(ext["b_form"]); raw != "" {
+		var form []struct {
+			K string `json:"k"`
+			V string `json:"v"`
+		}
+		if json.Unmarshal([]byte(raw), &form) == nil {
+			for _, f := range form {
+				writeSearchValue(b, f.K)
+				writeSearchValue(b, f.V)
+			}
+		}
+	}
+}
+
+func buildSearchText(content map[string]any, attRaw, text string, card *WorkCard) string {
+	var b strings.Builder
+	writeSearchValue(&b, text)
+	writeSearchValue(&b, sqlitex.Str(content["text"]))
+	if atts, ok := content["attachments"].([]any); ok {
+		for _, ca := range atts {
+			cam := asMap(ca)
+			writeSearchValue(&b, sqlitex.Str(cam["filename"]))
+			writeSearchExtension(&b, asMap(cam["extension"]))
+		}
+	}
+	if attRaw != "" {
+		var list []any
+		if json.Unmarshal([]byte(attRaw), &list) == nil {
+			for _, item := range list {
+				att := asMap(item)
+				writeSearchValue(&b, sqlitex.Str(att["filename"]))
+				writeSearchExtension(&b, asMap(att["extension"]))
+			}
+		}
+	}
+	if card != nil {
+		writeSearchValue(&b, card.App)
+		writeSearchValue(&b, card.Title)
+		writeSearchValue(&b, card.Body)
+		writeSearchValue(&b, card.Author)
+		for _, f := range card.Fields {
+			writeSearchValue(&b, f.Name)
+			writeSearchValue(&b, f.Value)
+		}
+	}
+	return b.String()
+}
 
 func (r *Reader) imageInfo(cid string, mid int64, content map[string]any) *ImageInfo {
 	info := &ImageInfo{Images: []Image{}}

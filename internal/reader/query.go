@@ -127,20 +127,6 @@ func pageBounds(total, offset, limit int) (int, int) {
 	return start, n
 }
 
-func searchableText(m Message) string {
-	var b strings.Builder
-	b.WriteString(m.Text)
-	for _, a := range m.Attachments {
-		b.WriteString("\n")
-		b.WriteString(a.Filename)
-		b.WriteString("\n")
-		b.WriteString(a.Markdown)
-		b.WriteString("\n")
-		b.WriteString(a.Description)
-	}
-	return b.String()
-}
-
 func (r *Reader) Search(keyword string, q Query) (int, []Message, error) {
 	keyword = strings.TrimSpace(keyword)
 	if keyword == "" {
@@ -192,26 +178,38 @@ func (r *Reader) Search(keyword string, q Query) (int, []Message, error) {
 		return 0, nil, err
 	}
 	defer rows.Close()
-	all, err := r.scanMessages(rows, true)
-	if err != nil {
-		return 0, nil, err
-	}
 
 	needle := strings.ToLower(keyword)
-	hits := []Message{}
-	for _, m := range all {
-		if strings.Contains(strings.ToLower(searchableText(m)), needle) {
-			hits = append(hits, m)
-		}
-	}
-	total := len(hits)
 	offset := max(0, q.Offset)
-	if offset >= total {
+	hits := []Message{}
+	total := 0
+	for rows.Next() {
+		m, err := r.scanMessage(rows, false)
+		if err != nil {
+			return 0, nil, err
+		}
+		if !strings.Contains(strings.ToLower(m.searchText), needle) {
+			continue
+		}
+		idx := total
+		total++
+		if idx < offset {
+			continue
+		}
+		if q.Limit > 0 && len(hits) >= q.Limit {
+			continue
+		}
+		hits = append(hits, m)
+	}
+	if err := rows.Err(); err != nil {
+		return 0, nil, err
+	}
+	if len(hits) == 0 {
 		return total, []Message{}, nil
 	}
-	end := total
-	if q.Limit > 0 {
-		end = min(offset+q.Limit, total)
+	rows.Close()
+	for i := range hits {
+		r.attachImage(&hits[i])
 	}
-	return total, hits[offset:end], nil
+	return total, hits, nil
 }

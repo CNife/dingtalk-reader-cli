@@ -102,16 +102,26 @@ func pathsOverlap(a, b string) bool {
 
 func (v *Vault) checkDataDir() error {
 	sources := []string{}
+	for _, a := range discoverAccounts() {
+		sources = append(sources, a.dir)
+	}
 	if v.dingtalkDir != "" {
 		sources = append(sources, v.dingtalkDir)
-	} else {
-		for _, a := range discoverAccounts() {
-			sources = append(sources, a.dir)
-		}
 	}
-	for _, src := range sources {
-		if pathsOverlap(v.dataDir, src) {
-			return fmt.Errorf("数据目录不能与钉钉账号目录重叠：%s", src)
+	targets := []string{
+		v.dataDir,
+		filepath.Join(v.dataDir, "decrypted"),
+		v.statePath(),
+		v.statePath() + ".tmp",
+		v.pointerPath(),
+		v.pointerPath() + ".tmp",
+		filepath.Join(v.dataDir, "sync.lock"),
+	}
+	for _, target := range targets {
+		for _, src := range sources {
+			if pathsOverlap(target, src) {
+				return errors.New("数据目录不能与钉钉账号目录重叠")
+			}
 		}
 	}
 	return nil
@@ -141,7 +151,7 @@ func Open(o Options) (*Vault, error) {
 	if err := v.checkDataDir(); err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(abs, 0o700); err != nil {
+	if err := ensurePrivateDir(abs); err != nil {
 		return nil, err
 	}
 	if err := ensurePrivateDir(filepath.Join(abs, "decrypted")); err != nil {
@@ -175,13 +185,25 @@ func (v *Vault) loadState() state {
 	return s
 }
 
+func writePrivateFile(path string, data []byte) error {
+	f, err := createPrivate(path)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
 func (v *Vault) saveState() error {
 	b, err := json.MarshalIndent(v.state, "", "  ")
 	if err != nil {
 		return err
 	}
 	tmp := v.statePath() + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	if err := writePrivateFile(tmp, b); err != nil {
 		return err
 	}
 	return os.Rename(tmp, v.statePath())
@@ -205,7 +227,7 @@ func (v *Vault) SnapshotPath() string {
 
 func (v *Vault) publish(path string) error {
 	tmp := v.pointerPath() + ".tmp"
-	if err := os.WriteFile(tmp, []byte(filepath.Base(path)), 0o600); err != nil {
+	if err := writePrivateFile(tmp, []byte(filepath.Base(path))); err != nil {
 		return err
 	}
 	return os.Rename(tmp, v.pointerPath())

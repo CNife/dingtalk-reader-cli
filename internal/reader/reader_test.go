@@ -361,6 +361,11 @@ func TestSearch(t *testing.T) {
 		t.Fatalf("offset total=%d msgs=%+v err=%v", total, msgs, err)
 	}
 
+	total, msgs, err = r.Search("测试", Query{Limit: 0, Offset: 1})
+	if err != nil || total != 2 || len(msgs) != 1 || msgs[0].ID != 2 {
+		t.Fatalf("unlimited offset total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+
 	day := time.Date(f.base.Year(), f.base.Month(), f.base.Day(), 0, 0, 0, 0, time.Local).Format("2006-01-02")
 	total, _, err = r.Search("测试", Query{Date: day, Limit: 50})
 	if err != nil || total != 2 {
@@ -387,5 +392,48 @@ func TestSearch(t *testing.T) {
 
 	if _, _, err := r.Search("  ", Query{Limit: 50}); err == nil {
 		t.Fatal("empty keyword accepted")
+	}
+}
+
+func TestSearchContentFields(t *testing.T) {
+	f := buildFixture(t)
+	db, err := sqlitex.Open(f.path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		100, f.cids["group"], "77777777", f.base.UnixMilli()+100000, 1200,
+		`{"attachments":[{"type":1200,"extension":{"markdown":"正文片段A","title":"隐藏标题B"}}]}`, 0, "", "", 0)
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		101, f.cids["group"], "77777777", f.base.UnixMilli()+101000, 501, `{"text":""}`, 0, "",
+		`[{"type":501,"extension":{"f_name":"隐藏文件名C","markdown":"原始附件说明D","desc":"原始附件描述E"}}]`, 0)
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		102, f.cids["group"], "77777777", f.base.UnixMilli()+102000, 300,
+		`{"attachments":[{"type":300,"extension":{"h_tl":"应用F","b_tl":"卡片标题G","b_content":"卡片正文H","author":"隐藏作者I","b_form":"[{\"k\":\"字段J\",\"v\":\"字段值K\"}]"}}]}`, 0, "", "", 0)
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		103, f.cids["group"], "77777777", f.base.UnixMilli()+103000, 3100,
+		`{"attachments":[{"type":3100,"extension":{"desc":"引用描述M","title":"隐藏引用标题L"}}]}`, 0, "", "", 0)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	r := openFixture(t, f)
+	cases := []struct {
+		term string
+		id   int64
+	}{
+		{"隐藏标题B", 100},
+		{"原始附件说明D", 101},
+		{"原始附件描述E", 101},
+		{"隐藏文件名C", 101},
+		{"隐藏作者I", 102},
+		{"字段值K", 102},
+		{"隐藏引用标题L", 103},
+	}
+	for _, c := range cases {
+		total, msgs, err := r.Search(c.term, Query{Limit: 50})
+		if err != nil || total != 1 || len(msgs) != 1 || msgs[0].ID != c.id {
+			t.Fatalf("search %q total=%d msgs=%+v err=%v", c.term, total, msgs, err)
+		}
 	}
 }

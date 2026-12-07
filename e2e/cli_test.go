@@ -177,6 +177,14 @@ func encryptPages(key, data []byte) []byte {
 	return out
 }
 
+func walChecksum(data []byte, order binary.ByteOrder, s0, s1 uint32) (uint32, uint32) {
+	for i := 0; i+8 <= len(data); i += 8 {
+		s0 += order.Uint32(data[i:]) + s1
+		s1 += order.Uint32(data[i+4:]) + s0
+	}
+	return s0, s1
+}
+
 func encryptWAL(key, data []byte) []byte {
 	if len(data) < 32 {
 		return data
@@ -186,15 +194,30 @@ func encryptWAL(key, data []byte) []byte {
 	if ps == 1 {
 		ps = 65536
 	}
+	var order binary.ByteOrder
+	switch binary.BigEndian.Uint32(out) {
+	case 0x377F0682:
+		order = binary.LittleEndian
+	case 0x377F0683:
+		order = binary.BigEndian
+	default:
+		return out
+	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		panic(err)
 	}
+	s0, s1 := walChecksum(out[:24], order, 0, 0)
 	for off := 32; off+24+ps <= len(out); off += 24 + ps {
+		fh := out[off : off+24]
 		page := out[off+24 : off+24+ps]
 		for j := 0; j+16 <= len(page); j += 16 {
 			block.Encrypt(page[j:j+16], page[j:j+16])
 		}
+		s0, s1 = walChecksum(fh[:8], order, s0, s1)
+		s0, s1 = walChecksum(page, order, s0, s1)
+		binary.BigEndian.PutUint32(fh[16:20], s0)
+		binary.BigEndian.PutUint32(fh[20:24], s1)
 	}
 	return out
 }
@@ -228,6 +251,47 @@ func createV2(t *testing.T, home string) string {
 	rawDB, _, _ := buildPlain(t, plain, false, uid)
 	mustWrite(t, filepath.Join(acct, "DBFiles", "dingtalk.db"), encryptPages([]byte(testV2Key), rawDB))
 	return acct
+}
+
+type knownVector struct {
+	Key string `json:"key"`
+	DB  string `json:"db"`
+	WAL string `json:"wal"`
+}
+
+func loadKnownVector(t *testing.T) knownVector {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(moduleRoot(), "testdata", "wal_vector.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v knownVector
+	if err := json.Unmarshal(b, &v); err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+func createKnownVector(t *testing.T, home string) (string, string) {
+	t.Helper()
+	v := loadKnownVector(t)
+	base := filepath.Join(home, ".config", "DingTalk")
+	acct := filepath.Join(base, "8126bcaa211aed172677_v3")
+	db, err := hex.DecodeString(v.DB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wal, err := hex.DecodeString(v.WAL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(acct, "DBFiles", "dingtalk.db"), db)
+	mustWrite(t, filepath.Join(acct, "DBFiles", "dingtalk.db-wal"), wal)
+	cfg := base64.StdEncoding.EncodeToString([]byte(`{"salt":"` + testSalt + `"}`))
+	mustWrite(t, filepath.Join(acct, "user_config"), []byte(cfg))
+	mustWrite(t, filepath.Join(base, "log", "cef_debug.log"),
+		[]byte("2026-12-07 10:00:00 INFO real_uid="+testUID+" noise=1\n"))
+	return acct, filepath.Join(acct, "DBFiles", "dingtalk.db-wal")
 }
 
 type fileStamp struct {
@@ -296,7 +360,19 @@ func TestCLIReadsV3(t *testing.T) {
 
 	before, beforeNames := snapshotDir(t, acct)
 
-	_, stderr, code := runCLI(t, home, "sync", "--data", acct)
+	aliasData := filepath.Join(t.TempDir(), "alias")
+	if err := os.MkdirAll(aliasData, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(acct, filepath.Join(aliasData, "decrypted")); err != nil {
+		t.Fatal(err)
+	}
+	_, stderr, code := runCLI(t, home, "sync", "--data", aliasData)
+	if code != 1 || !strings.Contains(stderr, "重叠") {
+		t.Fatalf("alias data dir exit=%d stderr=%s", code, stderr)
+	}
+
+	_, stderr, code = runCLI(t, home, "sync", "--data", acct)
 	if code != 1 || !strings.Contains(stderr, "重叠") {
 		t.Fatalf("source data dir exit=%d stderr=%s", code, stderr)
 	}
@@ -656,6 +732,66 @@ func TestCLIWALChecksum(t *testing.T) {
 		if m.Text == "WAL 中的新消息" {
 			t.Fatalf("corrupt WAL frame accepted: %s", stdout)
 		}
+	}
+}
+
+func TestCLIPrivateDataDir(t *testing.T) {
+	home := t.TempDir()
+	createV3(t, home)
+	dataDir := filepath.Join(t.TempDir(), "data")
+	if err := os.MkdirAll(filepath.Join(dataDir, "decrypted"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "sync_state.json.tmp"), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, stderr, code := runCLI(t, home, "sync", "--data", dataDir)
+	if code != 0 {
+		t.Fatalf("sync exit=%d stderr=%s", code, stderr)
+	}
+	assertPrivateData(t, dataDir)
+}
+
+func TestCLIKnownVector(t *testing.T) {
+	home := t.TempDir()
+	_, walPath := createKnownVector(t, home)
+	cid := testUID + ":" + testPeer
+	dataDir := filepath.Join(t.TempDir(), "data")
+
+	_, stderr, code := runCLI(t, home, "sync", "--data", dataDir)
+	if code != 0 {
+		t.Fatalf("sync exit=%d stderr=%s", code, stderr)
+	}
+	stdout, stderr, code := runCLI(t, home, "messages", cid, "--data", dataDir, "--format", "text")
+	if code != 0 {
+		t.Fatalf("messages exit=%d stderr=%s", code, stderr)
+	}
+	if !strings.Contains(stdout, "向量基准消息") || !strings.Contains(stdout, "WAL 向量消息") {
+		t.Fatalf("known vector messages = %s", stdout)
+	}
+
+	wal, err := os.ReadFile(walPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wal[32+24+64] ^= 0xFF
+	if err := os.WriteFile(walPath, wal, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tamperedDir := filepath.Join(t.TempDir(), "tampered")
+	if _, stderr, code := runCLI(t, home, "sync", "--data", tamperedDir); code != 0 {
+		t.Fatalf("tampered sync exit=%d stderr=%s", code, stderr)
+	}
+	stdout, stderr, code = runCLI(t, home, "messages", cid, "--data", tamperedDir, "--format", "text")
+	if code != 0 {
+		t.Fatalf("tampered messages exit=%d stderr=%s", code, stderr)
+	}
+	if !strings.Contains(stdout, "向量基准消息") || strings.Contains(stdout, "WAL 向量消息") {
+		t.Fatalf("tampered vector messages = %s", stdout)
 	}
 }
 

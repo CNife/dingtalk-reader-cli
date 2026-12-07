@@ -133,8 +133,12 @@ func decryptWAL(src, dst string, block cipher.Block) (int, error) {
 	w := bufio.NewWriterSize(out, 1<<20)
 	w.Write(hdr)
 	fh := make([]byte, walFrameHdrSize)
+	wfh := make([]byte, walFrameHdrSize)
 	page := make([]byte, ps)
+	raw := make([]byte, ps)
 	frames := 0
+	origS0, origS1 := s0, s1
+	outS0, outS1 := s0, s1
 	for {
 		if _, err := io.ReadFull(r, fh); err != nil {
 			break
@@ -143,14 +147,20 @@ func decryptWAL(src, dst string, block cipher.Block) (int, error) {
 			slog.Debug("忽略复制时写了一半的 WAL 帧")
 			break
 		}
-		ecbDecrypt(block, page)
-		s0, s1 = walChecksum(fh[:8], order, s0, s1)
-		s0, s1 = walChecksum(page, order, s0, s1)
-		if s0 != binary.BigEndian.Uint32(fh[16:20]) || s1 != binary.BigEndian.Uint32(fh[20:24]) {
+		copy(raw, page)
+		origS0, origS1 = walChecksum(fh[:8], order, origS0, origS1)
+		origS0, origS1 = walChecksum(raw, order, origS0, origS1)
+		if origS0 != binary.BigEndian.Uint32(fh[16:20]) || origS1 != binary.BigEndian.Uint32(fh[20:24]) {
 			slog.Debug("WAL 帧校验失败，忽略其后的帧")
 			break
 		}
-		w.Write(fh)
+		ecbDecrypt(block, page)
+		outS0, outS1 = walChecksum(fh[:8], order, outS0, outS1)
+		outS0, outS1 = walChecksum(page, order, outS0, outS1)
+		copy(wfh, fh)
+		binary.BigEndian.PutUint32(wfh[16:20], outS0)
+		binary.BigEndian.PutUint32(wfh[20:24], outS1)
+		w.Write(wfh)
 		w.Write(page)
 		frames++
 	}
