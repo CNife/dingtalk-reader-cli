@@ -193,6 +193,11 @@ func TestConversations(t *testing.T) {
 	if err != nil || total != 4 || len(convs) != 0 {
 		t.Fatalf("offset beyond total=%d len=%d err=%v", total, len(convs), err)
 	}
+
+	total, convs, err = r.Conversations(ConvQuery{Limit: int(^uint(0) >> 1), Offset: 1})
+	if err != nil || total != 4 || len(convs) != 3 {
+		t.Fatalf("max limit total=%d len=%d err=%v", total, len(convs), err)
+	}
 }
 
 func TestMessages(t *testing.T) {
@@ -253,6 +258,10 @@ func TestMessages(t *testing.T) {
 	total, msgs, err = r.Messages("missing", Query{Limit: 50})
 	if err != nil || total != 0 || len(msgs) != 0 {
 		t.Fatalf("unknown cid total=%d len=%d err=%v", total, len(msgs), err)
+	}
+
+	if _, _, err := r.Messages("missing", Query{Date: "nonsense"}); err == nil {
+		t.Fatal("unknown cid accepted an invalid date")
 	}
 
 	if _, _, err := r.Messages(f.cids["single"], Query{Date: day, From: day}); err == nil {
@@ -392,6 +401,10 @@ func TestSearch(t *testing.T) {
 
 	if _, _, err := r.Search("  ", Query{Limit: 50}); err == nil {
 		t.Fatal("empty keyword accepted")
+	}
+
+	if _, _, err := r.Search("测试", Query{CID: "missing", Date: "nonsense"}); err == nil {
+		t.Fatal("unknown cid accepted an invalid date")
 	}
 }
 

@@ -23,10 +23,11 @@ const (
 )
 
 type buildResult struct {
-	path      string
-	walFrames int
-	size      int64
-	duration  time.Duration
+	path        string
+	walFrames   int
+	size        int64
+	duration    time.Duration
+	fingerprint string
 }
 
 func ecbDecrypt(b cipher.Block, data []byte) {
@@ -237,6 +238,10 @@ func buildSnapshot(accountDir, uid, outDir string) (*buildResult, error) {
 	var frames int
 	var lastErr error
 	for attempt := 1; attempt <= 3; attempt++ {
+		before := fingerprint(accountDir, uid)
+		if before == "" {
+			return nil, errNoSource
+		}
 		if err := decryptPages(src, out, block); err != nil {
 			lastErr = errDecryptIO
 		} else {
@@ -251,6 +256,9 @@ func buildSnapshot(accountDir, uid, outDir string) (*buildResult, error) {
 		if lastErr == nil {
 			lastErr = finalize(out, "tbconversation")
 		}
+		if lastErr == nil && fingerprint(accountDir, uid) != before {
+			lastErr = errors.New("同步期间源数据发生变化，请重试")
+		}
 		if lastErr == nil {
 			for _, s := range []string{"-wal", "-shm"} {
 				if st, err := os.Stat(out + s); err == nil && st.Size() == 0 {
@@ -258,7 +266,7 @@ func buildSnapshot(accountDir, uid, outDir string) (*buildResult, error) {
 				}
 			}
 			st, _ := os.Stat(out)
-			return &buildResult{path: out, walFrames: frames, size: st.Size(), duration: time.Since(start)}, nil
+			return &buildResult{path: out, walFrames: frames, size: st.Size(), duration: time.Since(start), fingerprint: before}, nil
 		}
 		removeSnapshot(out)
 		slog.Debug("解密尝试失败", "attempt", attempt)

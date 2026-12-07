@@ -52,8 +52,8 @@ func (r *Reader) Conversations(q ConvQuery) (int, []Conversation, error) {
 		return total, []Conversation{}, nil
 	}
 	end := total
-	if q.Limit > 0 {
-		end = min(q.Offset+q.Limit, total)
+	if q.Limit > 0 && q.Limit < total-q.Offset {
+		end = q.Offset + q.Limit
 	}
 	return total, hits[q.Offset:end], nil
 }
@@ -63,12 +63,12 @@ func (r *Reader) Messages(cid string, q Query) (int, []Message, error) {
 		return 0, nil, fmt.Errorf("%w：%v", ErrInvalidQuery, err)
 	}
 	table := r.cidTable[cid]
-	if table == "" {
-		return 0, []Message{}, nil
-	}
 	from, to, err := parseRange(q)
 	if err != nil {
 		return 0, nil, fmt.Errorf("%w：%v", ErrInvalidQuery, err)
+	}
+	if table == "" {
+		return 0, []Message{}, nil
 	}
 	where := `WHERE cid = ? AND recallStatus = 0`
 	args := []any{cid}
@@ -135,6 +135,10 @@ func (r *Reader) Search(keyword string, q Query) (int, []Message, error) {
 	if err := validateQuery(q); err != nil {
 		return 0, nil, fmt.Errorf("%w：%v", ErrInvalidQuery, err)
 	}
+	from, to, err := parseRange(q)
+	if err != nil {
+		return 0, nil, fmt.Errorf("%w：%v", ErrInvalidQuery, err)
+	}
 	tables := r.tables
 	if q.CID != "" {
 		t := r.cidTable[q.CID]
@@ -145,10 +149,6 @@ func (r *Reader) Search(keyword string, q Query) (int, []Message, error) {
 	}
 	if len(tables) == 0 {
 		return 0, []Message{}, nil
-	}
-	from, to, err := parseRange(q)
-	if err != nil {
-		return 0, nil, fmt.Errorf("%w：%v", ErrInvalidQuery, err)
 	}
 	conds := []string{"recallStatus = 0"}
 	args := []any{}

@@ -336,7 +336,7 @@ func (v *Vault) Sync(force bool) (*SyncResult, error) {
 	}
 	v.cleanup()
 	v.state = state{
-		Fingerprint:   fp,
+		Fingerprint:   res.fingerprint,
 		UID:           uid,
 		Snapshot:      filepath.Base(res.path),
 		LatestMS:      stats.latestMS,
