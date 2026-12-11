@@ -183,6 +183,11 @@ func buildFixture(t *testing.T) fixture {
 	insert(t, db, `INSERT INTO im_image_info VALUES (4, ?, 33, ?, ?, 2)`, group, "https://example.com/c.png", original)
 	msg("tbmsg_001", "34", group, peer, ms(33000), 202, `{"text":"会议链接 https://example.com"}`, "", "", "", 0, 0)
 	msg("tbmsg_001", "35", group, peer, ms(34000), 500, `{"text":"位置：杭州"}`, "", "", "", 0, 0)
+	msg("tbmsg_001", "36", group, peer, ms(35000), 1, `{"text":"两张 [图片] [图片]"}`, "", "", "", 0, 0)
+	insert(t, db, `INSERT INTO im_image_info VALUES (5, ?, 36, ?, ?, 2)`, group, "https://example.com/missing.png", filepath.Join(dir, "missing.png"))
+	insert(t, db, `INSERT INTO im_image_info VALUES (6, ?, 36, ?, ?, 2)`, group, "https://example.com/cached.png", cached)
+	msg("tbmsg_001", "37", group, peer, ms(36000), 202,
+		`{"text":"链接附件 https://example.com/link","attachments":[{"type":202,"url":"https://example.com/link"}]}`, "", "", "", 0, 0)
 
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
@@ -401,7 +406,7 @@ func TestMessageTypes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if total != 24 || len(msgs) != 24 {
+	if total != 26 || len(msgs) != 26 {
 		t.Fatalf("group total=%d len=%d", total, len(msgs))
 	}
 
@@ -538,11 +543,21 @@ func TestMessageTypes(t *testing.T) {
 	if msgs[21].ImageInfo == nil || !msgs[21].ImageInfo.Cached || msgs[21].ImageInfo.LocalPath == "" {
 		t.Fatalf("embedded image = %+v", msgs[21].ImageInfo)
 	}
-	if msgs[22].Text != "会议链接 https://example.com" {
-		t.Fatalf("link media text = %q", msgs[22].Text)
+	if msgs[22].Text != "会议链接 https://example.com" || msgs[22].ContentTypeName != "链接" {
+		t.Fatalf("link media text = %q label = %q", msgs[22].Text, msgs[22].ContentTypeName)
 	}
-	if msgs[23].Text != "位置：杭州" {
-		t.Fatalf("cloud file text = %q", msgs[23].Text)
+	if msgs[23].Text != "位置：杭州" || msgs[23].ContentTypeName != "位置" {
+		t.Fatalf("cloud file text = %q label = %q", msgs[23].Text, msgs[23].ContentTypeName)
+	}
+	two := msgs[24]
+	if two.ImageInfo == nil || len(two.ImageInfo.Images) != 2 {
+		t.Fatalf("multi image info = %+v", two.ImageInfo)
+	}
+	if two.ImageInfo.Images[0].Cached || !two.ImageInfo.Images[1].Cached || two.ImageInfo.Cached {
+		t.Fatalf("multi image cache alignment = %+v", two.ImageInfo)
+	}
+	if msgs[25].Text != "链接附件 https://example.com/link" || msgs[25].ContentTypeName != "链接" {
+		t.Fatalf("url-only attachment text = %q label = %q", msgs[25].Text, msgs[25].ContentTypeName)
 	}
 
 	total, plain, err := r.Messages(f.cids["plain"], Query{Limit: 0})

@@ -211,7 +211,7 @@ func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, 
 	content := jsonObject(contentRaw)
 	rowExt := jsonObject(extRaw)
 
-	text, card := contentText(ct, content, rowExt)
+	text, card := contentText(ct, content, rowExt, attRaw)
 	ownText := text
 	quote := r.resolveQuote(ct, cid, rowExt)
 	reactions := parseReactions(rowExt)
@@ -231,15 +231,11 @@ func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, 
 		Text: cleanText(text), CreatedAt: created, CreatedAtStr: formatMS(created),
 		RecallStatus: recall, AtIDs: map[string]string{}, Card: card,
 		Quote: quote, Reactions: reactions, ownText: cleanText(ownText),
-		Media: parseMedia(ct, content), Contact: parseContact(ct, content), Ding: parseDing(ct, content),
+		Media: parseMedia(ct, content, attRaw), Contact: parseContact(ct, content), Ding: parseDing(ct, content),
 	}
-	if n, ok := contentTypeNames[ct]; ok {
-		m.ContentTypeName = n
-		if ct == CTWorkCard && card == nil {
-			m.ContentTypeName = "语音"
-		}
-	} else {
-		m.ContentTypeName = "未知(" + strconv.FormatInt(ct, 10) + ")"
+	m.ContentTypeName = typeName(ct, content, rowExt, attRaw)
+	if ct == CTWorkCard && card == nil {
+		m.ContentTypeName = "语音"
 	}
 	m.SenderName = cleanText(r.UserName(cid, sender))
 	m.IsMine = r.myUID != 0 && sender == r.myUID
@@ -293,7 +289,7 @@ func jsonObject(raw string) map[string]any {
 	return m
 }
 
-func contentText(ct int64, content, rowExt map[string]any) (string, *WorkCard) {
+func contentText(ct int64, content, rowExt map[string]any, attRaw string) (string, *WorkCard) {
 	switch ct {
 	case CTText:
 		return sqlitex.Str(content["text"]), nil
@@ -307,7 +303,7 @@ func contentText(ct int64, content, rowExt map[string]any) (string, *WorkCard) {
 	case CTFile:
 		return "[文件]", nil
 	case CTCloudFile, CTFileCard:
-		if fileAttached(content, rowExt) {
+		if fileAttached(content, rowExt, attRaw) {
 			return "[文件]", nil
 		}
 		return sqlitex.Str(content["text"]), nil
@@ -329,7 +325,7 @@ func contentText(ct int64, content, rowExt map[string]any) (string, *WorkCard) {
 	case CTSchedule:
 		return dingText(content), nil
 	case CTMedia:
-		if t := mediaText(content); t != "" {
+		if t := mediaText(content, attRaw); t != "" {
 			return t, nil
 		}
 		return sqlitex.Str(content["text"]), nil
@@ -340,9 +336,24 @@ func contentText(ct int64, content, rowExt map[string]any) (string, *WorkCard) {
 	}
 }
 
-func fileAttached(content, rowExt map[string]any) bool {
+func fileAttached(content, rowExt map[string]any, attRaw string) bool {
 	ext := firstAttachmentExt(content)
-	return firstNonEmpty(sqlitex.Str(ext["f_name"]), sqlitex.Str(rowExt["sp_fName"])) != ""
+	if firstNonEmpty(sqlitex.Str(ext["f_name"]), sqlitex.Str(rowExt["sp_fName"])) != "" {
+		return true
+	}
+	att := primaryAttachment(content, attRaw)
+	aext := asMap(att["extension"])
+	return firstNonEmpty(sqlitex.Str(aext["f_name"]), sqlitex.Str(att["filename"])) != ""
+}
+
+func primaryAttachment(content map[string]any, attRaw string) map[string]any {
+	if attRaw != "" {
+		var list []any
+		if json.Unmarshal([]byte(attRaw), &list) == nil && len(list) > 0 {
+			return asMap(list[0])
+		}
+	}
+	return firstAttachment(content)
 }
 
 func asMap(v any) map[string]any {
@@ -512,8 +523,8 @@ func dingText(content map[string]any) string {
 	return sqlitex.Str(content["text"])
 }
 
-func mediaText(content map[string]any) string {
-	att := firstAttachment(content)
+func mediaText(content map[string]any, attRaw string) string {
+	att := primaryAttachment(content, attRaw)
 	ext := asMap(att["extension"])
 	var parts []string
 	if ft := sqlitex.Str(ext["fileType"]); ft != "" {
@@ -523,10 +534,7 @@ func mediaText(content map[string]any) string {
 		parts = append(parts, strconv.FormatInt(d, 10)+"s")
 	}
 	if len(parts) == 0 {
-		if len(att) == 0 {
-			return ""
-		}
-		return "[媒体]"
+		return ""
 	}
 	return "[媒体: " + strings.Join(parts, " ") + "]"
 }
@@ -567,11 +575,11 @@ func parseInteractiveCard(ct int64, content, rowExt map[string]any) *WorkCard {
 	return &WorkCard{Kind: contentTypeNames[ct], Title: title, Body: body, URL: url}
 }
 
-func parseMedia(ct int64, content map[string]any) *MediaLink {
+func parseMedia(ct int64, content map[string]any, attRaw string) *MediaLink {
 	if ct != CTMedia {
 		return nil
 	}
-	att := firstAttachment(content)
+	att := primaryAttachment(content, attRaw)
 	ext := asMap(att["extension"])
 	media := &MediaLink{
 		URL:      sqlitex.Str(att["url"]),
@@ -699,10 +707,10 @@ func (r *Reader) lookupQuote(table string, mid int64, sourceCID string) *Quote {
 	}
 	contentMap := jsonObject(sqlitex.Str(content))
 	rowExt := jsonObject(sqlitex.Str(ext))
-	text, _ := contentText(sqlitex.Int(ct), contentMap, rowExt)
+	text, _ := contentText(sqlitex.Int(ct), contentMap, rowExt, sqlitex.Str(atts))
 	text = cleanText(text)
 	if text == "" {
-		text = "[" + typeName(sqlitex.Int(ct)) + "]"
+		text = "[" + typeName(sqlitex.Int(ct), contentMap, rowExt, sqlitex.Str(atts)) + "]"
 	}
 	if truncated := truncRunes(text, 100); truncated != text {
 		text = truncated + "…"
@@ -718,7 +726,19 @@ func (r *Reader) lookupQuote(table string, mid int64, sourceCID string) *Quote {
 	}
 }
 
-func typeName(ct int64) string {
+func typeName(ct int64, content, rowExt map[string]any, attRaw string) string {
+	switch ct {
+	case CTMedia:
+		if mediaText(content, attRaw) != "" {
+			return "媒体"
+		}
+		return "链接"
+	case CTCloudFile:
+		if fileAttached(content, rowExt, attRaw) {
+			return "云盘文件"
+		}
+		return "位置"
+	}
 	if n, ok := contentTypeNames[ct]; ok {
 		return n
 	}
@@ -939,12 +959,16 @@ func (r *Reader) imageInfo(cid string, mid int64, content map[string]any) *Image
 		for rows.Next() {
 			var url, lp, typ any
 			rows.Scan(&url, &lp, &typ)
+			u := sqlitex.Str(url)
 			p := sqlitex.Str(lp)
-			st, err := os.Stat(p)
-			if p == "" || err != nil || st.Size() <= 500 {
+			if u == "" && p == "" {
 				continue
 			}
-			u := sqlitex.Str(url)
+			cached := false
+			var size int64
+			if st, err := os.Stat(p); err == nil && st.Size() > 500 {
+				cached, size = true, st.Size()
+			}
 			isThumb := sqlitex.Int(typ) == 1 || thumbSuffix.MatchString(u)
 			base := thumbSuffix.ReplaceAllString(u, "")
 			if base == "" {
@@ -956,7 +980,7 @@ func (r *Reader) imageInfo(cid string, mid int64, content map[string]any) *Image
 				byBase[base] = pr
 				order = append(order, base)
 			}
-			img := &Image{FileSize: st.Size(), URL: u, Cached: true, LocalPath: p}
+			img := &Image{FileSize: size, URL: u, Cached: cached, LocalPath: p}
 			if isThumb {
 				pr.thumb = img
 			} else {
@@ -968,9 +992,10 @@ func (r *Reader) imageInfo(cid string, mid int64, content map[string]any) *Image
 	for _, b := range order {
 		pr := byBase[b]
 		img := pr.orig
-		if img == nil {
+		if img == nil || (!img.Cached && pr.thumb != nil && pr.thumb.Cached) {
 			img = pr.thumb
-		} else {
+		}
+		if img == pr.orig {
 			img.IsOriginal = true
 		}
 		info.Images = append(info.Images, *img)
@@ -984,7 +1009,7 @@ func (r *Reader) imageInfo(cid string, mid int64, content map[string]any) *Image
 	}
 	if len(info.Images) > 0 {
 		p := info.Images[0]
-		info.FileSize, info.URL, info.Cached, info.LocalPath, info.IsOriginal = p.FileSize, p.URL, true, p.LocalPath, p.IsOriginal
+		info.FileSize, info.URL, info.Cached, info.LocalPath, info.IsOriginal = p.FileSize, p.URL, p.Cached, p.LocalPath, p.IsOriginal
 	}
 	return info
 }
