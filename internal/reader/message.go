@@ -11,21 +11,29 @@ import (
 )
 
 const (
-	CTText     = 1
-	CTImage    = 2
-	CTWorkCard = 300
-	CTFile     = 501
-	CTRichText = 1200
-	CTCall     = 1101
-	CTApproval = 1400
-	CTQuote    = 3100
+	CTText            = 1
+	CTImage           = 2
+	CTMedia           = 202
+	CTWorkCard        = 300
+	CTCloudFile       = 500
+	CTFile            = 501
+	CTFileCard        = 503
+	CTForward         = 1500
+	CTSchedule        = 1600
+	CTContact         = 600
+	CTRichText        = 1200
+	CTCall            = 1101
+	CTApproval        = 1400
+	CTInteractiveCard = 2900
+	CTMiniAppCard     = 2950
+	CTQuote           = 3100
 )
 
 var contentTypeNames = map[int64]string{
-	1: "文本", 2: "图片", 4: "文件", 102: "系统消息", 104: "系统通知", 202: "链接",
-	300: "工作通知", 400: "视频", 500: "位置", 501: "文件", 503: "文件", 1101: "通话",
-	1200: "富文本", 1201: "交互卡片", 1202: "系统提示", 1400: "审批", 1500: "任务",
-	1600: "日程", 2900: "互动卡片", 2950: "小程序卡片", 3100: "引用消息",
+	CTText: "文本", CTImage: "图片", 4: "文件", 102: "系统消息", 104: "系统通知", CTMedia: "媒体",
+	CTWorkCard: "工作通知", 400: "视频", CTCloudFile: "云盘文件", CTFile: "文件", CTFileCard: "文件", CTCall: "通话",
+	CTRichText: "富文本", 1201: "交互卡片", 1202: "系统提示", CTApproval: "审批", CTForward: "任务",
+	CTSchedule: "日程", CTInteractiveCard: "互动卡片", CTMiniAppCard: "小程序卡片", CTContact: "名片", CTQuote: "引用消息",
 }
 
 type Attachment struct {
@@ -60,8 +68,10 @@ type ImageInfo struct {
 
 type WorkCard struct {
 	App    string      `json:"app"`
+	Kind   string      `json:"kind,omitempty"`
 	Title  string      `json:"title"`
 	Body   string      `json:"body,omitempty"`
+	URL    string      `json:"url,omitempty"`
 	Fields []CardField `json:"fields,omitempty"`
 	Author string      `json:"author,omitempty"`
 	Files  int         `json:"files,omitempty"`
@@ -72,10 +82,51 @@ type CardField struct {
 	Value string `json:"value"`
 }
 
+type Quote struct {
+	Mid          int64  `json:"mid"`
+	CID          string `json:"cid"`
+	SenderID     int64  `json:"sender_id"`
+	SenderName   string `json:"sender_name"`
+	CreatedAtStr string `json:"created_at_str"`
+	Text         string `json:"text"`
+}
+
+type Emotion struct {
+	Name  string `json:"name"`
+	Count int64  `json:"count"`
+}
+
+type Reactions struct {
+	EmotionCount   int64     `json:"emotion_count"`
+	SampleEmotions []Emotion `json:"sample_emotions,omitempty"`
+}
+
+type MediaLink struct {
+	URL      string `json:"url,omitempty"`
+	Duration int64  `json:"duration,omitempty"`
+	FileType string `json:"file_type,omitempty"`
+	Size     int64  `json:"size,omitempty"`
+}
+
+type Contact struct {
+	Name  string `json:"name,omitempty"`
+	Phone string `json:"phone,omitempty"`
+	UID   string `json:"uid,omitempty"`
+}
+
+type Ding struct {
+	Content string `json:"content"`
+	BizType string `json:"biz_type,omitempty"`
+}
+
 func (c *WorkCard) Text() string {
 	var b strings.Builder
-	if c.App != "" {
-		b.WriteString("【" + c.App + "】")
+	prefix := c.App
+	if prefix == "" {
+		prefix = c.Kind
+	}
+	if prefix != "" {
+		b.WriteString("【" + prefix + "】")
 	}
 	b.WriteString(c.Title)
 	if c.Body != "" {
@@ -103,6 +154,11 @@ type Message struct {
 	Attachments       []Attachment      `json:"attachments"`
 	ImageInfo         *ImageInfo        `json:"image_info,omitempty"`
 	Card              *WorkCard         `json:"card,omitempty"`
+	Quote             *Quote            `json:"quote,omitempty"`
+	Reactions         *Reactions        `json:"reactions,omitempty"`
+	Media             *MediaLink        `json:"media,omitempty"`
+	Contact           *Contact          `json:"contact,omitempty"`
+	Ding              *Ding             `json:"ding,omitempty"`
 	IsMine            bool              `json:"is_mine"`
 	MentionsMe        bool              `json:"mentions_me"`
 	MentionsAll       bool              `json:"mentions_all"`
@@ -112,7 +168,9 @@ type Message struct {
 	blurredPath string
 }
 
-const msgCols = `mid, cid, senderId, createdAt, contentType, content, recallStatus, atIds, attachments, creatorType`
+const msgCols = `mid, cid, senderId, createdAt, contentType, content, recallStatus, atIds, attachments, creatorType, extension`
+
+const msgColsLegacy = `mid, cid, senderId, createdAt, contentType, content, recallStatus, atIds, attachments, creatorType, NULL AS extension`
 
 type rowsScanner interface {
 	Next() bool
@@ -121,12 +179,12 @@ type rowsScanner interface {
 }
 
 func (r *Reader) scanMessage(rows rowsScanner, withImages bool) (Message, error) {
-	var mid, cid, sender, created, ct, content, recall, atIDs, atts, creator any
-	if err := rows.Scan(&mid, &cid, &sender, &created, &ct, &content, &recall, &atIDs, &atts, &creator); err != nil {
+	var mid, cid, sender, created, ct, content, recall, atIDs, atts, creator, ext any
+	if err := rows.Scan(&mid, &cid, &sender, &created, &ct, &content, &recall, &atIDs, &atts, &creator, &ext); err != nil {
 		return Message{}, err
 	}
 	m := r.parseMessage(sqlitex.Int(mid), sqlitex.Str(cid), sqlitex.Int(sender), sqlitex.Int(created),
-		sqlitex.Int(ct), sqlitex.Str(content), sqlitex.Int(recall), sqlitex.Str(atIDs), sqlitex.Str(atts), withImages)
+		sqlitex.Int(ct), sqlitex.Str(content), sqlitex.Int(recall), sqlitex.Str(atIDs), sqlitex.Str(atts), sqlitex.Str(ext), withImages)
 	if sqlitex.Int(creator) == 2 || m.ContentType == 102 || m.ContentType == 104 || m.ContentType == 1202 {
 		m.IsSystem, m.IsMine, m.MentionsMe = true, false, false
 	}
@@ -147,52 +205,36 @@ func (r *Reader) scanMessages(rows rowsScanner, withImages bool) ([]Message, err
 }
 
 func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, contentRaw string,
-	recall int64, atRaw, attRaw string, withImages bool) Message {
+	recall int64, atRaw, attRaw, extRaw string, withImages bool) Message {
 
-	content := map[string]any{}
-	if contentRaw != "" {
-		if json.Unmarshal([]byte(contentRaw), &content) != nil {
-			content = map[string]any{"text": contentRaw}
-		}
+	content := jsonObject(contentRaw)
+	rowExt := jsonObject(extRaw)
+
+	text, card := contentText(ct, content, rowExt)
+	ownText := text
+	quote := r.resolveQuote(ct, cid, rowExt)
+	reactions := parseReactions(rowExt)
+	if quote != nil {
+		text = quoteLine(quote) + "\n" + text
 	}
-
-	var text string
-	var card *WorkCard
-	switch ct {
-	case CTText:
-		text = sqlitex.Str(content["text"])
-	case CTImage:
-		text = "[图片]"
-	case CTWorkCard:
-		if card = parseWorkCard(content); card != nil {
-			text = card.Text()
+	if line := reactionsLine(reactions); line != "" {
+		if strings.TrimSpace(text) != "" {
+			text += "\n" + line
 		} else {
-			text = "[语音]"
+			text = line
 		}
-	case CTFile:
-		text = "[文件]"
-	case CTRichText, 1201, 1202:
-		text = richText(content)
-	case CTQuote:
-		text = quoteText(content)
-	case 2900, 2950:
-		text = cardText(content)
-	case CTApproval:
-		text = approvalText(content)
-	case CTCall:
-		text = "[通话记录]"
-	default:
-		text = sqlitex.Str(content["text"])
 	}
 
 	m := Message{
 		ID: mid, CID: cid, SenderID: sender, ContentType: ct,
 		Text: cleanText(text), CreatedAt: created, CreatedAtStr: formatMS(created),
 		RecallStatus: recall, AtIDs: map[string]string{}, Card: card,
+		Quote: quote, Reactions: reactions,
+		Media: parseMedia(ct, content), Contact: parseContact(ct, content), Ding: parseDing(ct, content),
 	}
 	if n, ok := contentTypeNames[ct]; ok {
 		m.ContentTypeName = n
-		if ct == CTWorkCard && text == "[语音]" {
+		if ct == CTWorkCard && card == nil {
 			m.ContentTypeName = "语音"
 		}
 	} else {
@@ -217,12 +259,12 @@ func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, 
 			}
 		}
 	}
-	if strings.Contains(m.Text, "@所有人") {
+	if strings.Contains(ownText, "@所有人") {
 		m.MentionsAll = true
 	}
 
-	m.Attachments = parseAttachments(attRaw, content)
-	m.searchText = buildSearchText(content, attRaw, m.Text, card)
+	m.Attachments = parseAttachments(attRaw, content, rowExt)
+	m.searchText = buildSearchText(content, rowExt, attRaw, m.Text, card)
 	m.blurredPath = sqlitex.Str(content["blurredPath"])
 	if withImages {
 		r.attachImage(&m)
@@ -231,8 +273,57 @@ func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, 
 }
 
 func (r *Reader) attachImage(m *Message) {
-	if m.ContentType == CTImage || strings.Contains(m.Text, "[图片]") {
+	if m.ContentType == CTImage {
 		m.ImageInfo = r.imageInfo(m.CID, m.ID, map[string]any{"blurredPath": m.blurredPath})
+	}
+}
+
+func jsonObject(raw string) map[string]any {
+	m := map[string]any{}
+	if raw != "" {
+		if json.Unmarshal([]byte(raw), &m) != nil {
+			m = map[string]any{"text": raw}
+		}
+	}
+	return m
+}
+
+func contentText(ct int64, content, rowExt map[string]any) (string, *WorkCard) {
+	switch ct {
+	case CTText:
+		return sqlitex.Str(content["text"]), nil
+	case CTImage:
+		return "[图片]", nil
+	case CTWorkCard:
+		if card := parseWorkCard(content); card != nil {
+			return card.Text(), card
+		}
+		return "[语音]", nil
+	case CTFile, CTCloudFile, CTFileCard:
+		return "[文件]", nil
+	case CTRichText, 1201, 1202:
+		return richText(content), nil
+	case CTQuote:
+		return quotePayloadText(content), nil
+	case CTInteractiveCard, CTMiniAppCard:
+		if card := parseInteractiveCard(ct, content, rowExt); card != nil {
+			return card.Text(), card
+		}
+		return "[" + contentTypeNames[ct] + "]", nil
+	case CTApproval:
+		return approvalText(content), nil
+	case CTCall:
+		return "[通话记录]", nil
+	case CTForward:
+		return forwardText(content), nil
+	case CTSchedule:
+		return dingText(content), nil
+	case CTMedia:
+		return mediaText(content), nil
+	case CTContact:
+		return contactText(content), nil
+	default:
+		return sqlitex.Str(content["text"]), nil
 	}
 }
 
@@ -257,6 +348,14 @@ func firstAttachmentExt(content map[string]any) map[string]any {
 	return asMap(asMap(atts[0])["extension"])
 }
 
+func firstAttachment(content map[string]any) map[string]any {
+	atts, _ := content["attachments"].([]any)
+	if len(atts) == 0 {
+		return map[string]any{}
+	}
+	return asMap(atts[0])
+}
+
 func richText(content map[string]any) string {
 	ext := firstAttachmentExt(content)
 	if md := sqlitex.Str(ext["markdown"]); md != "" {
@@ -275,8 +374,14 @@ func richText(content map[string]any) string {
 	return sqlitex.Str(ext["desc"])
 }
 
-func quoteText(content map[string]any) string {
+func quotePayloadText(content map[string]any) string {
 	ext := firstAttachmentExt(content)
+	if t := renderPayloadV2(asMap(ext["payloadV2"])); t != "" {
+		return t
+	}
+	if t := renderPayloadV1(asMap(ext["payload"])); t != "" {
+		return t
+	}
 	if d := sqlitex.Str(ext["desc"]); d != "" {
 		return d
 	}
@@ -286,18 +391,335 @@ func quoteText(content map[string]any) string {
 	return sqlitex.Str(content["text"])
 }
 
-func cardText(content map[string]any) string {
+func renderPayloadV2(pv2 map[string]any) string {
+	contents, _ := pv2["contents"].([]any)
+	var b strings.Builder
+	for _, raw := range contents {
+		text := asMap(asMap(raw)["text"])
+		renderPayloadItems(&b, asSlice(text["items"]))
+	}
+	return normalizeRichText(b.String())
+}
+
+func renderPayloadItems(b *strings.Builder, items []any) {
+	for _, raw := range items {
+		item := asMap(raw)
+		data := asMap(item["data"])
+		switch sqlitex.Str(item["type"]) {
+		case "text":
+			b.WriteString(sqlitex.Str(data["text"]))
+		case "at":
+			name := firstNonEmpty(sqlitex.Str(data["nick"]), sqlitex.Str(data["uid"]))
+			if name != "" {
+				b.WriteString("@" + name)
+			}
+		case "link":
+			b.WriteString(firstNonEmpty(sqlitex.Str(data["text"]), sqlitex.Str(data["url"])))
+		case "image":
+			b.WriteString("[图片]")
+		case "video":
+			b.WriteString(videoLabel(data))
+		case "newLine":
+			b.WriteString("\n")
+		case "orderedList", "unorderedList":
+			for _, li := range asSlice(data["items"]) {
+				item := asMap(li)
+				var ib strings.Builder
+				renderPayloadItems(&ib, asSlice(item["content"]))
+				line := strings.TrimSpace(ib.String())
+				if line == "" {
+					continue
+				}
+				b.WriteString(sqlitex.Str(item["prefix"]) + line + "\n")
+			}
+		}
+	}
+}
+
+func renderPayloadV1(payload map[string]any) string {
+	var b strings.Builder
+	for _, raw := range asSlice(payload["items"]) {
+		item := asMap(raw)
+		switch sqlitex.Str(item["type"]) {
+		case "rt":
+			for _, run := range asSlice(asMap(item["value"])["textRuns"]) {
+				b.WriteString(sqlitex.Str(asMap(run)["text"]))
+			}
+		case "img":
+			b.WriteString("[图片]")
+		}
+	}
+	return normalizeRichText(b.String())
+}
+
+func videoLabel(data map[string]any) string {
+	if d := sqlitex.Int(data["duration"]); d > 0 {
+		return "[视频 " + strconv.FormatInt(d, 10) + "s]"
+	}
+	return "[视频]"
+}
+
+func normalizeRichText(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	lines := strings.Split(s, "\n")
+	for i := range lines {
+		lines[i] = strings.TrimRight(lines[i], " \t")
+	}
+	s = strings.Join(lines, "\n")
+	for strings.Contains(s, "\n\n\n") {
+		s = strings.ReplaceAll(s, "\n\n\n", "\n\n")
+	}
+	return strings.TrimSpace(s)
+}
+
+func forwardText(content map[string]any) string {
 	ext := firstAttachmentExt(content)
-	if d := sqlitex.Str(ext["searchDesc"]); d != "" {
+	title := normalizeNewlines(sqlitex.Str(ext["title"]))
+	summary := normalizeNewlines(sqlitex.Str(ext["summary"]))
+	switch {
+	case title != "" && summary != "":
+		return title + "\n" + summary
+	case title != "":
+		return title
+	case summary != "":
+		return summary
+	}
+	return sqlitex.Str(content["text"])
+}
+
+func dingText(content map[string]any) string {
+	if d := normalizeNewlines(sqlitex.Str(firstAttachmentExt(content)["dingContent"])); d != "" {
 		return d
 	}
-	if i18n := asMap(ext["LastMessageI18n"]); sqlitex.Str(i18n["zh_CN"]) != "" {
-		return sqlitex.Str(i18n["zh_CN"])
+	return sqlitex.Str(content["text"])
+}
+
+func mediaText(content map[string]any) string {
+	ext := asMap(firstAttachment(content)["extension"])
+	var parts []string
+	if ft := sqlitex.Str(ext["fileType"]); ft != "" {
+		parts = append(parts, ft)
 	}
-	if d := sqlitex.Str(ext["interactiveCardLastMessage"]); d != "" {
-		return d
+	if d := sqlitex.Int(ext["duration"]); d > 0 {
+		parts = append(parts, strconv.FormatInt(d, 10)+"s")
 	}
-	return sqlitex.Str(ext["title"])
+	if len(parts) == 0 {
+		return "[媒体]"
+	}
+	return "[媒体: " + strings.Join(parts, " ") + "]"
+}
+
+func contactText(content map[string]any) string {
+	ext := firstAttachmentExt(content)
+	name := strings.TrimSpace(sqlitex.Str(ext["name"]))
+	phone := strings.TrimSpace(sqlitex.Str(ext["phone"]))
+	switch {
+	case name != "" && phone != "":
+		return "[名片: " + name + " " + phone + "]"
+	case name != "":
+		return "[名片: " + name + "]"
+	case phone != "":
+		return "[名片: " + phone + "]"
+	}
+	return "[名片]"
+}
+
+func parseInteractiveCard(ct int64, content, rowExt map[string]any) *WorkCard {
+	ext := firstAttachmentExt(content)
+	i18n := asMap(ext["LastMessageI18n"])
+	if len(i18n) == 0 {
+		i18n = asMap(rowExt["LastMessageI18n"])
+	}
+	title := firstNonEmpty(sqlitex.Str(rowExt["biz_custom_title"]), sqlitex.Str(ext["searchDesc"]), sqlitex.Str(ext["title"]))
+	body := firstNonEmpty(sqlitex.Str(rowExt["biz_custom_desc"]), sqlitex.Str(i18n["zh_CN"]), sqlitex.Str(ext["interactiveCardLastMessage"]), sqlitex.Str(ext["searchDesc"]), sqlitex.Str(ext["title"]))
+	if title == "" {
+		title, body = body, ""
+	}
+	if body == title {
+		body = ""
+	}
+	url := sqlitex.Str(rowExt["biz_custom_action_url"])
+	if title == "" && body == "" && url == "" {
+		return nil
+	}
+	return &WorkCard{Kind: contentTypeNames[ct], Title: title, Body: body, URL: url}
+}
+
+func parseMedia(ct int64, content map[string]any) *MediaLink {
+	if ct != CTMedia {
+		return nil
+	}
+	att := firstAttachment(content)
+	ext := asMap(att["extension"])
+	media := &MediaLink{
+		URL:      sqlitex.Str(att["url"]),
+		Duration: sqlitex.Int(ext["duration"]),
+		FileType: sqlitex.Str(ext["fileType"]),
+		Size:     sqlitex.Int(att["size"]),
+	}
+	if media.URL == "" && media.Duration == 0 && media.FileType == "" && media.Size == 0 {
+		return nil
+	}
+	return media
+}
+
+func parseContact(ct int64, content map[string]any) *Contact {
+	if ct != CTContact {
+		return nil
+	}
+	ext := firstAttachmentExt(content)
+	c := &Contact{Name: sqlitex.Str(ext["name"]), Phone: sqlitex.Str(ext["phone"]), UID: sqlitex.Str(ext["uid"])}
+	if c.Name == "" && c.Phone == "" && c.UID == "" {
+		return nil
+	}
+	return c
+}
+
+func parseDing(ct int64, content map[string]any) *Ding {
+	if ct != CTSchedule {
+		return nil
+	}
+	ext := firstAttachmentExt(content)
+	d := &Ding{Content: normalizeNewlines(sqlitex.Str(ext["dingContent"])), BizType: sqlitex.Str(ext["dingBizType"])}
+	if d.Content == "" && d.BizType == "" {
+		return nil
+	}
+	return d
+}
+
+func parseReactions(rowExt map[string]any) *Reactions {
+	inter := asMap(rowExt["interaction"])
+	if len(inter) == 0 {
+		return nil
+	}
+	count := sqlitex.Int(inter["emotionCount"])
+	var list []Emotion
+	for _, raw := range asSlice(inter["sampleEmotions"]) {
+		e := asMap(raw)
+		name := sqlitex.Str(e["name"])
+		n := sqlitex.Int(e["count"])
+		if name == "" || n <= 0 {
+			continue
+		}
+		list = append(list, Emotion{Name: name, Count: n})
+	}
+	if count <= 0 && len(list) == 0 {
+		return nil
+	}
+	return &Reactions{EmotionCount: count, SampleEmotions: list}
+}
+
+func reactionsLine(r *Reactions) string {
+	if r == nil {
+		return ""
+	}
+	var parts []string
+	for _, e := range r.SampleEmotions {
+		parts = append(parts, e.Name+"×"+strconv.FormatInt(e.Count, 10))
+	}
+	if len(parts) == 0 && r.EmotionCount > 0 {
+		parts = append(parts, "×"+strconv.FormatInt(r.EmotionCount, 10))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "[回应: " + strings.Join(parts, ", ") + "]"
+}
+
+func quoteLine(q *Quote) string {
+	if q == nil {
+		return ""
+	}
+	if q.SenderName != "" {
+		return "[引用 " + q.SenderName + ": " + q.Text + "]"
+	}
+	return "[引用: " + q.Text + "]"
+}
+
+func (r *Reader) resolveQuote(ct int64, cid string, rowExt map[string]any) *Quote {
+	if ct != CTQuote {
+		return nil
+	}
+	sourceMid := sqlitex.Int(rowExt["topicSourceMsgId"])
+	if sourceMid == 0 {
+		return nil
+	}
+	sourceCID := sqlitex.Str(rowExt["topicSourceCid"])
+	if sourceCID == "" {
+		sourceCID = cid
+	}
+	table := r.cidTable[sourceCID]
+	if table == "" {
+		table = r.cidTable[cid]
+	}
+	if table == "" {
+		return nil
+	}
+	key := table + "/" + strconv.FormatInt(sourceMid, 10)
+	if hit, ok := r.quoteCache[key]; ok {
+		return hit.quote
+	}
+	quote := r.lookupQuote(table, sourceMid, sourceCID)
+	r.quoteCache[key] = &quoteHit{quote: quote}
+	return quote
+}
+
+func (r *Reader) lookupQuote(table string, mid int64, sourceCID string) *Quote {
+	var cid, sender, created, ct, content, atts, ext any
+	extCol := `extension`
+	if !r.hasExt[table] {
+		extCol = `NULL AS extension`
+	}
+	query := `SELECT cid, senderId, createdAt, contentType, content, attachments, ` + extCol + ` FROM "` + table + `" WHERE mid = ?`
+	args := []any{mid}
+	if sourceCID != "" {
+		query += ` AND cid = ?`
+		args = append(args, sourceCID)
+	}
+	row := r.db.QueryRow(query+` LIMIT 1`, args...)
+	if err := row.Scan(&cid, &sender, &created, &ct, &content, &atts, &ext); err != nil {
+		return nil
+	}
+	contentMap := jsonObject(sqlitex.Str(content))
+	rowExt := jsonObject(sqlitex.Str(ext))
+	text, _ := contentText(sqlitex.Int(ct), contentMap, rowExt)
+	text = cleanText(text)
+	if text == "" {
+		text = "[" + typeName(sqlitex.Int(ct)) + "]"
+	}
+	if truncated := truncRunes(text, 100); truncated != text {
+		text = truncated + "…"
+	}
+	resultCID := sqlitex.Str(cid)
+	if resultCID == "" {
+		resultCID = sourceCID
+	}
+	return &Quote{
+		Mid: mid, CID: resultCID, SenderID: sqlitex.Int(sender),
+		SenderName:   cleanText(r.UserName(resultCID, sqlitex.Int(sender))),
+		CreatedAtStr: formatMS(sqlitex.Int(created)), Text: text,
+	}
+}
+
+func typeName(ct int64) string {
+	if n, ok := contentTypeNames[ct]; ok {
+		return n
+	}
+	return "未知(" + strconv.FormatInt(ct, 10) + ")"
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func asSlice(v any) []any {
+	s, _ := v.([]any)
+	return s
 }
 
 func approvalText(content map[string]any) string {
@@ -358,18 +780,21 @@ func resolveLocal(a *Attachment, candidates ...string) {
 	a.LocalAvailable = new(false)
 }
 
-func decodeAttachment(att, ext map[string]any, fromColumn bool, byName map[string]string) Attachment {
+func decodeAttachment(att, ext, rowExt map[string]any, fromColumn bool, byName map[string]string) Attachment {
 	a := Attachment{Type: sqlitex.Int(att["type"]), URL: sqlitex.Str(att["url"]), Size: sqlitex.Int(att["size"])}
-	a.Filename = sqlitex.Str(ext["f_name"])
-	if a.Filename != "" || (fromColumn && a.Type == CTFile) {
+	a.Filename = firstNonEmpty(sqlitex.Str(ext["f_name"]), sqlitex.Str(rowExt["sp_fName"]))
+	if a.Filename != "" || (fromColumn && (a.Type == CTFile || a.Type == CTFileCard || a.Type == CTCloudFile)) {
 		a.FileSize = sqlitex.Int(ext["f_size"])
-		a.FileType = sqlitex.Str(ext["f_type"])
+		if a.FileSize == 0 {
+			a.FileSize = sqlitex.Int(rowExt["sp_fSize"])
+		}
+		a.FileType = firstNonEmpty(sqlitex.Str(ext["f_type"]), sqlitex.Str(ext["content_type"]), sqlitex.Str(ext["type"]))
 		resolveLocal(&a, sqlitex.Str(ext["path"]), sqlitex.Str(att["filepath"]), byName[a.Filename])
 	}
 	return a
 }
 
-func parseAttachments(raw string, content map[string]any) []Attachment {
+func parseAttachments(raw string, content, rowExt map[string]any) []Attachment {
 	out := []Attachment{}
 	contentAtts, _ := content["attachments"].([]any)
 	byName := map[string]string{}
@@ -391,7 +816,7 @@ func parseAttachments(raw string, content map[string]any) []Attachment {
 			for _, item := range list {
 				att := asMap(item)
 				ext := asMap(att["extension"])
-				out = append(out, decodeAttachment(att, ext, true, byName))
+				out = append(out, decodeAttachment(att, ext, rowExt, true, byName))
 			}
 		}
 	}
@@ -400,7 +825,7 @@ func parseAttachments(raw string, content map[string]any) []Attachment {
 		for _, item := range contentAtts {
 			att := asMap(item)
 			ext := asMap(att["extension"])
-			a := decodeAttachment(att, ext, false, nil)
+			a := decodeAttachment(att, ext, rowExt, false, nil)
 			if md := sqlitex.Str(ext["markdown"]); md != "" {
 				a.Markdown = truncRunes(md, 500)
 			}
@@ -415,7 +840,11 @@ func parseAttachments(raw string, content map[string]any) []Attachment {
 
 var thumbSuffix = regexp.MustCompile(`_\d+x\d+q\d+\.[a-z]+_(\.[a-z]+)?$`)
 
-var searchTextKeys = []string{"markdown", "title", "desc", "searchDesc", "interactiveCardLastMessage", "f_name", "filename", "h_tl", "b_tl", "b_content", "author"}
+var searchTextKeys = []string{
+	"markdown", "title", "desc", "searchDesc", "interactiveCardLastMessage", "f_name", "filename",
+	"h_tl", "b_tl", "b_content", "author", "summary", "dingContent", "biz_custom_title", "biz_custom_desc",
+	"biz_custom_action_url", "sp_fName", "name", "phone",
+}
 
 func writeSearchValue(b *strings.Builder, s string) {
 	if s != "" {
@@ -445,10 +874,11 @@ func writeSearchExtension(b *strings.Builder, ext map[string]any) {
 	}
 }
 
-func buildSearchText(content map[string]any, attRaw, text string, card *WorkCard) string {
+func buildSearchText(content, rowExt map[string]any, attRaw, text string, card *WorkCard) string {
 	var b strings.Builder
 	writeSearchValue(&b, text)
 	writeSearchValue(&b, sqlitex.Str(content["text"]))
+	writeSearchExtension(&b, rowExt)
 	if atts, ok := content["attachments"].([]any); ok {
 		for _, ca := range atts {
 			cam := asMap(ca)
@@ -468,8 +898,10 @@ func buildSearchText(content map[string]any, attRaw, text string, card *WorkCard
 	}
 	if card != nil {
 		writeSearchValue(&b, card.App)
+		writeSearchValue(&b, card.Kind)
 		writeSearchValue(&b, card.Title)
 		writeSearchValue(&b, card.Body)
+		writeSearchValue(&b, card.URL)
 		writeSearchValue(&b, card.Author)
 		for _, f := range card.Fields {
 			writeSearchValue(&b, f.Name)

@@ -13,15 +13,21 @@ import (
 )
 
 type Reader struct {
-	path     string
-	db       *sql.DB
-	myUID    int64
-	users    map[int64]User
-	nicks    map[string]map[int64]string
-	convs    []Conversation
-	convByID map[string]*Conversation
-	cidTable map[string]string
-	tables   []string
+	path       string
+	db         *sql.DB
+	myUID      int64
+	users      map[int64]User
+	nicks      map[string]map[int64]string
+	convs      []Conversation
+	convByID   map[string]*Conversation
+	cidTable   map[string]string
+	tables     []string
+	quoteCache map[string]*quoteHit
+	hasExt     map[string]bool
+}
+
+type quoteHit struct {
+	quote *Quote
 }
 
 type User struct {
@@ -65,7 +71,7 @@ func Open(path, myUID string) (*Reader, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(8)
-	r := &Reader{path: filepath.Clean(path), db: db}
+	r := &Reader{path: filepath.Clean(path), db: db, quoteCache: map[string]*quoteHit{}}
 	r.myUID, _ = strconv.ParseInt(myUID, 10, 64)
 	if err := r.load(); err != nil {
 		db.Close()
@@ -95,6 +101,11 @@ func (r *Reader) load() error {
 	}
 	rows.Close()
 	sort.Strings(r.tables)
+
+	r.hasExt = map[string]bool{}
+	for _, t := range r.tables {
+		r.hasExt[t] = r.tableHasColumn(t, "extension")
+	}
 
 	r.users = map[int64]User{}
 	if rows, err := r.db.Query(`SELECT uid, nick, realName, userType FROM tbuser_profile_v2`); err == nil {
@@ -189,6 +200,31 @@ func (r *Reader) load() error {
 		rows.Close()
 	}
 	return nil
+}
+
+func (r *Reader) tableHasColumn(table, column string) bool {
+	rows, err := r.db.Query(`PRAGMA table_info("` + table + `")`)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, name, typ, notNull, dflt, pk any
+		if rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk) != nil {
+			return false
+		}
+		if sqlitex.Str(name) == column {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Reader) columns(table string) string {
+	if r.hasExt[table] {
+		return msgCols
+	}
+	return msgColsLegacy
 }
 
 func isProjectGroup(ext string) bool {

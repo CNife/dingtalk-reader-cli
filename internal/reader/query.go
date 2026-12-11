@@ -87,7 +87,7 @@ func (r *Reader) Messages(cid string, q Query) (int, []Message, error) {
 	if total == 0 {
 		return 0, []Message{}, nil
 	}
-	query := `SELECT ` + msgCols + ` FROM "` + table + `" ` + where + ` ORDER BY createdAt ASC, mid ASC`
+	query := `SELECT ` + r.columns(table) + ` FROM "` + table + `" ` + where + ` ORDER BY createdAt ASC, mid ASC`
 	queryArgs := args
 	if q.Limit > 0 || q.Offset > 0 {
 		start, n := pageBounds(total, q.Offset, q.Limit)
@@ -169,7 +169,7 @@ func (r *Reader) Search(keyword string, q Query) (int, []Message, error) {
 	var parts []string
 	var rowArgs []any
 	for _, t := range tables {
-		parts = append(parts, `SELECT `+msgCols+` FROM "`+t+`"`+where)
+		parts = append(parts, `SELECT `+r.columns(t)+` FROM "`+t+`"`+where)
 		rowArgs = append(rowArgs, args...)
 	}
 	sqlText := `SELECT * FROM (` + strings.Join(parts, " UNION ALL ") + `) ORDER BY createdAt DESC, mid DESC`

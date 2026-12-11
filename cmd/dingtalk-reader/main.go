@@ -523,17 +523,20 @@ func displayText(m reader.Message) string {
 			t = strings.ReplaceAll(t, "@"+uid, "@"+name)
 		}
 	}
+	if m.ContentType == reader.CTImage && strings.Contains(t, "[图片]") {
+		t = strings.Replace(t, "[图片]", imageText(m.ImageInfo), 1)
+	}
 	var files []string
 	for _, a := range m.Attachments {
 		if a.Filename != "" {
-			files = append(files, a.Filename)
+			files = append(files, fileText(a))
 		}
 	}
 	if len(files) > 0 {
 		if strings.Contains(t, "[文件]") {
-			t = strings.Replace(t, "[文件]", "[文件: "+strings.Join(files, ", ")+"]", 1)
+			t = strings.Replace(t, "[文件]", strings.Join(files, " "), 1)
 		} else if strings.TrimSpace(t) == "" {
-			t = "[文件: " + strings.Join(files, ", ") + "]"
+			t = strings.Join(files, " ")
 		}
 	}
 	t = strings.Join(strings.Fields(t), " ")
@@ -541,6 +544,49 @@ func displayText(m reader.Message) string {
 		t = "[" + m.ContentTypeName + "]"
 	}
 	return t
+}
+
+func imageText(info *reader.ImageInfo) string {
+	if info == nil || !info.Cached || info.LocalPath == "" {
+		return "[图片(未缓存)]"
+	}
+	if info.IsOriginal {
+		return "[图片(原图): " + info.LocalPath + "]"
+	}
+	return "[图片(缩略图): " + info.LocalPath + "]"
+}
+
+func fileText(a reader.Attachment) string {
+	size := a.FileSize
+	if size == 0 {
+		size = a.Size
+	}
+	name := a.Filename
+	if size > 0 {
+		name += " (" + formatSize(size) + ")"
+	}
+	path := "(未下载)"
+	if a.LocalAvailable != nil && *a.LocalAvailable && a.LocalPath != "" {
+		path = a.LocalPath
+	}
+	return "[文件: " + name + " " + path + "]"
+}
+
+func formatSize(n int64) string {
+	if n < 1024 {
+		return fmt.Sprintf("%dB", n)
+	}
+	units := []string{"KB", "MB", "GB", "TB"}
+	v := float64(n)
+	i := -1
+	for v >= 1024 && i < len(units)-1 {
+		v /= 1024
+		i++
+	}
+	if v >= 10 {
+		return fmt.Sprintf("%.0f%s", v, units[i])
+	}
+	return strings.TrimSuffix(fmt.Sprintf("%.1f", v), ".0") + units[i]
 }
 
 func outputJSON(v any) int {
