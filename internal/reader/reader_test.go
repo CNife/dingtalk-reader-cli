@@ -1504,6 +1504,55 @@ func TestMentionFilterPagesWhileStreaming(t *testing.T) {
 	}
 }
 
+func TestMentionScanDoesNotCacheScannedQuotes(t *testing.T) {
+	f := buildFixture(t)
+	db, err := sqlitex.Open(f.path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := f.base.UnixMilli() + 60000*1000
+	for i := 0; i < 40; i++ {
+		src := 1000 + i
+		insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+			src, f.cids["group"], "77777777", at+int64(i)*2000, `{"text":"原始消息"}`)
+		insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 3100, ?, 0, '', '', 0, ?)`,
+			2000+i, f.cids["group"], "77777777", at+int64(i)*2000+1000, `{"text":"回复"}`,
+			`{"topicSourceMsgId":"`+strconv.Itoa(src)+`","topicSourceCid":"`+f.cids["group"]+`"}`)
+	}
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+		5000, f.cids["group"], "77777777", at+100000, `{"text":"被引用正文"}`)
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 3100, ?, 0, ?, '', 0, ?)`,
+		5001, f.cids["group"], "77777777", at+101000, `{"text":"回复引用"}`, `{"`+f.myUID+`":"我"}`,
+		`{"topicSourceMsgId":"5000","topicSourceCid":"`+f.cids["group"]+`"}`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	cross := openFixture(t, f)
+	total, msgs, err := cross.Messages("", Query{MentionsMe: true, Limit: 1})
+	if err != nil || total != 2 || len(msgs) != 1 || msgs[0].ID != 5001 {
+		t.Fatalf("cross mentions page total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+	if msgs[0].Quote == nil || msgs[0].Quote.Text != "被引用正文" {
+		t.Fatalf("returned quote = %+v", msgs[0].Quote)
+	}
+	if got := len(cross.quoteCache); got > len(msgs) {
+		t.Fatalf("quote cache grew with scanned rows: %d entries", got)
+	}
+
+	single := openFixture(t, f)
+	total, msgs, err = single.Messages(f.cids["group"], Query{MentionsMe: true, Limit: 1})
+	if err != nil || total != 1 || len(msgs) != 1 || msgs[0].ID != 5001 {
+		t.Fatalf("single mentions page total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+	if msgs[0].Quote == nil || msgs[0].Quote.Text != "被引用正文" {
+		t.Fatalf("returned quote = %+v", msgs[0].Quote)
+	}
+	if got := len(single.quoteCache); got > len(msgs) {
+		t.Fatalf("quote cache grew with scanned rows: %d entries", got)
+	}
+}
+
 func TestAwaitingIgnoresSystemMessageAsReply(t *testing.T) {
 	f := buildFixture(t)
 	db, err := sqlitex.Open(f.path, "")

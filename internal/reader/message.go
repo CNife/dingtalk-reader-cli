@@ -213,7 +213,7 @@ func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, 
 
 	text, card := contentText(ct, content, rowExt, attRaw)
 	ownText := text
-	quote := r.resolveQuote(ct, cid, rowExt)
+	quote := r.resolveQuote(ct, cid, rowExt, withImages)
 	reactions := parseReactions(rowExt)
 	if quote != nil {
 		text = quoteLine(quote) + "\n" + text
@@ -666,7 +666,7 @@ func quoteLine(q *Quote) string {
 	return "[引用: " + q.Text + "]"
 }
 
-func (r *Reader) resolveQuote(ct int64, cid string, rowExt map[string]any) *Quote {
+func (r *Reader) resolveQuote(ct int64, cid string, rowExt map[string]any, cache bool) *Quote {
 	if ct != CTQuote {
 		return nil
 	}
@@ -686,11 +686,15 @@ func (r *Reader) resolveQuote(ct int64, cid string, rowExt map[string]any) *Quot
 		return nil
 	}
 	key := table + "/" + sourceCID + "/" + strconv.FormatInt(sourceMid, 10)
-	if hit, ok := r.quoteCache[key]; ok {
-		return hit.quote
+	if cache {
+		if hit, ok := r.quoteCache[key]; ok {
+			return hit.quote
+		}
 	}
 	quote := r.lookupQuote(table, sourceMid, sourceCID)
-	r.quoteCache[key] = &quoteHit{quote: quote}
+	if cache {
+		r.quoteCache[key] = &quoteHit{quote: quote}
+	}
 	return quote
 }
 
