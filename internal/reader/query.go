@@ -679,14 +679,13 @@ func (r *Reader) newestVisible(table, cid string) (*Message, error) {
 	}
 	defer rows.Close()
 	for rows.Next() {
-		m, err := r.scanMessage(rows, false, false)
+		m, err := r.scanMessage(rows, true, false)
 		if err != nil {
 			return nil, err
 		}
 		if m.IsSystem {
 			continue
 		}
-		r.resolveMessageQuote(&m)
 		return &m, nil
 	}
 	return nil, rows.Err()
@@ -702,14 +701,13 @@ func (r *Reader) newestMention(table, cid string) (*Message, error) {
 	}
 	defer rows.Close()
 	for rows.Next() {
-		m, err := r.scanMessage(rows, false, false)
+		m, err := r.scanMessage(rows, true, false)
 		if err != nil {
 			return nil, err
 		}
 		if m.IsMine || m.IsSystem || !m.MentionsMe || m.MentionsAll {
 			continue
 		}
-		r.resolveMessageQuote(&m)
 		return &m, nil
 	}
 	return nil, rows.Err()
