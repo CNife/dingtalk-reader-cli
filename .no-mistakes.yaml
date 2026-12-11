@@ -1,3 +1,17 @@
 commands:
   test: "go test ./..."
   lint: "go vet ./..."
+
+review:
+  max_fix_rounds: 2
+
+test:
+  instructions: |
+    go test ./... 已覆盖 e2e 与 internal。e2e 用 testdata/wal_vector.json 与
+    e2e/cli_test.go 内的合成夹具（abcsalt/张三/项目群），不依赖真实钉钉账号目录；
+    门禁副本不连接真实快照，也不读取 ~/.local/share/dingtalk-reader-cli。
+
+document:
+  instructions: |
+    README.md 是对外门面（安装、CLI 用法、输出契约、隐私边界），以 --help 为准。
+    THIRD_PARTY_NOTICES.md 记录上游 dingtalk-agent（MIT, 79ea985）声明，不改写。
