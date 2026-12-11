@@ -181,6 +181,16 @@ func buildPlain(t *testing.T, path string, withWAL bool, myUID string) ([]byte, 
 		now-8000, `{"text":""}`)
 	execSQL(t, db, `INSERT INTO im_image_info VALUES (2, 'g1', 12, ?, ?, 1)`,
 		"https://example.com/thumb.png_360x360q90.jpg_.webp", thumbPath)
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (13, 'g1', 77777777, ?, 1, ?, 0, '', '', 0, '')`,
+		now-7000, `{"text":"图集 [图片]"}`)
+	execSQL(t, db, `INSERT INTO im_image_info VALUES (3, 'g1', 13, ?, ?, 2)`,
+		"https://example.com/embedded.png", imgPath)
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (14, 'g1', 77777777, ?, 3100, ?, 0, '', '', 0, ?)`,
+		now-6000,
+		`{"attachments":[{"type":3100,"extension":{"payloadV2":{"contents":[{"type":"markdown","text":{"items":[{"type":"text","data":{"text":"还有 "}},{"type":"image","data":{"url":"media2"}}]}}]}}}]}`,
+		`{"topicSourceMsgId":"6","topicSourceCid":"g1"}`)
+	execSQL(t, db, `INSERT INTO im_image_info VALUES (4, 'g1', 14, ?, ?, 2)`,
+		"https://example.com/reply.png", imgPath)
 	execSQL(t, db, "PRAGMA wal_checkpoint(FULL)")
 	latest := now
 	if withWAL {
@@ -532,7 +542,7 @@ func TestCLIReadsV3(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("group messages exit=%d", code)
 	}
-	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil || msgs.Total != 9 {
+	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil || msgs.Total != 11 {
 		t.Fatalf("group messages = %s (%v)", stdout, err)
 	}
 	if msgs.Messages[len(msgs.Messages)-1].Text != "WAL 中的新消息" {
@@ -543,7 +553,7 @@ func TestCLIReadsV3(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("group text messages exit=%d stderr=%s", code, stderr)
 	}
-	for _, want := range []string{"[图片(原图): ", "original.png]", "[图片(缩略图): ", "thumb.png]", "[图片(未缓存)]", "[文件: 报告.pdf (4KB) ", "/报告.pdf]", "[引用 张三: 群消息正文]", "【小程序卡片】周报卡片", "[回应: OK×1]"} {
+	for _, want := range []string{"[图片(原图): ", "original.png]", "[图片(缩略图): ", "thumb.png]", "[图片(未缓存)]", "[文件: 报告.pdf (4KB) ", "/报告.pdf]", "[引用 张三: 群消息正文]", "【小程序卡片】周报卡片", "[回应: OK×1]", "图集 [图片(原图): ", "[引用 张三: [图片]]", "还有 [图片(原图): "} {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("group text messages missing %q: %s", want, stdout)
 		}
@@ -571,6 +581,11 @@ func TestCLIReadsV3(t *testing.T) {
 	stdout, _, code = runCLI(t, home, "search", "WAL", "--data", dataDir, "--format", "text")
 	if code != 0 || !strings.Contains(stdout, "[项目群]") || !strings.Contains(stdout, "cid=g1") {
 		t.Fatalf("text search exit=%d out=%s", code, stdout)
+	}
+
+	stdout, stderr, code = runCLI(t, home, "search", "图集", "--data", dataDir, "--format", "text")
+	if code != 0 || !strings.Contains(stdout, "图集 [图片(原图): ") {
+		t.Fatalf("text search embedded image exit=%d out=%s stderr=%s", code, stdout, stderr)
 	}
 
 	stdout, _, code = runCLI(t, home, "search", "WAL", "--data", dataDir, "--from", "today", "--to", "today")
@@ -609,7 +624,7 @@ func TestCLIReadsV3(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("unlimited offset messages exit=%d", code)
 	}
-	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil || msgs.Total != 9 || len(msgs.Messages) != 8 || msgs.Messages[0].Text != "群消息正文" {
+	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil || msgs.Total != 11 || len(msgs.Messages) != 10 || msgs.Messages[0].Text != "群消息正文" {
 		t.Fatalf("unlimited offset messages = %s (%v)", stdout, err)
 	}
 
@@ -773,7 +788,7 @@ func TestCLIWALChecksum(t *testing.T) {
 			Text string `json:"text"`
 		} `json:"messages"`
 	}
-	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil || msgs.Total != 8 {
+	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil || msgs.Total != 10 {
 		t.Fatalf("messages = %s (%v)", stdout, err)
 	}
 	for _, m := range msgs.Messages {

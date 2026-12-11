@@ -518,26 +518,33 @@ func messageLine(m reader.Message, withConv bool) string {
 
 func displayText(m reader.Message) string {
 	t := m.Text
-	for uid, name := range m.AtIDs {
-		if name != "" {
-			t = strings.ReplaceAll(t, "@"+uid, "@"+name)
-		}
-	}
-	if m.ContentType == reader.CTImage && strings.Contains(t, "[图片]") {
-		t = strings.Replace(t, "[图片]", imageText(m.ImageInfo), 1)
-	}
 	var files []string
 	for _, a := range m.Attachments {
 		if a.Filename != "" {
 			files = append(files, fileText(a))
 		}
 	}
-	if len(files) > 0 {
-		if strings.Contains(t, "[文件]") {
-			t = strings.Replace(t, "[文件]", strings.Join(files, " "), 1)
-		} else if strings.TrimSpace(t) == "" {
-			t = strings.Join(files, " ")
+	if own := m.OwnText(); own != "" {
+		rendered := own
+		if m.ImageInfo != nil {
+			rendered = strings.Replace(rendered, "[图片]", imageText(m.ImageInfo), 1)
 		}
+		if len(files) > 0 {
+			rendered = strings.Replace(rendered, "[文件]", strings.Join(files, " "), 1)
+		}
+		if rendered != own {
+			if i := strings.LastIndex(t, own); i >= 0 {
+				t = t[:i] + rendered + t[i+len(own):]
+			}
+		}
+	}
+	for uid, name := range m.AtIDs {
+		if name != "" {
+			t = strings.ReplaceAll(t, "@"+uid, "@"+name)
+		}
+	}
+	if len(files) > 0 && strings.TrimSpace(t) == "" {
+		t = strings.Join(files, " ")
 	}
 	t = strings.Join(strings.Fields(t), " ")
 	if strings.TrimSpace(t) == "" {

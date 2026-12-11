@@ -477,6 +477,9 @@ func TestMessageTypes(t *testing.T) {
 	if msgs[10].Text != "群聊的聊天记录\n张三: 第一条\n张三: 第二条" {
 		t.Fatalf("forward text = %q", msgs[10].Text)
 	}
+	if msgs[10].ContentTypeName != "合并转发" {
+		t.Fatalf("forward type name = %q", msgs[10].ContentTypeName)
+	}
 	if msgs[11].Ding == nil || msgs[11].Ding.Content != "提醒内容" || msgs[11].Ding.BizType != "1" || msgs[11].Text != "提醒内容" {
 		t.Fatalf("ding = %+v text=%q", msgs[11].Ding, msgs[11].Text)
 	}

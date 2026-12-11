@@ -32,7 +32,7 @@ const (
 var contentTypeNames = map[int64]string{
 	CTText: "文本", CTImage: "图片", 4: "文件", 102: "系统消息", 104: "系统通知", CTMedia: "媒体",
 	CTWorkCard: "工作通知", 400: "视频", CTCloudFile: "云盘文件", CTFile: "文件", CTFileCard: "文件", CTCall: "通话",
-	CTRichText: "富文本", 1201: "交互卡片", 1202: "系统提示", CTApproval: "审批", CTForward: "任务",
+	CTRichText: "富文本", 1201: "交互卡片", 1202: "系统提示", CTApproval: "审批", CTForward: "合并转发",
 	CTSchedule: "日程", CTInteractiveCard: "互动卡片", CTMiniAppCard: "小程序卡片", CTContact: "名片", CTQuote: "引用消息",
 }
 
@@ -230,7 +230,7 @@ func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, 
 		ID: mid, CID: cid, SenderID: sender, ContentType: ct,
 		Text: cleanText(text), CreatedAt: created, CreatedAtStr: formatMS(created),
 		RecallStatus: recall, AtIDs: map[string]string{}, Card: card,
-		Quote: quote, Reactions: reactions, ownText: ownText,
+		Quote: quote, Reactions: reactions, ownText: cleanText(ownText),
 		Media: parseMedia(ct, content), Contact: parseContact(ct, content), Ding: parseDing(ct, content),
 	}
 	if n, ok := contentTypeNames[ct]; ok {
@@ -271,6 +271,10 @@ func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, 
 		r.attachImage(&m)
 	}
 	return m
+}
+
+func (m Message) OwnText() string {
+	return m.ownText
 }
 
 func (r *Reader) attachImage(m *Message) {
