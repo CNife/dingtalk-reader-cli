@@ -106,7 +106,7 @@ func (r *Reader) recentMessages(table, cid string, limit int) ([]Message, error)
 		return nil, err
 	}
 	defer rows.Close()
-	msgs, err := r.scanMessages(rows, true)
+	msgs, err := r.scanMessages(rows, true, true)
 	if msgs == nil {
 		msgs = []Message{}
 	}

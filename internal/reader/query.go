@@ -227,7 +227,7 @@ func (r *Reader) selectMessages(tables []string, where string, order string, lim
 		return nil, err
 	}
 	defer rows.Close()
-	return r.scanMessages(rows, true)
+	return r.scanMessages(rows, true, true)
 }
 
 func (r *Reader) Messages(cid string, q Query) (int, []Message, error) {
@@ -282,7 +282,7 @@ func (r *Reader) Messages(cid string, q Query) (int, []Message, error) {
 			return 0, nil, err
 		}
 		defer rows.Close()
-		msgs, err := r.scanMessages(rows, true)
+		msgs, err := r.scanMessages(rows, true, true)
 		if msgs == nil {
 			msgs = []Message{}
 		}
@@ -359,7 +359,7 @@ func (r *Reader) scanMentionPage(sqlText string, args []any, q Query, ascending 
 	total := 0
 	hits := []Message{}
 	for rows.Next() {
-		m, err := r.scanMessage(rows, false)
+		m, err := r.scanMessage(rows, false, false)
 		if err != nil {
 			rows.Close()
 			return 0, nil, err
@@ -388,6 +388,7 @@ func (r *Reader) scanMentionPage(sqlText string, args []any, q Query, ascending 
 		}
 	}
 	for i := range hits {
+		r.resolveMessageQuote(&hits[i])
 		r.attachImage(&hits[i])
 	}
 	return total, hits, nil
@@ -499,7 +500,7 @@ func (r *Reader) SearchTerms(terms []string, q Query) (int, []Message, error) {
 	hits := []Message{}
 	total := 0
 	for rows.Next() {
-		m, err := r.scanMessage(rows, false)
+		m, err := r.scanMessage(rows, true, false)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -559,7 +560,7 @@ func (r *Reader) Around(cid string, mid int64, context int, noBots bool) (int, [
 		return 0, nil, err
 	}
 	if rows.Next() {
-		target, err = r.scanMessage(rows, true)
+		target, err = r.scanMessage(rows, true, true)
 		if err != nil {
 			rows.Close()
 			return 0, nil, err
@@ -612,7 +613,7 @@ func (r *Reader) collect(query string, args ...any) ([]Message, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	msgs, err := r.scanMessages(rows, true)
+	msgs, err := r.scanMessages(rows, true, true)
 	if msgs == nil {
 		msgs = []Message{}
 	}
@@ -678,13 +679,14 @@ func (r *Reader) newestVisible(table, cid string) (*Message, error) {
 	}
 	defer rows.Close()
 	for rows.Next() {
-		m, err := r.scanMessage(rows, false)
+		m, err := r.scanMessage(rows, false, false)
 		if err != nil {
 			return nil, err
 		}
 		if m.IsSystem {
 			continue
 		}
+		r.resolveMessageQuote(&m)
 		return &m, nil
 	}
 	return nil, rows.Err()
@@ -700,13 +702,14 @@ func (r *Reader) newestMention(table, cid string) (*Message, error) {
 	}
 	defer rows.Close()
 	for rows.Next() {
-		m, err := r.scanMessage(rows, false)
+		m, err := r.scanMessage(rows, false, false)
 		if err != nil {
 			return nil, err
 		}
 		if m.IsMine || m.IsSystem || !m.MentionsMe || m.MentionsAll {
 			continue
 		}
+		r.resolveMessageQuote(&m)
 		return &m, nil
 	}
 	return nil, rows.Err()

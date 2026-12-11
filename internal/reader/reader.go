@@ -14,23 +14,24 @@ import (
 )
 
 type Reader struct {
-	path       string
-	db         *sql.DB
-	myUID      int64
-	users      map[int64]User
-	aliases    map[int64][]string
-	seats      map[string]map[int64]seat
-	convs      []Conversation
-	convByID   map[string]*Conversation
-	cidTable   map[string]string
-	tables     []string
-	quoteCache map[string]*quoteHit
-	hasExt     map[string]bool
-	botIDs     []int64
-	botCIDs    []string
-	memberOnce sync.Once
-	membership map[int64][]string
-	spoken     map[string]bool
+	path         string
+	db           *sql.DB
+	myUID        int64
+	users        map[int64]User
+	aliases      map[int64][]string
+	seats        map[string]map[int64]seat
+	convs        []Conversation
+	convByID     map[string]*Conversation
+	cidTable     map[string]string
+	tables       []string
+	quoteCache   map[string]*quoteHit
+	quoteLookups int
+	hasExt       map[string]bool
+	botIDs       []int64
+	botCIDs      []string
+	memberOnce   sync.Once
+	membership   map[int64][]string
+	spoken       map[string]bool
 }
 
 type quoteHit struct {

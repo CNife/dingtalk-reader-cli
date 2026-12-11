@@ -1539,6 +1539,9 @@ func TestMentionScanDoesNotCacheScannedQuotes(t *testing.T) {
 	if got := len(cross.quoteCache); got > len(msgs) {
 		t.Fatalf("quote cache grew with scanned rows: %d entries", got)
 	}
+	if got := cross.quoteLookups; got != len(msgs) {
+		t.Fatalf("quote lookups = %d, want only returned %d", got, len(msgs))
+	}
 
 	single := openFixture(t, f)
 	total, msgs, err = single.Messages(f.cids["group"], Query{MentionsMe: true, Limit: 1})
@@ -1550,6 +1553,9 @@ func TestMentionScanDoesNotCacheScannedQuotes(t *testing.T) {
 	}
 	if got := len(single.quoteCache); got > len(msgs) {
 		t.Fatalf("quote cache grew with scanned rows: %d entries", got)
+	}
+	if got := single.quoteLookups; got != len(msgs) {
+		t.Fatalf("quote lookups = %d, want only returned %d", got, len(msgs))
 	}
 }
 
