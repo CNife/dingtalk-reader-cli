@@ -126,7 +126,7 @@ func (v *Vault) checkDataDir() error {
 	return nil
 }
 
-func Open(o Options) (*Vault, error) {
+func newVault(o Options) (*Vault, error) {
 	dir := strings.TrimSpace(o.DataDir)
 	if dir == "" {
 		dir = defaultDataDir()
@@ -150,10 +150,27 @@ func Open(o Options) (*Vault, error) {
 	if err := v.checkDataDir(); err != nil {
 		return nil, err
 	}
-	if err := ensurePrivateDir(abs); err != nil {
+	return v, nil
+}
+
+func Open(o Options) (*Vault, error) {
+	v, err := newVault(o)
+	if err != nil {
 		return nil, err
 	}
-	if err := ensurePrivateDir(filepath.Join(abs, "decrypted")); err != nil {
+	if err := ensurePrivateDir(v.dataDir); err != nil {
+		return nil, err
+	}
+	if err := ensurePrivateDir(filepath.Join(v.dataDir, "decrypted")); err != nil {
+		return nil, err
+	}
+	v.state = v.loadState()
+	return v, nil
+}
+
+func OpenReadOnly(o Options) (*Vault, error) {
+	v, err := newVault(o)
+	if err != nil {
 		return nil, err
 	}
 	v.state = v.loadState()

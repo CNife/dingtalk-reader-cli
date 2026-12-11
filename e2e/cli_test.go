@@ -1147,7 +1147,7 @@ func TestCLIQueryOverview(t *testing.T) {
 		t.Fatalf("active-since conversations = %+v", c)
 	}
 	awaiting := list("--awaiting-reply")
-	if awaiting.Total != 2 {
+	if awaiting.Total != 3 {
 		t.Fatalf("awaiting conversations = %+v", awaiting)
 	}
 	reasons := map[string]string{}
@@ -1236,7 +1236,6 @@ func TestCLIQueryOverview(t *testing.T) {
 			Alias     string   `json:"alias"`
 			Aliases   []string `json:"aliases"`
 			Pinyin    string   `json:"pinyin"`
-			Mobile    string   `json:"mobile"`
 			SingleCID string   `json:"single_cid"`
 			Groups    []struct {
 				CID   string `json:"cid"`
@@ -1251,7 +1250,7 @@ func TestCLIQueryOverview(t *testing.T) {
 		t.Fatalf("contacts = %+v", contacts)
 	}
 	peer := contacts.Contacts[0]
-	if peer.Alias != "阿三" || len(peer.Aliases) != 1 || peer.Aliases[0] != "老张" || peer.Pinyin != "zhangsan" || peer.Mobile != "13800000001" {
+	if peer.Alias != "阿三" || len(peer.Aliases) != 1 || peer.Aliases[0] != "老张" || peer.Pinyin != "zhangsan" {
 		t.Fatalf("contact profile = %+v", peer)
 	}
 	if peer.SingleCID != single || len(peer.Groups) != 1 || peer.Groups[0].CID != "g1" {
@@ -1491,8 +1490,40 @@ func TestCLIMessageFlow(t *testing.T) {
 	if found := runSearch("消息", "--from", today+" 10:00", "--to", today+" 10:03"); found.Total != 3 {
 		t.Fatalf("search minute window = %+v", found)
 	}
-	if feed := runList("--from", "-30m"); feed.Total < 0 {
+	stdout, statusStderr, code := runCLI(t, home, "status", "--data", dataDir)
+	if code != 0 {
+		t.Fatalf("status exit=%d stderr=%s", code, statusStderr)
+	}
+	var snap struct {
+		Snapshot string `json:"snapshot"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &snap); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sqlitex.Open(snap.Snapshot, "mode=rw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	for _, m := range []struct {
+		mid int64
+		at  time.Time
+	}{
+		{50, now.Add(-45 * time.Minute)},
+		{51, now.Add(-15 * time.Minute)},
+	} {
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+			m.mid, "rel-window", "77777777", m.at.UnixMilli(), `{"text":"相对窗口"}`)
+	}
+	execSQL(t, db, "PRAGMA wal_checkpoint(TRUNCATE)")
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if feed := runList("rel-window", "--from", "-30m"); feed.Total != 1 || len(feed.Messages) != 1 || feed.Messages[0].MID != 51 {
 		t.Fatalf("relative window = %+v", feed)
+	}
+	if feed := runList("rel-window", "--from", "-1h"); feed.Total != 2 {
+		t.Fatalf("relative wider window = %+v", feed)
 	}
 
 	stdout, _, code = runCLI(t, home, "search", "请查看", "--data", dataDir, "--format", "text")
@@ -1564,6 +1595,9 @@ func TestCLIHelpAndValidation(t *testing.T) {
 	_, stderr, code = runCLI(t, home, "status", "--data", fresh)
 	if code != 3 || !strings.Contains(stderr, "尚未同步") {
 		t.Fatalf("status no snapshot exit=%d stderr=%s", code, stderr)
+	}
+	if _, err := os.Stat(fresh); !os.IsNotExist(err) {
+		t.Fatalf("status created data dir: %v", err)
 	}
 }
 

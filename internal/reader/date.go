@@ -32,16 +32,12 @@ func parseTime(s string) (time.Time, bool, error) {
 		if n, err := strconv.Atoi(body); err == nil && n >= 0 {
 			return dayStart(now).AddDate(0, 0, -n), true, nil
 		}
-		if unit := body[len(body)-1]; unit == 'h' || unit == 'm' || unit == 'd' {
+		if unit := body[len(body)-1]; unit == 'h' || unit == 'm' {
 			if n, err := strconv.Atoi(body[:len(body)-1]); err == nil && n >= 0 {
-				switch unit {
-				case 'h':
+				if unit == 'h' {
 					return now.Add(-time.Duration(n) * time.Hour), false, nil
-				case 'm':
-					return now.Add(-time.Duration(n) * time.Minute), false, nil
-				default:
-					return dayStart(now).AddDate(0, 0, -n), true, nil
 				}
+				return now.Add(-time.Duration(n) * time.Minute), false, nil
 			}
 		}
 	}
@@ -51,9 +47,6 @@ func parseTime(s string) (time.Time, bool, error) {
 	}{
 		{"2006-01-02", true},
 		{"2006-01-02 15:04", false},
-		{"2006-01-02 15:04:05", false},
-		{"2006-01-02T15:04", false},
-		{"2006-01-02T15:04:05", false},
 	}
 	for _, l := range layouts {
 		if t, err := time.ParseInLocation(l.layout, trimmed, time.Local); err == nil {

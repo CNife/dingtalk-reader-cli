@@ -271,6 +271,7 @@ func (r *Reader) loadAliases() {
 	}
 	for uid, list := range r.aliases {
 		u := r.users[uid]
+		u.UID = uid
 		u.Aliases = list
 		if u.Alias == "" {
 			u.Alias = list[0]
@@ -494,6 +495,15 @@ func (r *Reader) ConvTitle(cid string) string {
 
 func (r *Reader) Conversation(cid string) *Conversation {
 	return r.convByID[cid]
+}
+
+func (r *Reader) isBotSender(uid int64) bool {
+	for _, id := range r.botIDs {
+		if id == uid {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Reader) HasSpoken(cid string) bool {

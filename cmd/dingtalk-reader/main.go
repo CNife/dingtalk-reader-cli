@@ -454,6 +454,14 @@ func parseFlags(fs *flag.FlagSet, args []string) ([]string, error) {
 }
 
 func openVault(g *globals) (*vault.Vault, error) {
+	return openVaultMode(g, false)
+}
+
+func openVaultReadOnly(g *globals) (*vault.Vault, error) {
+	return openVaultMode(g, true)
+}
+
+func openVaultMode(g *globals, readOnly bool) (*vault.Vault, error) {
 	level := slog.LevelWarn
 	if g.verbose {
 		level = slog.LevelDebug
@@ -470,6 +478,9 @@ func openVault(g *globals) (*vault.Vault, error) {
 	data := g.data
 	if data == "" {
 		data = strings.TrimSpace(os.Getenv("DINGTALK_READER_DATA"))
+	}
+	if readOnly {
+		return vault.OpenReadOnly(vault.Options{DataDir: data, DingTalkDir: dir, UID: uid})
 	}
 	return vault.Open(vault.Options{DataDir: data, DingTalkDir: dir, UID: uid})
 }
@@ -552,7 +563,7 @@ func commandStatus(args []string) int {
 	if len(positionals) > 0 {
 		return usageError(statusUsage, fmt.Errorf("status 不接受参数: %s", strings.Join(positionals, " ")))
 	}
-	v, err := openVault(g)
+	v, err := openVaultReadOnly(g)
 	if err != nil {
 		return fail(err)
 	}

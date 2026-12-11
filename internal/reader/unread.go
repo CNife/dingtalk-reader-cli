@@ -35,7 +35,7 @@ func (r *Reader) Unread(maxMessages int, noBots bool) ([]UnreadConversation, err
 		if table == "" {
 			continue
 		}
-		recent, err := r.recentMessages(table, c.CID, maxMessages+10)
+		recent, err := r.recentMessages(table, c.CID, int(c.UnreadCount))
 		if err != nil {
 			return nil, err
 		}
@@ -45,15 +45,15 @@ func (r *Reader) Unread(maxMessages int, noBots bool) ([]UnreadConversation, err
 		u := UnreadConversation{
 			CID: c.CID, Title: c.Title, Type: c.Type, IsProject: c.IsProject,
 			IsBot: c.IsBot, Unread: c.UnreadCount, LastTime: c.LastModify,
-			Messages: unreadTail(recent, maxMessages),
 		}
-		for _, m := range u.Messages {
+		for _, m := range recent {
 			u.MentionsMe = u.MentionsMe || m.MentionsMe
 			u.MentionsAll = u.MentionsAll || m.MentionsAll
 			if m.CreatedAt > u.LastTime {
 				u.LastTime = m.CreatedAt
 			}
 		}
+		u.Messages = unreadTail(recent, maxMessages)
 		u.LastAt = formatMS(u.LastTime)
 		out = append(out, u)
 	}

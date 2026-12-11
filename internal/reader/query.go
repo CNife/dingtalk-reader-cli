@@ -168,11 +168,12 @@ func (r *Reader) mentionCond(q Query) (string, []any) {
 	var parts []string
 	var args []any
 	if q.MentionsMe {
-		parts = append(parts, "atIds LIKE ?")
-		args = append(args, `%"`+strconv.FormatInt(r.myUID, 10)+`"%`)
+		parts = append(parts, `(json_valid(atIds) AND EXISTS (SELECT 1 FROM json_each(atIds) WHERE json_each.key = ?))`)
+		args = append(args, strconv.FormatInt(r.myUID, 10))
 	}
 	if q.MentionsAll {
-		parts = append(parts, `(atIds LIKE '%"-1"%' OR atIds LIKE '%"所有人"%' OR content LIKE '%@所有人%')`)
+		parts = append(parts, `(json_valid(atIds) AND EXISTS (SELECT 1 FROM json_each(atIds) WHERE json_each.key = '-1' OR json_each.value IN ('所有人', 'all')))`)
+		parts = append(parts, `(json_valid(content) AND json_extract(content, '$.text') LIKE '%@所有人%')`)
 	}
 	return "(" + strings.Join(parts, " OR ") + ")", args
 }
@@ -518,6 +519,9 @@ func (r *Reader) Around(cid string, mid int64, context int, noBots bool) (int, [
 	if !found {
 		return 0, nil, fmt.Errorf("未找到消息 mid=%d", mid)
 	}
+	if noBots && r.isBotSender(target.SenderID) {
+		return 0, []Message{}, nil
+	}
 
 	botCond := ""
 	var botArgs []any
@@ -568,9 +572,6 @@ func (r *Reader) AwaitingReplies() ([]Awaiting, error) {
 	out := []Awaiting{}
 	for i := range r.convs {
 		c := &r.convs[i]
-		if c.IsArchived || c.IsBot {
-			continue
-		}
 		table := r.cidTable[c.CID]
 		if table == "" {
 			continue
@@ -593,8 +594,8 @@ func (r *Reader) AwaitingReplies() ([]Awaiting, error) {
 			if m == nil {
 				continue
 			}
-			lastMine := r.latestMine(table, c.CID)
-			if lastMine >= m.CreatedAt {
+			lastMineAt, lastMineMID := r.latestMine(table, c.CID)
+			if lastMineAt > m.CreatedAt || (lastMineAt == m.CreatedAt && lastMineMID > m.ID) {
 				continue
 			}
 			out = append(out, awaitingOf(c, m, "群里@我未回复"))
@@ -636,9 +637,10 @@ func (r *Reader) newestMessage(table, cid string) (*Message, error) {
 }
 
 func (r *Reader) newestMention(table, cid string) (*Message, error) {
-	pattern := `%"` + strconv.FormatInt(r.myUID, 10) + `"%`
+	cond, condArgs := r.mentionCond(Query{MentionsMe: true})
+	args := append([]any{cid}, condArgs...)
 	rows, err := r.db.Query(`SELECT `+r.columns(table)+` FROM "`+table+`" WHERE cid = ? AND recallStatus = 0
-		AND atIds LIKE ? ORDER BY createdAt DESC, mid DESC LIMIT 1`, cid, pattern)
+		AND `+cond+` ORDER BY createdAt DESC, mid DESC`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -648,7 +650,7 @@ func (r *Reader) newestMention(table, cid string) (*Message, error) {
 		if err != nil {
 			return nil, err
 		}
-		if m.IsMine || m.IsSystem {
+		if m.IsMine || m.IsSystem || m.MentionsAll {
 			continue
 		}
 		return &m, nil
@@ -656,12 +658,12 @@ func (r *Reader) newestMention(table, cid string) (*Message, error) {
 	return nil, rows.Err()
 }
 
-func (r *Reader) latestMine(table, cid string) int64 {
-	var v any
-	err := r.db.QueryRow(`SELECT MAX(createdAt) FROM "`+table+`" WHERE cid = ? AND senderId = ? AND recallStatus = 0`,
-		cid, r.myUID).Scan(&v)
+func (r *Reader) latestMine(table, cid string) (int64, int64) {
+	var created, mid any
+	err := r.db.QueryRow(`SELECT createdAt, mid FROM "`+table+`" WHERE cid = ? AND senderId = ? AND recallStatus = 0
+		ORDER BY createdAt DESC, mid DESC LIMIT 1`, cid, r.myUID).Scan(&created, &mid)
 	if err != nil {
-		return 0
+		return 0, 0
 	}
-	return sqlitex.Int(v)
+	return sqlitex.Int(created), sqlitex.Int(mid)
 }

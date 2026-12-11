@@ -721,7 +721,8 @@ func TestParseTimeFormats(t *testing.T) {
 		t.Fatalf("datetime = %v day=%v err=%v", instant, isDay, err)
 	}
 	rfc, isDay, err := parseTime("2026-12-11T14:30:00+08:00")
-	if err != nil || isDay || !rfc.Equal(instant) {
+	wantRFC := time.Date(2026, 12, 11, 14, 30, 0, 0, time.FixedZone("UTC+8", 8*60*60))
+	if err != nil || isDay || !rfc.Equal(wantRFC) {
 		t.Fatalf("rfc3339 = %v day=%v err=%v", rfc, isDay, err)
 	}
 	now := time.Now()
@@ -731,21 +732,23 @@ func TestParseTimeFormats(t *testing.T) {
 	}{
 		{"-2h", 2 * time.Hour},
 		{"-30m", 30 * time.Minute},
-		{"-2d", 48 * time.Hour},
 	} {
 		got, isDay, err := parseTime(c.spec)
 		if err != nil {
 			t.Fatalf("%s: %v", c.spec, err)
 		}
-		if c.spec == "-2d" {
-			if !isDay || dayStart(now).AddDate(0, 0, -2).Sub(got) != 0 {
-				t.Fatalf("%s = %v day=%v", c.spec, got, isDay)
-			}
-			continue
-		}
 		if isDay || got.After(now.Add(-c.dur).Add(time.Minute)) || got.Before(now.Add(-c.dur).Add(-time.Minute)) {
 			t.Fatalf("%s = %v day=%v", c.spec, got, isDay)
 		}
+	}
+	if _, _, err := parseTime("2026-12-11T14:30"); err == nil {
+		t.Fatal("timezone-less T separator accepted")
+	}
+	if _, _, err := parseTime("2026-12-11 14:30:05"); err == nil {
+		t.Fatal("second precision accepted")
+	}
+	if _, _, err := parseTime("-2d"); err == nil {
+		t.Fatal("day-unit relative offset accepted")
 	}
 	if _, _, err := parseTime("nonsense"); err == nil {
 		t.Fatal("invalid time accepted")
@@ -799,7 +802,7 @@ func TestConversationsExtended(t *testing.T) {
 		t.Fatalf("include-archived total=%d convs=%+v err=%v", total, convs, err)
 	}
 
-	since := f.base.Add(2500 * time.Second).Format("2006-01-02 15:04:05")
+	since := f.base.Add(2500 * time.Second).Format("2006-01-02 15:04")
 	total, convs, err = r.Conversations(ConvQuery{ActiveSince: since, Limit: 50})
 	if err != nil || total != 2 || convs[0].CID != f.cids["single"] || convs[1].CID != f.cids["bot"] {
 		t.Fatalf("active-since total=%d convs=%+v err=%v", total, convs, err)
@@ -885,6 +888,26 @@ func TestMessagesAround(t *testing.T) {
 	if _, _, err := r.Around("missing", 10, 2, false); err == nil {
 		t.Fatal("unknown cid accepted")
 	}
+	r.Close()
+
+	db, err := sqlitex.Open(f.path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+		43, f.cids["group"], "88888888", f.base.UnixMilli()+43000*1000, `{"text":"机器人上下文"}`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r = openFixture(t, f)
+	total, msgs, err = r.Around(f.cids["group"], 43, 1, true)
+	if err != nil || total != 0 || len(msgs) != 0 {
+		t.Fatalf("around bot excluded total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+	total, msgs, err = r.Around(f.cids["group"], 43, 1, false)
+	if err != nil || total != 2 || msgs[1].ID != 43 {
+		t.Fatalf("around bot included total=%d msgs=%+v err=%v", total, msgs, err)
+	}
 }
 
 func TestSearchExtended(t *testing.T) {
@@ -956,10 +979,10 @@ func TestUnreadConversations(t *testing.T) {
 	if len(list) != 3 || list[0].CID != f.cids["single"] {
 		t.Fatalf("unread = %+v", list)
 	}
-	if list[0].Unread != 2 || len(list[0].Messages) != 3 || !list[0].MentionsMe || !list[0].MentionsAll {
+	if list[0].Unread != 2 || len(list[0].Messages) != 2 || !list[0].MentionsMe || !list[0].MentionsAll {
 		t.Fatalf("single unread = %+v", list[0])
 	}
-	if list[0].Messages[0].ID != 1 || list[0].Messages[1].ID != 4 || list[0].Messages[2].ID != 5 {
+	if list[0].Messages[0].ID != 4 || list[0].Messages[1].ID != 5 {
 		t.Fatalf("single unread messages = %+v", list[0].Messages)
 	}
 	if list[1].CID != f.cids["plain"] || list[1].IsBot || list[2].CID != f.cids["bot"] || !list[2].IsBot {
@@ -967,7 +990,7 @@ func TestUnreadConversations(t *testing.T) {
 	}
 
 	list, err = r.Unread(1, false)
-	if err != nil || len(list[0].Messages) != 1 || list[0].Messages[0].ID != 5 || list[0].MentionsMe {
+	if err != nil || len(list[0].Messages) != 1 || list[0].Messages[0].ID != 5 || !list[0].MentionsMe {
 		t.Fatalf("unread max=1 = %+v err=%v", list, err)
 	}
 
@@ -984,12 +1007,35 @@ func TestAwaitingReplies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(list) != 1 || list[0].CID != f.cids["single"] || list[0].LastMID != 5 || list[0].Reason != "单聊未回复" {
+	if len(list) != 2 || list[0].CID != f.cids["bot"] {
 		t.Fatalf("awaiting = %+v", list)
 	}
+	byCID := map[string]Awaiting{}
+	for _, a := range list {
+		byCID[a.CID] = a
+	}
+	if a := byCID[f.cids["single"]]; a.LastMID != 5 || a.Reason != "单聊未回复" {
+		t.Fatalf("single awaiting = %+v", list)
+	}
+	if _, ok := byCID[f.cids["bot"]]; !ok {
+		t.Fatalf("bot awaiting missing: %+v", list)
+	}
 	total, convs, err := r.Conversations(ConvQuery{AwaitingReply: true, Limit: 50})
-	if err != nil || total != 1 || convs[0].Awaiting == nil {
+	if err != nil || total != 2 {
 		t.Fatalf("awaiting conversations total=%d convs=%+v err=%v", total, convs, err)
+	}
+	foundSingle := false
+	for _, c := range convs {
+		if c.CID == f.cids["single"] && c.Awaiting != nil {
+			foundSingle = true
+		}
+	}
+	if !foundSingle {
+		t.Fatalf("awaiting single conversation missing: %+v", convs)
+	}
+	total, _, err = r.Conversations(ConvQuery{AwaitingReply: true, NoBots: true, Limit: 50})
+	if err != nil || total != 1 {
+		t.Fatalf("awaiting no-bots total=%d err=%v", total, err)
 	}
 	r.Close()
 
@@ -1008,7 +1054,7 @@ func TestAwaitingReplies(t *testing.T) {
 		t.Fatal(err)
 	}
 	list, err = r.AwaitingReplies()
-	if err != nil || len(list) != 2 {
+	if err != nil || len(list) != 3 {
 		t.Fatalf("group awaiting = %+v err=%v", list, err)
 	}
 	foundGroup := false
@@ -1037,8 +1083,82 @@ func TestAwaitingReplies(t *testing.T) {
 	}
 	defer r.Close()
 	list, err = r.AwaitingReplies()
-	if err != nil || len(list) != 1 || list[0].CID != f.cids["single"] {
+	if err != nil || len(list) != 2 {
 		t.Fatalf("after reply awaiting = %+v err=%v", list, err)
+	}
+	foundSingle = false
+	for _, a := range list {
+		if a.CID == f.cids["single"] {
+			foundSingle = true
+		}
+	}
+	if !foundSingle {
+		t.Fatalf("after reply single awaiting missing: %+v", list)
+	}
+}
+
+func TestMentionFiltersUseAtIDsSemantics(t *testing.T) {
+	f := buildFixture(t)
+	db, err := sqlitex.Open(f.path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, ?, '', 0, '')`,
+		50, f.cids["group"], "77777777", f.base.UnixMilli()+50000*1000, `{"text":"值里只是名字"}`, `{"123":"42424242"}`)
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, ?, '', 0, '')`,
+		51, f.cids["group"], "77777777", f.base.UnixMilli()+51000*1000, `{"text":"所有人标记"}`, `{"-2":"all"}`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := openFixture(t, f)
+	total, msgs, err := r.Search("值里只是名字", Query{MentionsMe: true, Limit: 50})
+	if err != nil || total != 0 || len(msgs) != 0 {
+		t.Fatalf("mention key filter total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+	total, msgs, err = r.Search("所有人标记", Query{MentionsAll: true, Limit: 50})
+	if err != nil || total != 1 || len(msgs) != 1 || msgs[0].ID != 51 {
+		t.Fatalf("mention all filter total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+}
+
+func TestGroupAwaitingIgnoresMentionsAll(t *testing.T) {
+	f := buildFixture(t)
+	db, err := sqlitex.Open(f.path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, ?, '', 0, '')`,
+		52, f.cids["group"], "77777777", f.base.UnixMilli()+52000*1000,
+		`{"text":"@所有人 也@你"}`, `{"42424242":"我","-1":"所有人"}`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := openFixture(t, f)
+	list, err := r.AwaitingReplies()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range list {
+		if a.CID == f.cids["group"] {
+			t.Fatalf("mentions-all treated as direct mention: %+v", a)
+		}
+	}
+}
+
+func TestAliasOnlyContactUID(t *testing.T) {
+	f := buildFixture(t)
+	db, err := sqlitex.Open(f.path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	insert(t, db, `INSERT INTO tbuser_alias_name VALUES (?, ?)`, "55555555", "小王")
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := openFixture(t, f)
+	list := r.Contacts("小王", false, 0)
+	if len(list) != 1 || list[0].UID != 55555555 || list[0].Name != "小王" {
+		t.Fatalf("alias-only contact = %+v", list)
 	}
 }
 
@@ -1054,7 +1174,7 @@ func TestContactsAndMembers(t *testing.T) {
 	if peer.Name != "张三" || peer.Alias != "阿三" || len(peer.Aliases) != 1 || peer.Aliases[0] != "老张" {
 		t.Fatalf("peer contact = %+v", peer)
 	}
-	if peer.Pinyin != "zhangsan" || peer.Mobile != "13800000001" || peer.Email != "zs@example.com" {
+	if peer.Pinyin != "zhangsan" {
 		t.Fatalf("peer profile = %+v", peer)
 	}
 	if peer.SingleCID != f.cids["single"] || len(peer.Groups) != 1 || peer.Groups[0].CID != f.cids["group"] {
