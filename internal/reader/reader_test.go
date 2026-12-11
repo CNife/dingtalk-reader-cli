@@ -170,6 +170,17 @@ func buildFixture(t *testing.T) fixture {
 	msg("tbmsg_001", "29", group, peer, ms(28000), 3100,
 		`{"attachments":[{"type":3100,"extension":{"desc":"回退描述","payload":`+strconv.Quote(legacyPayload)+`}}]}`,
 		"", "", "", 0, 0)
+	quotePayload := func(text string) string {
+		return `{"attachments":[{"type":3100,"extension":{"payloadV2":{"contents":[{"type":"markdown","text":{"items":[{"type":"text","data":{"text":"` + text + `"}}]}}]}}}]}`
+	}
+	msg("tbmsg_001", "30", group, peer, ms(29000), 3100, quotePayload("回复撤回消息"), "", "",
+		`{"topicSourceMsgId":"3","topicSourceCid":"`+single+`"}`, 0, 0)
+	msg("tbmsg_001", "31", group, peer, ms(30000), 3100, quotePayload("错误会话引用"), "", "",
+		`{"topicSourceMsgId":"9","topicSourceCid":"missing"}`, 0, 0)
+	msg("tbmsg_001", "32", group, peer, ms(31000), 3100, quotePayload("正确会话引用"), "", "",
+		`{"topicSourceMsgId":"9","topicSourceCid":"`+group+`"}`, 0, 0)
+	msg("tbmsg_001", "33", group, peer, ms(32000), 1, `{"text":"带图正文 [图片]"}`, "", "", "", 0, 0)
+	insert(t, db, `INSERT INTO im_image_info VALUES (4, ?, 33, ?, ?, 2)`, group, "https://example.com/c.png", original)
 
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
@@ -388,7 +399,7 @@ func TestMessageTypes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if total != 18 || len(msgs) != 18 {
+	if total != 22 || len(msgs) != 22 {
 		t.Fatalf("group total=%d len=%d", total, len(msgs))
 	}
 
@@ -510,6 +521,19 @@ func TestMessageTypes(t *testing.T) {
 		t.Fatalf("v1 payload text = %q", msgs[17].Text)
 	}
 
+	if msgs[18].Quote != nil || msgs[18].Text != "回复撤回消息" {
+		t.Fatalf("recalled quote = %+v text=%q", msgs[18].Quote, msgs[18].Text)
+	}
+	if msgs[19].Quote != nil {
+		t.Fatalf("wrong conversation quote = %+v", msgs[19].Quote)
+	}
+	if msgs[20].Quote == nil || msgs[20].Quote.Mid != 9 || msgs[20].Quote.Text != "正文内容\n结束" {
+		t.Fatalf("quote after cache miss = %+v", msgs[20].Quote)
+	}
+	if msgs[21].ImageInfo == nil || !msgs[21].ImageInfo.Cached || msgs[21].ImageInfo.LocalPath == "" {
+		t.Fatalf("embedded image = %+v", msgs[21].ImageInfo)
+	}
+
 	total, plain, err := r.Messages(f.cids["plain"], Query{Limit: 0})
 	if err != nil || total != 6 {
 		t.Fatalf("plain total=%d err=%v", total, err)
@@ -597,6 +621,11 @@ func TestSearch(t *testing.T) {
 	total, msgs, err = r.Search("大家注意", Query{Limit: 50})
 	if err != nil || total != 2 || msgs[0].ID != 20 || msgs[1].ID != 5 {
 		t.Fatalf("quote search total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+
+	total, _, err = r.Search("这条已撤回", Query{Limit: 50})
+	if err != nil || total != 0 {
+		t.Fatalf("recalled quote search total=%d err=%v", total, err)
 	}
 
 	if _, _, err := r.Search("  ", Query{Limit: 50}); err == nil {

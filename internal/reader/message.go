@@ -165,6 +165,7 @@ type Message struct {
 	IsSystem          bool              `json:"is_system"`
 
 	searchText  string
+	ownText     string
 	blurredPath string
 }
 
@@ -229,7 +230,7 @@ func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, 
 		ID: mid, CID: cid, SenderID: sender, ContentType: ct,
 		Text: cleanText(text), CreatedAt: created, CreatedAtStr: formatMS(created),
 		RecallStatus: recall, AtIDs: map[string]string{}, Card: card,
-		Quote: quote, Reactions: reactions,
+		Quote: quote, Reactions: reactions, ownText: ownText,
 		Media: parseMedia(ct, content), Contact: parseContact(ct, content), Ding: parseDing(ct, content),
 	}
 	if n, ok := contentTypeNames[ct]; ok {
@@ -273,7 +274,7 @@ func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, 
 }
 
 func (r *Reader) attachImage(m *Message) {
-	if m.ContentType == CTImage {
+	if m.ContentType == CTImage || strings.Contains(m.ownText, "[图片]") {
 		m.ImageInfo = r.imageInfo(m.CID, m.ID, map[string]any{"blurredPath": m.blurredPath})
 	}
 }
@@ -655,7 +656,7 @@ func (r *Reader) resolveQuote(ct int64, cid string, rowExt map[string]any) *Quot
 	if table == "" {
 		return nil
 	}
-	key := table + "/" + strconv.FormatInt(sourceMid, 10)
+	key := table + "/" + sourceCID + "/" + strconv.FormatInt(sourceMid, 10)
 	if hit, ok := r.quoteCache[key]; ok {
 		return hit.quote
 	}
@@ -670,13 +671,8 @@ func (r *Reader) lookupQuote(table string, mid int64, sourceCID string) *Quote {
 	if !r.hasExt[table] {
 		extCol = `NULL AS extension`
 	}
-	query := `SELECT cid, senderId, createdAt, contentType, content, attachments, ` + extCol + ` FROM "` + table + `" WHERE mid = ?`
-	args := []any{mid}
-	if sourceCID != "" {
-		query += ` AND cid = ?`
-		args = append(args, sourceCID)
-	}
-	row := r.db.QueryRow(query+` LIMIT 1`, args...)
+	query := `SELECT cid, senderId, createdAt, contentType, content, attachments, ` + extCol + ` FROM "` + table + `" WHERE mid = ? AND cid = ? AND recallStatus = 0 LIMIT 1`
+	row := r.db.QueryRow(query, mid, sourceCID)
 	if err := row.Scan(&cid, &sender, &created, &ct, &content, &atts, &ext); err != nil {
 		return nil
 	}
