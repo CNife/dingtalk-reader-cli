@@ -127,8 +127,9 @@ func buildPlain(t *testing.T, path string, withWAL bool, myUID string) ([]byte, 
 	}
 	imgPath := filepath.Join(mediaDir, "original.png")
 	thumbPath := filepath.Join(mediaDir, "thumb.png")
+	secondPath := filepath.Join(mediaDir, "second.png")
 	pdfPath := filepath.Join(mediaDir, "报告.pdf")
-	for p, size := range map[string]int{imgPath: 2048, thumbPath: 1024, pdfPath: 4096} {
+	for p, size := range map[string]int{imgPath: 2048, thumbPath: 1024, secondPath: 3072, pdfPath: 4096} {
 		if err := os.WriteFile(p, []byte(strings.Repeat("x", size)), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -191,6 +192,16 @@ func buildPlain(t *testing.T, path string, withWAL bool, myUID string) ([]byte, 
 		`{"topicSourceMsgId":"6","topicSourceCid":"g1"}`)
 	execSQL(t, db, `INSERT INTO im_image_info VALUES (4, 'g1', 14, ?, ?, 2)`,
 		"https://example.com/reply.png", imgPath)
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (15, 'g1', 77777777, ?, 3100, ?, 0, '', '', 0, '')`,
+		now-5000, `{"attachments":[{"type":3100,"extension":{"payloadV2":{"contents":[{"type":"markdown","text":{"items":[{"type":"text","data":{"text":"前后 "}},{"type":"image","data":{"url":"media3"}},{"type":"text","data":{"text":" 中间 "}},{"type":"image","data":{"url":"media4"}}]}}]}}}]}`)
+	execSQL(t, db, `INSERT INTO im_image_info VALUES (5, 'g1', 15, ?, ?, 2)`,
+		"https://example.com/first.png", imgPath)
+	execSQL(t, db, `INSERT INTO im_image_info VALUES (6, 'g1', 15, ?, ?, 2)`,
+		"https://example.com/second.png", secondPath)
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (16, 'g1', 77777777, ?, 1, ?, 0, '', ?, 0, ?)`,
+		now-4000, `{"text":""}`,
+		`[{"type":501,"url":"https://example.com/attach","size":2048,"extension":{"f_name":"附件.txt","f_size":2048,"path":"`+pdfPath+`"}}]`,
+		`{"interaction":{"emotionCount":1,"sampleEmotions":[{"name":"赞","count":1}]}}`)
 	execSQL(t, db, "PRAGMA wal_checkpoint(FULL)")
 	latest := now
 	if withWAL {
@@ -542,7 +553,7 @@ func TestCLIReadsV3(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("group messages exit=%d", code)
 	}
-	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil || msgs.Total != 11 {
+	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil || msgs.Total != 13 {
 		t.Fatalf("group messages = %s (%v)", stdout, err)
 	}
 	if msgs.Messages[len(msgs.Messages)-1].Text != "WAL 中的新消息" {
@@ -553,7 +564,7 @@ func TestCLIReadsV3(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("group text messages exit=%d stderr=%s", code, stderr)
 	}
-	for _, want := range []string{"[图片(原图): ", "original.png]", "[图片(缩略图): ", "thumb.png]", "[图片(未缓存)]", "[文件: 报告.pdf (4KB) ", "/报告.pdf]", "[引用 张三: 群消息正文]", "【小程序卡片】周报卡片", "[回应: OK×1]", "图集 [图片(原图): ", "[引用 张三: [图片]]", "还有 [图片(原图): "} {
+	for _, want := range []string{"[图片(原图): ", "original.png]", "[图片(缩略图): ", "thumb.png]", "[图片(未缓存)]", "[文件: 报告.pdf (4KB) ", "/报告.pdf]", "[引用 张三: 群消息正文]", "【小程序卡片】周报卡片", "[回应: OK×1]", "图集 [图片(原图): ", "[引用 张三: [图片]]", "还有 [图片(原图): ", "前后 [图片(原图): ", "original.png] 中间 [图片(原图): ", "second.png]", "[回应: 赞×1] [文件: 附件.txt (2KB) "} {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("group text messages missing %q: %s", want, stdout)
 		}
@@ -624,7 +635,7 @@ func TestCLIReadsV3(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("unlimited offset messages exit=%d", code)
 	}
-	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil || msgs.Total != 11 || len(msgs.Messages) != 10 || msgs.Messages[0].Text != "群消息正文" {
+	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil || msgs.Total != 13 || len(msgs.Messages) != 12 || msgs.Messages[0].Text != "群消息正文" {
 		t.Fatalf("unlimited offset messages = %s (%v)", stdout, err)
 	}
 
@@ -788,7 +799,7 @@ func TestCLIWALChecksum(t *testing.T) {
 			Text string `json:"text"`
 		} `json:"messages"`
 	}
-	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil || msgs.Total != 10 {
+	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil || msgs.Total != 12 {
 		t.Fatalf("messages = %s (%v)", stdout, err)
 	}
 	for _, m := range msgs.Messages {

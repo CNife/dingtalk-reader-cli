@@ -181,6 +181,8 @@ func buildFixture(t *testing.T) fixture {
 		`{"topicSourceMsgId":"9","topicSourceCid":"`+group+`"}`, 0, 0)
 	msg("tbmsg_001", "33", group, peer, ms(32000), 1, `{"text":"带图正文 [图片]"}`, "", "", "", 0, 0)
 	insert(t, db, `INSERT INTO im_image_info VALUES (4, ?, 33, ?, ?, 2)`, group, "https://example.com/c.png", original)
+	msg("tbmsg_001", "34", group, peer, ms(33000), 202, `{"text":"会议链接 https://example.com"}`, "", "", "", 0, 0)
+	msg("tbmsg_001", "35", group, peer, ms(34000), 500, `{"text":"位置：杭州"}`, "", "", "", 0, 0)
 
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
@@ -399,7 +401,7 @@ func TestMessageTypes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if total != 22 || len(msgs) != 22 {
+	if total != 24 || len(msgs) != 24 {
 		t.Fatalf("group total=%d len=%d", total, len(msgs))
 	}
 
@@ -535,6 +537,12 @@ func TestMessageTypes(t *testing.T) {
 	}
 	if msgs[21].ImageInfo == nil || !msgs[21].ImageInfo.Cached || msgs[21].ImageInfo.LocalPath == "" {
 		t.Fatalf("embedded image = %+v", msgs[21].ImageInfo)
+	}
+	if msgs[22].Text != "会议链接 https://example.com" {
+		t.Fatalf("link media text = %q", msgs[22].Text)
+	}
+	if msgs[23].Text != "位置：杭州" {
+		t.Fatalf("cloud file text = %q", msgs[23].Text)
 	}
 
 	total, plain, err := r.Messages(f.cids["plain"], Query{Limit: 0})

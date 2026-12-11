@@ -527,7 +527,7 @@ func displayText(m reader.Message) string {
 	if own := m.OwnText(); own != "" {
 		rendered := own
 		if m.ImageInfo != nil {
-			rendered = strings.Replace(rendered, "[图片]", imageText(m.ImageInfo), 1)
+			rendered = renderImages(rendered, m.ImageInfo.Images)
 		}
 		if len(files) > 0 {
 			rendered = strings.Replace(rendered, "[文件]", strings.Join(files, " "), 1)
@@ -537,14 +537,17 @@ func displayText(m reader.Message) string {
 				t = t[:i] + rendered + t[i+len(own):]
 			}
 		}
+	} else if len(files) > 0 {
+		if strings.TrimSpace(t) == "" {
+			t = strings.Join(files, " ")
+		} else {
+			t += "\n" + strings.Join(files, " ")
+		}
 	}
 	for uid, name := range m.AtIDs {
 		if name != "" {
 			t = strings.ReplaceAll(t, "@"+uid, "@"+name)
 		}
-	}
-	if len(files) > 0 && strings.TrimSpace(t) == "" {
-		t = strings.Join(files, " ")
 	}
 	t = strings.Join(strings.Fields(t), " ")
 	if strings.TrimSpace(t) == "" {
@@ -553,14 +556,34 @@ func displayText(m reader.Message) string {
 	return t
 }
 
-func imageText(info *reader.ImageInfo) string {
-	if info == nil || !info.Cached || info.LocalPath == "" {
+func renderImages(text string, images []reader.Image) string {
+	var b strings.Builder
+	idx := 0
+	for {
+		i := strings.Index(text, "[图片]")
+		if i < 0 {
+			b.WriteString(text)
+			return b.String()
+		}
+		b.WriteString(text[:i])
+		if idx < len(images) {
+			b.WriteString(imageText(&images[idx]))
+		} else {
+			b.WriteString("[图片(未缓存)]")
+		}
+		text = text[i+len("[图片]"):]
+		idx++
+	}
+}
+
+func imageText(img *reader.Image) string {
+	if img == nil || !img.Cached || img.LocalPath == "" {
 		return "[图片(未缓存)]"
 	}
-	if info.IsOriginal {
-		return "[图片(原图): " + info.LocalPath + "]"
+	if img.IsOriginal {
+		return "[图片(原图): " + img.LocalPath + "]"
 	}
-	return "[图片(缩略图): " + info.LocalPath + "]"
+	return "[图片(缩略图): " + img.LocalPath + "]"
 }
 
 func fileText(a reader.Attachment) string {

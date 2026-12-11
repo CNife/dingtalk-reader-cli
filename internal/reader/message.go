@@ -304,8 +304,13 @@ func contentText(ct int64, content, rowExt map[string]any) (string, *WorkCard) {
 			return card.Text(), card
 		}
 		return "[语音]", nil
-	case CTFile, CTCloudFile, CTFileCard:
+	case CTFile:
 		return "[文件]", nil
+	case CTCloudFile, CTFileCard:
+		if fileAttached(content, rowExt) {
+			return "[文件]", nil
+		}
+		return sqlitex.Str(content["text"]), nil
 	case CTRichText, 1201, 1202:
 		return richText(content), nil
 	case CTQuote:
@@ -324,12 +329,20 @@ func contentText(ct int64, content, rowExt map[string]any) (string, *WorkCard) {
 	case CTSchedule:
 		return dingText(content), nil
 	case CTMedia:
-		return mediaText(content), nil
+		if t := mediaText(content); t != "" {
+			return t, nil
+		}
+		return sqlitex.Str(content["text"]), nil
 	case CTContact:
 		return contactText(content), nil
 	default:
 		return sqlitex.Str(content["text"]), nil
 	}
+}
+
+func fileAttached(content, rowExt map[string]any) bool {
+	ext := firstAttachmentExt(content)
+	return firstNonEmpty(sqlitex.Str(ext["f_name"]), sqlitex.Str(rowExt["sp_fName"])) != ""
 }
 
 func asMap(v any) map[string]any {
@@ -500,7 +513,8 @@ func dingText(content map[string]any) string {
 }
 
 func mediaText(content map[string]any) string {
-	ext := asMap(firstAttachment(content)["extension"])
+	att := firstAttachment(content)
+	ext := asMap(att["extension"])
 	var parts []string
 	if ft := sqlitex.Str(ext["fileType"]); ft != "" {
 		parts = append(parts, ft)
@@ -509,6 +523,9 @@ func mediaText(content map[string]any) string {
 		parts = append(parts, strconv.FormatInt(d, 10)+"s")
 	}
 	if len(parts) == 0 {
+		if len(att) == 0 {
+			return ""
+		}
 		return "[媒体]"
 	}
 	return "[媒体: " + strings.Join(parts, " ") + "]"
