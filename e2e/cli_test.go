@@ -114,11 +114,25 @@ func buildPlain(t *testing.T, path string, withWAL bool, myUID string) ([]byte, 
 		`CREATE TABLE tbuser_profile_v2 (uid INTEGER, nick TEXT, realName TEXT, userType INTEGER)`,
 		`CREATE TABLE tbuser_group_nick (cid TEXT, uid INTEGER, groupNick TEXT)`,
 		`CREATE TABLE tbmsg_000 (mid INTEGER, cid TEXT, senderId INTEGER, createdAt INTEGER, contentType INTEGER,
-			content TEXT, recallStatus INTEGER, atIds TEXT, attachments TEXT, creatorType INTEGER)`,
+			content TEXT, recallStatus INTEGER, atIds TEXT, attachments TEXT, creatorType INTEGER, extension TEXT)`,
 		`CREATE TABLE tbmsg_001 (mid INTEGER, cid TEXT, senderId INTEGER, createdAt INTEGER, contentType INTEGER,
-			content TEXT, recallStatus INTEGER, atIds TEXT, attachments TEXT, creatorType INTEGER)`,
+			content TEXT, recallStatus INTEGER, atIds TEXT, attachments TEXT, creatorType INTEGER, extension TEXT)`,
+		`CREATE TABLE im_image_info (primary_key INTEGER, cid TEXT, mid INTEGER, url TEXT, local_path TEXT, image_type INTEGER)`,
 	} {
 		execSQL(t, db, q)
+	}
+	mediaDir := filepath.Join(filepath.Dir(path), "media")
+	if err := os.MkdirAll(mediaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	imgPath := filepath.Join(mediaDir, "original.png")
+	thumbPath := filepath.Join(mediaDir, "thumb.png")
+	secondPath := filepath.Join(mediaDir, "second.png")
+	pdfPath := filepath.Join(mediaDir, "报告.pdf")
+	for p, size := range map[string]int{imgPath: 2048, thumbPath: 1024, secondPath: 3072, pdfPath: 4096} {
+		if err := os.WriteFile(p, []byte(strings.Repeat("x", size)), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	now := time.Date(time.Now().Year(), time.Now().Month(), time.Now().Day(), 10, 0, 0, 0, time.Local).UnixMilli()
 	for _, u := range []struct {
@@ -135,18 +149,63 @@ func buildPlain(t *testing.T, path string, withWAL bool, myUID string) ([]byte, 
 		"g1", "项目群", now-100000, now-10000, `{"sceneGroupCode":"project"}`)
 	execSQL(t, db, `INSERT INTO tbconversation VALUES (?, 1, ?, 2, ?, ?, 1, 0, 0, 0, '', 1)`,
 		cid, "", now-100000, now-20000)
-	execSQL(t, db, `INSERT INTO tbmsg_000 VALUES (1, ?, 77777777, ?, 1, ?, 0, '', '', 0)`,
+	execSQL(t, db, `INSERT INTO tbmsg_000 VALUES (1, ?, 77777777, ?, 1, ?, 0, '', '', 0, '')`,
 		cid, now-60000, `{"text":"你好，这是第一条消息"}`)
-	execSQL(t, db, `INSERT INTO tbmsg_000 VALUES (2, ?, ?, ?, 1, ?, 0, '', '', 0)`,
+	execSQL(t, db, `INSERT INTO tbmsg_000 VALUES (2, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
 		cid, myUID, now-30000, `{"text":"收到"}`)
-	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (3, 'g1', 77777777, ?, 1, ?, 0, '', '', 0)`,
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (3, 'g1', 77777777, ?, 1, ?, 0, '', '', 0, '')`,
 		now-20000, `{"text":"群消息正文"}`)
-	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (4, 'g1', 77777777, ?, 1, ?, 1, '', '', 0)`,
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (4, 'g1', 77777777, ?, 1, ?, 1, '', '', 0, '')`,
 		now-15000, `{"text":"这条已撤回"}`)
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (6, 'g1', 77777777, ?, 2, ?, 0, '', '', 0, '')`,
+		now-14000, `{"text":""}`)
+	execSQL(t, db, `INSERT INTO im_image_info VALUES (1, 'g1', 6, ?, ?, 2)`,
+		"https://example.com/original.png", imgPath)
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (7, 'g1', 77777777, ?, 501, ?, 0, '', ?, 0, '')`,
+		now-13000,
+		`{"attachments":[{"type":501,"extension":{"f_name":"报告.pdf","f_size":4096,"f_type":"pdf","path":"`+pdfPath+`"}}]}`,
+		`[{"type":501,"url":"https://example.com/f","size":4096,"extension":{"f_name":"报告.pdf","f_size":4096,"f_type":"pdf","path":"`+pdfPath+`"}}]`)
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (8, 'g1', 77777777, ?, 3100, ?, 0, '', '', 0, ?)`,
+		now-12000,
+		`{"attachments":[{"type":3100,"extension":{"payloadV2":{"contents":[{"type":"markdown","text":{"items":[{"type":"text","data":{"text":"回复正文"}}]}}]}}}]}`,
+		`{"topicSourceMsgId":"3","topicSourceCid":"g1"}`)
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (9, 'g1', 77777777, ?, 2950, ?, 0, '', '', 0, ?)`,
+		now-11000,
+		`{"attachments":[{"type":2950,"extension":{"LastMessageI18n":{"zh_CN":"卡片消息"}}}]}`,
+		`{"biz_custom_title":"周报卡片","biz_custom_desc":"本周进度","biz_custom_action_url":"https://example.com/card"}`)
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (10, 'g1', 77777777, ?, 1, ?, 0, '', '', 0, ?)`,
+		now-10000, `{"text":"点赞这条"}`,
+		`{"interaction":{"emotionCount":1,"sampleEmotions":[{"name":"OK","count":1}]}}`)
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (11, 'g1', 77777777, ?, 2, ?, 0, '', '', 0, '')`,
+		now-9000, `{"text":""}`)
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (12, 'g1', 77777777, ?, 2, ?, 0, '', '', 0, '')`,
+		now-8000, `{"text":""}`)
+	execSQL(t, db, `INSERT INTO im_image_info VALUES (2, 'g1', 12, ?, ?, 1)`,
+		"https://example.com/thumb.png_360x360q90.jpg_.webp", thumbPath)
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (13, 'g1', 77777777, ?, 1, ?, 0, '', '', 0, '')`,
+		now-7000, `{"text":"图集 [图片]"}`)
+	execSQL(t, db, `INSERT INTO im_image_info VALUES (3, 'g1', 13, ?, ?, 2)`,
+		"https://example.com/embedded.png", imgPath)
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (14, 'g1', 77777777, ?, 3100, ?, 0, '', '', 0, ?)`,
+		now-6000,
+		`{"attachments":[{"type":3100,"extension":{"payloadV2":{"contents":[{"type":"markdown","text":{"items":[{"type":"text","data":{"text":"还有 "}},{"type":"image","data":{"url":"media2"}}]}}]}}}]}`,
+		`{"topicSourceMsgId":"6","topicSourceCid":"g1"}`)
+	execSQL(t, db, `INSERT INTO im_image_info VALUES (4, 'g1', 14, ?, ?, 2)`,
+		"https://example.com/reply.png", imgPath)
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (15, 'g1', 77777777, ?, 3100, ?, 0, '', '', 0, '')`,
+		now-5000, `{"attachments":[{"type":3100,"extension":{"payloadV2":{"contents":[{"type":"markdown","text":{"items":[{"type":"text","data":{"text":"前后 "}},{"type":"image","data":{"url":"media3"}},{"type":"text","data":{"text":" 中间 "}},{"type":"image","data":{"url":"media4"}}]}}]}}}]}`)
+	execSQL(t, db, `INSERT INTO im_image_info VALUES (5, 'g1', 15, ?, ?, 2)`,
+		"https://example.com/first.png", imgPath)
+	execSQL(t, db, `INSERT INTO im_image_info VALUES (6, 'g1', 15, ?, ?, 2)`,
+		"https://example.com/second.png", secondPath)
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (16, 'g1', 77777777, ?, 1, ?, 0, '', ?, 0, ?)`,
+		now-4000, `{"text":""}`,
+		`[{"type":501,"url":"https://example.com/attach","size":2048,"extension":{"f_name":"附件.txt","f_size":2048,"path":"`+pdfPath+`"}}]`,
+		`{"interaction":{"emotionCount":1,"sampleEmotions":[{"name":"赞","count":1}]}}`)
 	execSQL(t, db, "PRAGMA wal_checkpoint(FULL)")
 	latest := now
 	if withWAL {
-		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (5, 'g1', 77777777, ?, 1, ?, 0, '', '', 0)`,
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (5, 'g1', 77777777, ?, 1, ?, 0, '', '', 0, '')`,
 			now, `{"text":"WAL 中的新消息"}`)
 	}
 	rawDB, err := os.ReadFile(path)
@@ -494,11 +553,21 @@ func TestCLIReadsV3(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("group messages exit=%d", code)
 	}
-	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil || msgs.Total != 2 {
+	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil || msgs.Total != 13 {
 		t.Fatalf("group messages = %s (%v)", stdout, err)
 	}
-	if msgs.Messages[1].Text != "WAL 中的新消息" {
+	if msgs.Messages[len(msgs.Messages)-1].Text != "WAL 中的新消息" {
 		t.Fatalf("WAL message missing: %s", stdout)
+	}
+
+	stdout, stderr, code = runCLI(t, home, "messages", "g1", "--data", dataDir, "--format", "text")
+	if code != 0 {
+		t.Fatalf("group text messages exit=%d stderr=%s", code, stderr)
+	}
+	for _, want := range []string{"[图片(原图): ", "original.png]", "[图片(缩略图): ", "thumb.png]", "[图片(未缓存)]", "[文件: 报告.pdf (4KB) ", "/报告.pdf]", "[引用 张三: 群消息正文]", "【小程序卡片】周报卡片", "[回应: OK×1]", "图集 [图片(原图): ", "[引用 张三: [图片]]", "还有 [图片(原图): ", "前后 [图片(原图): ", "original.png] 中间 [图片(原图): ", "second.png]", "[回应: 赞×1] [文件: 附件.txt (2KB) "} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("group text messages missing %q: %s", want, stdout)
+		}
 	}
 
 	stdout, _, code = runCLI(t, home, "search", "第一条", "--data", dataDir)
@@ -523,6 +592,11 @@ func TestCLIReadsV3(t *testing.T) {
 	stdout, _, code = runCLI(t, home, "search", "WAL", "--data", dataDir, "--format", "text")
 	if code != 0 || !strings.Contains(stdout, "[项目群]") || !strings.Contains(stdout, "cid=g1") {
 		t.Fatalf("text search exit=%d out=%s", code, stdout)
+	}
+
+	stdout, stderr, code = runCLI(t, home, "search", "图集", "--data", dataDir, "--format", "text")
+	if code != 0 || !strings.Contains(stdout, "图集 [图片(原图): ") {
+		t.Fatalf("text search embedded image exit=%d out=%s stderr=%s", code, stdout, stderr)
 	}
 
 	stdout, _, code = runCLI(t, home, "search", "WAL", "--data", dataDir, "--from", "today", "--to", "today")
@@ -561,7 +635,7 @@ func TestCLIReadsV3(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("unlimited offset messages exit=%d", code)
 	}
-	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil || msgs.Total != 2 || len(msgs.Messages) != 1 || msgs.Messages[0].Text != "群消息正文" {
+	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil || msgs.Total != 13 || len(msgs.Messages) != 12 || msgs.Messages[0].Text != "群消息正文" {
 		t.Fatalf("unlimited offset messages = %s (%v)", stdout, err)
 	}
 
@@ -569,7 +643,7 @@ func TestCLIReadsV3(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("unlimited offset search exit=%d", code)
 	}
-	if err := json.Unmarshal([]byte(stdout), &found); err != nil || found.Total != 3 || len(found.Messages) != 2 {
+	if err := json.Unmarshal([]byte(stdout), &found); err != nil || found.Total != 5 || len(found.Messages) != 4 {
 		t.Fatalf("unlimited offset search = %s (%v)", stdout, err)
 	}
 
@@ -725,7 +799,7 @@ func TestCLIWALChecksum(t *testing.T) {
 			Text string `json:"text"`
 		} `json:"messages"`
 	}
-	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil || msgs.Total != 1 {
+	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil || msgs.Total != 12 {
 		t.Fatalf("messages = %s (%v)", stdout, err)
 	}
 	for _, m := range msgs.Messages {

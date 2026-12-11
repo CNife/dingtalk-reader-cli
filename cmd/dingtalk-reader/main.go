@@ -518,22 +518,35 @@ func messageLine(m reader.Message, withConv bool) string {
 
 func displayText(m reader.Message) string {
 	t := m.Text
-	for uid, name := range m.AtIDs {
-		if name != "" {
-			t = strings.ReplaceAll(t, "@"+uid, "@"+name)
-		}
-	}
 	var files []string
 	for _, a := range m.Attachments {
 		if a.Filename != "" {
-			files = append(files, a.Filename)
+			files = append(files, fileText(a))
 		}
 	}
-	if len(files) > 0 {
-		if strings.Contains(t, "[文件]") {
-			t = strings.Replace(t, "[文件]", "[文件: "+strings.Join(files, ", ")+"]", 1)
-		} else if strings.TrimSpace(t) == "" {
-			t = "[文件: " + strings.Join(files, ", ") + "]"
+	if own := m.OwnText(); own != "" {
+		rendered := own
+		if m.ImageInfo != nil {
+			rendered = renderImages(rendered, m.ImageInfo.Images)
+		}
+		if len(files) > 0 {
+			rendered = strings.Replace(rendered, "[文件]", strings.Join(files, " "), 1)
+		}
+		if rendered != own {
+			if i := strings.LastIndex(t, own); i >= 0 {
+				t = t[:i] + rendered + t[i+len(own):]
+			}
+		}
+	} else if len(files) > 0 {
+		if strings.TrimSpace(t) == "" {
+			t = strings.Join(files, " ")
+		} else {
+			t += "\n" + strings.Join(files, " ")
+		}
+	}
+	for uid, name := range m.AtIDs {
+		if name != "" {
+			t = strings.ReplaceAll(t, "@"+uid, "@"+name)
 		}
 	}
 	t = strings.Join(strings.Fields(t), " ")
@@ -541,6 +554,69 @@ func displayText(m reader.Message) string {
 		t = "[" + m.ContentTypeName + "]"
 	}
 	return t
+}
+
+func renderImages(text string, images []reader.Image) string {
+	var b strings.Builder
+	idx := 0
+	for {
+		i := strings.Index(text, "[图片]")
+		if i < 0 {
+			b.WriteString(text)
+			return b.String()
+		}
+		b.WriteString(text[:i])
+		if idx < len(images) {
+			b.WriteString(imageText(&images[idx]))
+		} else {
+			b.WriteString("[图片(未缓存)]")
+		}
+		text = text[i+len("[图片]"):]
+		idx++
+	}
+}
+
+func imageText(img *reader.Image) string {
+	if img == nil || !img.Cached || img.LocalPath == "" {
+		return "[图片(未缓存)]"
+	}
+	if img.IsOriginal {
+		return "[图片(原图): " + img.LocalPath + "]"
+	}
+	return "[图片(缩略图): " + img.LocalPath + "]"
+}
+
+func fileText(a reader.Attachment) string {
+	size := a.FileSize
+	if size == 0 {
+		size = a.Size
+	}
+	name := a.Filename
+	if size > 0 {
+		name += " (" + formatSize(size) + ")"
+	}
+	path := "(未下载)"
+	if a.LocalAvailable != nil && *a.LocalAvailable && a.LocalPath != "" {
+		path = a.LocalPath
+	}
+	return "[文件: " + name + " " + path + "]"
+}
+
+func formatSize(n int64) string {
+	if n < 1024 {
+		return fmt.Sprintf("%dB", n)
+	}
+	units := []string{"KB", "MB", "GB", "TB"}
+	v := float64(n)
+	i := -1
+	for v >= 1024 && i < len(units)-1 {
+		v /= 1024
+		i++
+	}
+	if v >= 10 {
+		return fmt.Sprintf("%.0f%s", v, units[i])
+	}
+	return strings.TrimSuffix(fmt.Sprintf("%.1f", v), ".0") + units[i]
 }
 
 func outputJSON(v any) int {

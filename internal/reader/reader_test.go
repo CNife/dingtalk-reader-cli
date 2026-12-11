@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -40,9 +41,9 @@ func buildFixture(t *testing.T) fixture {
 		`CREATE TABLE tbuser_profile_v2 (uid INTEGER, nick TEXT, realName TEXT, userType INTEGER)`,
 		`CREATE TABLE tbuser_group_nick (cid TEXT, uid INTEGER, groupNick TEXT)`,
 		`CREATE TABLE tbmsg_000 (mid INTEGER, cid TEXT, senderId INTEGER, createdAt INTEGER, contentType INTEGER,
-			content TEXT, recallStatus INTEGER, atIds TEXT, attachments TEXT, creatorType INTEGER)`,
+			content TEXT, recallStatus INTEGER, atIds TEXT, attachments TEXT, creatorType INTEGER, extension TEXT)`,
 		`CREATE TABLE tbmsg_001 (mid INTEGER, cid TEXT, senderId INTEGER, createdAt INTEGER, contentType INTEGER,
-			content TEXT, recallStatus INTEGER, atIds TEXT, attachments TEXT, creatorType INTEGER)`,
+			content TEXT, recallStatus INTEGER, atIds TEXT, attachments TEXT, creatorType INTEGER, extension TEXT)`,
 		`CREATE TABLE im_image_info (primary_key INTEGER, cid TEXT, mid INTEGER, url TEXT, local_path TEXT, image_type INTEGER)`,
 	} {
 		insert(t, db, q)
@@ -83,9 +84,9 @@ func buildFixture(t *testing.T) fixture {
 	conv(plain, 2, "普通群", 3, ms(2000), 0, 0, "", 1)
 	conv("archived", 2, "已归档", 2, ms(1000), 0, 0, "", 0)
 
-	msg := func(table string, mid, cid, sender string, created int64, ct int, content, at, atts string, recall, creator int) {
-		insert(t, db, `INSERT INTO "`+table+`" VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			mid, cid, sender, created, ct, content, recall, at, atts, creator)
+	msg := func(table string, mid, cid, sender string, created int64, ct int, content, at, atts, ext string, recall, creator int) {
+		insert(t, db, `INSERT INTO "`+table+`" VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			mid, cid, sender, created, ct, content, recall, at, atts, creator, ext)
 	}
 
 	original := filepath.Join(dir, "original.png")
@@ -97,37 +98,96 @@ func buildFixture(t *testing.T) fixture {
 		}
 	}
 
-	msg("tbmsg_000", "1", single, peer, ms(0), 1, `{"text":"你好，世界"}`, "", "", 0, 0)
-	msg("tbmsg_000", "2", single, myUID, ms(1000), 1, `{"text":"测试收到"}`, "", "", 0, 0)
-	msg("tbmsg_000", "3", single, peer, ms(2000), 1, `{"text":"这条已撤回"}`, "", "", 1, 0)
-	msg("tbmsg_000", "4", single, peer, ms(3000), 1, `{"text":"@42424242 测试请看一下"}`, `{"42424242":"我"}`, "", 0, 0)
-	msg("tbmsg_000", "5", single, peer, ms(4000), 1, `{"text":"大家注意 @所有人"}`, "", "", 0, 0)
+	msg("tbmsg_000", "1", single, peer, ms(0), 1, `{"text":"你好，世界"}`, "", "", "", 0, 0)
+	msg("tbmsg_000", "2", single, myUID, ms(1000), 1, `{"text":"测试收到"}`, "", "", "", 0, 0)
+	msg("tbmsg_000", "3", single, peer, ms(2000), 1, `{"text":"这条已撤回"}`, "", "", "", 1, 0)
+	msg("tbmsg_000", "4", single, peer, ms(3000), 1, `{"text":"@42424242 测试请看一下"}`, `{"42424242":"我"}`, "", "", 0, 0)
+	msg("tbmsg_000", "5", single, peer, ms(4000), 1, `{"text":"大家注意 @所有人"}`, "", "", "", 0, 0)
 
-	msg("tbmsg_001", "6", group, peer, ms(5000), 2, `{"text":""}`, "", "", 0, 0)
+	msg("tbmsg_001", "6", group, peer, ms(5000), 2, `{"text":""}`, "", "", "", 0, 0)
 	insert(t, db, `INSERT INTO im_image_info VALUES (1, ?, 6, ?, ?, 2)`, group, "https://example.com/a.png", original)
 	insert(t, db, `INSERT INTO im_image_info VALUES (2, ?, 6, ?, ?, 1)`, group, "https://example.com/a.png_720x720q90.jpg_.webp", thumb)
 	msg("tbmsg_001", "7", group, peer, ms(6000), 300,
 		`{"attachments":[{"type":300,"extension":{"h_tl":"日志","b_tl":"张三的日报","b_content":"今天完成了编码","b_form":"[{\"k\":\"今日完成\",\"v\":\"编码\"}]","author":"张三","b_file_count":"2"}}]}`,
-		"", "", 0, 0)
+		"", "", "", 0, 0)
 	msg("tbmsg_001", "8", group, peer, ms(7000), 501,
 		`{"attachments":[{"type":501,"extension":{"f_name":"报告.pdf","f_size":20,"f_type":"pdf","path":"`+cached+`"}}]}`,
-		"", `[{"type":501,"url":"https://example.com/f","size":20,"extension":{"f_name":"报告.pdf","f_size":20,"f_type":"pdf","path":"`+cached+`"}}]`, 0, 0)
+		"", `[{"type":501,"url":"https://example.com/f","size":20,"extension":{"f_name":"报告.pdf","f_size":20,"f_type":"pdf","path":"`+cached+`"}}]`, "", 0, 0)
 	msg("tbmsg_001", "9", group, myUID, ms(8000), 1200,
-		`{"attachments":[{"type":1200,"extension":{"markdown":"> ###### 标题\n正文内容\n---\n结束"}}]}`, "", "", 0, 0)
+		`{"attachments":[{"type":1200,"extension":{"markdown":"> ###### 标题\n正文内容\n---\n结束"}}]}`, "", "", "", 0, 0)
 	msg("tbmsg_001", "10", group, peer, ms(9000), 3100,
-		`{"attachments":[{"type":3100,"extension":{"desc":"被引用的话"}}]}`, "", "", 0, 0)
+		`{"attachments":[{"type":3100,"extension":{"desc":"被引用的话"}}]}`, "", "", "", 0, 0)
 	msg("tbmsg_001", "11", group, peer, ms(10000), 1400,
-		`{"attachments":[{"type":1400,"extension":{"markdown":"# 审批内容"}}]}`, "", "", 0, 0)
-	msg("tbmsg_001", "12", plain, other, ms(11000), 1, `{"text":"普通群消息"}`, "", "", 0, 2)
-	msg("tbmsg_001", "13", plain, other, ms(12000), 102, `{"text":"系统提示"}`, "", "", 0, 0)
+		`{"attachments":[{"type":1400,"extension":{"markdown":"# 审批内容"}}]}`, "", "", "", 0, 0)
+	msg("tbmsg_001", "12", plain, other, ms(11000), 1, `{"text":"普通群消息"}`, "", "", "", 0, 2)
+	msg("tbmsg_001", "13", plain, other, ms(12000), 102, `{"text":"系统提示"}`, "", "", "", 0, 0)
 	msg("tbmsg_001", "14", plain, other, ms(13000), 2900,
-		`{"attachments":[{"type":2900,"extension":{"searchDesc":"卡片摘要"}}]}`, "", "", 0, 0)
-	msg("tbmsg_001", "15", plain, other, ms(14000), 9999, `{"text":"未知类型"}`, "", "", 0, 0)
+		`{"attachments":[{"type":2900,"extension":{"searchDesc":"卡片摘要"}}]}`, "", "", "", 0, 0)
+	msg("tbmsg_001", "15", plain, other, ms(14000), 9999, `{"text":"未知类型"}`, "", "", "", 0, 0)
 	msg("tbmsg_001", "16", plain, other, ms(15000), 1,
-		`{"text":"附件回退","attachments":[{"type":501,"extension":{"markdown":"附件说明","desc":"附件描述"}}]}`, "", "", 0, 0)
-	msg("tbmsg_001", "17", group, peer, ms(16000), 2, `{"text":""}`, "", "", 0, 0)
+		`{"text":"附件回退","attachments":[{"type":501,"extension":{"markdown":"附件说明","desc":"附件描述"}}]}`, "", "", "", 0, 0)
+	msg("tbmsg_001", "17", group, peer, ms(16000), 2, `{"text":""}`, "", "", "", 0, 0)
 	insert(t, db, `INSERT INTO im_image_info VALUES (3, ?, 17, ?, ?, 1)`, group, "https://example.com/b.png_360x360q90.jpg_.webp", thumb)
-	msg("tbmsg_001", "18", plain, other, ms(17000), 1, `{"text":"进度 100%完成"}`, "", "", 0, 0)
+	msg("tbmsg_001", "18", plain, other, ms(17000), 1, `{"text":"进度 100%完成"}`, "", "", "", 0, 0)
+
+	msg("tbmsg_001", "19", group, peer, ms(18000), 2950,
+		`{"attachments":[{"type":2950,"extension":{"LastMessageI18n":{"zh_CN":"卡片最新消息"},"searchDesc":"搜索描述"}}]}`,
+		"", `[{"type":2950,"extension":{"LastMessageI18n":{"zh_CN":"卡片最新消息"},"searchDesc":"搜索描述"}}]`,
+		`{"biz_custom_title":"周报卡片","biz_custom_desc":"本周进度","biz_custom_action_url":"https://example.com/card"}`, 0, 0)
+
+	richPayload := `{"contents":[{"type":"markdown","text":{"items":[` +
+		`{"type":"text","data":{"text":"一行文字"}},` +
+		`{"type":"newLine","data":{}},` +
+		`{"type":"image","data":{"url":"media1"}},` +
+		`{"type":"newLine","data":{}},` +
+		`{"type":"text","data":{"text":"第二行"}}]}}]}`
+	msg("tbmsg_001", "20", group, peer, ms(19000), 3100,
+		`{"attachments":[{"type":3100,"extension":{"payloadV2":`+strconv.Quote(richPayload)+`}}]}`,
+		"", "", `{"topicSourceMsgId":"5","topicSourceCid":"`+single+`"}`, 0, 0)
+
+	msg("tbmsg_001", "21", group, peer, ms(20000), 1, `{"text":"点赞这条"}`, "", "",
+		`{"interaction":{"emotionCount":2,"sampleEmotions":[{"name":"OK","count":1},{"name":"感谢","count":1}]}}`, 0, 0)
+	msg("tbmsg_001", "22", group, peer, ms(21000), 1500,
+		`{"attachments":[{"type":1500,"extension":{"title":"群聊的聊天记录","summary":"张三: 第一条\n张三: 第二条"}}]}`, "", "", "", 0, 0)
+	msg("tbmsg_001", "23", group, peer, ms(22000), 1600,
+		`{"attachments":[{"type":1600,"extension":{"dingContent":"提醒内容","dingBizType":"1"}}]}`, "", "", "", 0, 0)
+	msg("tbmsg_001", "24", group, peer, ms(23000), 503,
+		`{"attachments":[{"type":503,"extension":{"f_name":"方案.txt","f_size":"1024","type":"file","path":"/nowhere/方案.txt"},"filepath":"`+cached+`"}]}`,
+		"", `[{"type":503,"size":0,"extension":{"f_name":"方案.txt","f_size":"1024","type":"file","path":"/nowhere/方案.txt"}}]`, "", 0, 0)
+	msg("tbmsg_001", "25", group, peer, ms(24000), 500,
+		`{"attachments":[{"type":500,"extension":{}}]}`, "",
+		`[{"type":500,"url":"cloud","size":0,"extension":{}}]`,
+		`{"sp_fName":"云盘报告.pdf","sp_fSize":"2048"}`, 0, 0)
+	msg("tbmsg_001", "26", group, peer, ms(25000), 202,
+		`{"attachments":[{"type":202,"url":"media://clip","size":3302630,"extension":{"fileType":"mp4","duration":"11"}}]}`,
+		"", `[{"type":202,"url":"media://clip","size":3302630,"extension":{"fileType":"mp4","duration":"11"}}]`, "", 0, 0)
+	msg("tbmsg_001", "27", group, peer, ms(26000), 600,
+		`{"attachments":[{"type":600,"extension":{"name":"王五","phone":"13800000000","uid":"555"}}]}`, "", "", "", 0, 0)
+	msg("tbmsg_001", "28", group, peer, ms(27000), 3100,
+		`{"attachments":[{"type":3100,"extension":{"payloadV2":{"contents":[{"type":"markdown","text":{"items":[{"type":"text","data":{"text":"没有原文"}}]}}]}}}]}`,
+		"", "", `{"topicSourceMsgId":"999999","topicSourceCid":"g1"}`, 0, 0)
+	legacyPayload := `{"items":[{"type":"rt","value":{"textRuns":[{"text":"旧版正文"}]}},{"type":"img","value":{}}]}`
+	msg("tbmsg_001", "29", group, peer, ms(28000), 3100,
+		`{"attachments":[{"type":3100,"extension":{"desc":"回退描述","payload":`+strconv.Quote(legacyPayload)+`}}]}`,
+		"", "", "", 0, 0)
+	quotePayload := func(text string) string {
+		return `{"attachments":[{"type":3100,"extension":{"payloadV2":{"contents":[{"type":"markdown","text":{"items":[{"type":"text","data":{"text":"` + text + `"}}]}}]}}}]}`
+	}
+	msg("tbmsg_001", "30", group, peer, ms(29000), 3100, quotePayload("回复撤回消息"), "", "",
+		`{"topicSourceMsgId":"3","topicSourceCid":"`+single+`"}`, 0, 0)
+	msg("tbmsg_001", "31", group, peer, ms(30000), 3100, quotePayload("错误会话引用"), "", "",
+		`{"topicSourceMsgId":"9","topicSourceCid":"missing"}`, 0, 0)
+	msg("tbmsg_001", "32", group, peer, ms(31000), 3100, quotePayload("正确会话引用"), "", "",
+		`{"topicSourceMsgId":"9","topicSourceCid":"`+group+`"}`, 0, 0)
+	msg("tbmsg_001", "33", group, peer, ms(32000), 1, `{"text":"带图正文 [图片]"}`, "", "", "", 0, 0)
+	insert(t, db, `INSERT INTO im_image_info VALUES (4, ?, 33, ?, ?, 2)`, group, "https://example.com/c.png", original)
+	msg("tbmsg_001", "34", group, peer, ms(33000), 202, `{"text":"会议链接 https://example.com"}`, "", "", "", 0, 0)
+	msg("tbmsg_001", "35", group, peer, ms(34000), 500, `{"text":"位置：杭州"}`, "", "", "", 0, 0)
+	msg("tbmsg_001", "36", group, peer, ms(35000), 1, `{"text":"两张 [图片] [图片]"}`, "", "", "", 0, 0)
+	insert(t, db, `INSERT INTO im_image_info VALUES (5, ?, 36, ?, ?, 2)`, group, "https://example.com/missing.png", filepath.Join(dir, "missing.png"))
+	insert(t, db, `INSERT INTO im_image_info VALUES (6, ?, 36, ?, ?, 2)`, group, "https://example.com/cached.png", cached)
+	msg("tbmsg_001", "37", group, peer, ms(36000), 202,
+		`{"text":"链接附件 https://example.com/link","attachments":[{"type":202,"url":"https://example.com/link"}]}`, "", "", "", 0, 0)
 
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
@@ -290,7 +350,7 @@ func TestNonPositiveDateBounds(t *testing.T) {
 		{day.Add(24 * time.Hour), "边界消息 上界"},
 		{time.Now(), "边界消息 现代"},
 	} {
-		insert(t, db, `INSERT INTO tbmsg_000 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0)`,
+		insert(t, db, `INSERT INTO tbmsg_000 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
 			1001+i, f.cids["single"], "99999999", m.at.UnixMilli(), `{"text":"`+m.text+`"}`)
 	}
 	if err := db.Close(); err != nil {
@@ -346,7 +406,7 @@ func TestMessageTypes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if total != 7 || len(msgs) != 7 {
+	if total != 26 || len(msgs) != 26 {
 		t.Fatalf("group total=%d len=%d", total, len(msgs))
 	}
 
@@ -391,6 +451,115 @@ func TestMessageTypes(t *testing.T) {
 		t.Fatalf("thumbnail fallback = %+v", msgs[6].ImageInfo)
 	}
 
+	interactive := msgs[7]
+	if interactive.Card == nil || interactive.Card.Kind != "小程序卡片" || interactive.Card.Title != "周报卡片" || interactive.Card.Body != "本周进度" {
+		t.Fatalf("interactive card = %+v", interactive.Card)
+	}
+	if interactive.Card.URL != "https://example.com/card" || interactive.Text != "【小程序卡片】周报卡片\n本周进度" {
+		t.Fatalf("interactive card text = %q url=%q", interactive.Text, interactive.Card.URL)
+	}
+
+	quoted := msgs[8]
+	if quoted.Quote == nil || quoted.Quote.Mid != 5 || quoted.Quote.CID != f.cids["single"] || quoted.Quote.SenderID != 77777777 {
+		t.Fatalf("quote = %+v", quoted.Quote)
+	}
+	if quoted.Quote.SenderName != "张三" || quoted.Quote.Text != "大家注意 @所有人" || quoted.Quote.CreatedAtStr != formatMS(f.base.UnixMilli()+4000*1000) {
+		t.Fatalf("quote fields = %+v", quoted.Quote)
+	}
+	if quoted.Text != "[引用 张三: 大家注意 @所有人]\n一行文字\n[图片]\n第二行" {
+		t.Fatalf("quote payload text = %q", quoted.Text)
+	}
+	if quoted.MentionsAll {
+		t.Fatalf("quote leaked mention: %+v", quoted)
+	}
+
+	reacted := msgs[9]
+	if reacted.Reactions == nil || reacted.Reactions.EmotionCount != 2 || len(reacted.Reactions.SampleEmotions) != 2 {
+		t.Fatalf("reactions = %+v", reacted.Reactions)
+	}
+	if reacted.Text != "点赞这条\n[回应: OK×1, 感谢×1]" {
+		t.Fatalf("reaction text = %q", reacted.Text)
+	}
+
+	if msgs[10].Text != "群聊的聊天记录\n张三: 第一条\n张三: 第二条" {
+		t.Fatalf("forward text = %q", msgs[10].Text)
+	}
+	if msgs[10].ContentTypeName != "合并转发" {
+		t.Fatalf("forward type name = %q", msgs[10].ContentTypeName)
+	}
+	if msgs[11].Ding == nil || msgs[11].Ding.Content != "提醒内容" || msgs[11].Ding.BizType != "1" || msgs[11].Text != "提醒内容" {
+		t.Fatalf("ding = %+v text=%q", msgs[11].Ding, msgs[11].Text)
+	}
+
+	localFile := msgs[12].Attachments
+	if len(localFile) != 1 || localFile[0].Filename != "方案.txt" || localFile[0].FileSize != 1024 || localFile[0].FileType != "file" {
+		t.Fatalf("503 attachment = %+v", localFile)
+	}
+	if localFile[0].LocalAvailable == nil || !*localFile[0].LocalAvailable || !strings.HasSuffix(localFile[0].LocalPath, "报告.pdf") {
+		t.Fatalf("503 local path = %+v", localFile[0])
+	}
+
+	cloudFile := msgs[13].Attachments
+	if len(cloudFile) != 1 || cloudFile[0].Filename != "云盘报告.pdf" || cloudFile[0].FileSize != 2048 {
+		t.Fatalf("500 attachment = %+v", cloudFile)
+	}
+	if cloudFile[0].LocalAvailable == nil || *cloudFile[0].LocalAvailable {
+		t.Fatalf("500 local availability = %+v", cloudFile[0])
+	}
+
+	media := msgs[14].Media
+	if media == nil || media.URL != "media://clip" || media.Duration != 11 || media.FileType != "mp4" || media.Size != 3302630 {
+		t.Fatalf("media = %+v", media)
+	}
+	if msgs[14].Text != "[媒体: mp4 11s]" {
+		t.Fatalf("media text = %q", msgs[14].Text)
+	}
+
+	contact := msgs[15].Contact
+	if contact == nil || contact.Name != "王五" || contact.Phone != "13800000000" || contact.UID != "555" {
+		t.Fatalf("contact = %+v", contact)
+	}
+	if msgs[15].Text != "[名片: 王五 13800000000]" {
+		t.Fatalf("contact text = %q", msgs[15].Text)
+	}
+
+	if msgs[16].Quote != nil || msgs[16].Text != "没有原文" {
+		t.Fatalf("unresolved quote = %+v text=%q", msgs[16].Quote, msgs[16].Text)
+	}
+
+	if msgs[17].Text != "旧版正文[图片]" {
+		t.Fatalf("v1 payload text = %q", msgs[17].Text)
+	}
+
+	if msgs[18].Quote != nil || msgs[18].Text != "回复撤回消息" {
+		t.Fatalf("recalled quote = %+v text=%q", msgs[18].Quote, msgs[18].Text)
+	}
+	if msgs[19].Quote != nil {
+		t.Fatalf("wrong conversation quote = %+v", msgs[19].Quote)
+	}
+	if msgs[20].Quote == nil || msgs[20].Quote.Mid != 9 || msgs[20].Quote.Text != "正文内容\n结束" {
+		t.Fatalf("quote after cache miss = %+v", msgs[20].Quote)
+	}
+	if msgs[21].ImageInfo == nil || !msgs[21].ImageInfo.Cached || msgs[21].ImageInfo.LocalPath == "" {
+		t.Fatalf("embedded image = %+v", msgs[21].ImageInfo)
+	}
+	if msgs[22].Text != "会议链接 https://example.com" || msgs[22].ContentTypeName != "链接" {
+		t.Fatalf("link media text = %q label = %q", msgs[22].Text, msgs[22].ContentTypeName)
+	}
+	if msgs[23].Text != "位置：杭州" || msgs[23].ContentTypeName != "位置" {
+		t.Fatalf("cloud file text = %q label = %q", msgs[23].Text, msgs[23].ContentTypeName)
+	}
+	two := msgs[24]
+	if two.ImageInfo == nil || len(two.ImageInfo.Images) != 2 {
+		t.Fatalf("multi image info = %+v", two.ImageInfo)
+	}
+	if two.ImageInfo.Images[0].Cached || !two.ImageInfo.Images[1].Cached || two.ImageInfo.Cached {
+		t.Fatalf("multi image cache alignment = %+v", two.ImageInfo)
+	}
+	if msgs[25].Text != "链接附件 https://example.com/link" || msgs[25].ContentTypeName != "链接" {
+		t.Fatalf("url-only attachment text = %q label = %q", msgs[25].Text, msgs[25].ContentTypeName)
+	}
+
 	total, plain, err := r.Messages(f.cids["plain"], Query{Limit: 0})
 	if err != nil || total != 6 {
 		t.Fatalf("plain total=%d err=%v", total, err)
@@ -401,7 +570,7 @@ func TestMessageTypes(t *testing.T) {
 	if !plain[1].IsSystem || plain[1].ContentTypeName != "系统消息" {
 		t.Fatalf("system content type = %+v", plain[1])
 	}
-	if plain[2].Text != "卡片摘要" {
+	if plain[2].Text != "【互动卡片】卡片摘要" {
 		t.Fatalf("card text = %+v", plain[2])
 	}
 	if plain[3].ContentTypeName != "未知(9999)" {
@@ -455,7 +624,7 @@ func TestSearch(t *testing.T) {
 	}
 
 	total, msgs, err = r.Search("张三", Query{CID: f.cids["group"], Limit: 50})
-	if err != nil || total != 1 || msgs[0].CID != f.cids["group"] {
+	if err != nil || total != 3 || msgs[0].CID != f.cids["group"] {
 		t.Fatalf("cid filter total=%d msgs=%+v err=%v", total, msgs, err)
 	}
 	total, _, err = r.Search("张三", Query{CID: f.cids["plain"], Limit: 50})
@@ -466,6 +635,23 @@ func TestSearch(t *testing.T) {
 	total, msgs, err = r.Search("100%", Query{Limit: 50})
 	if err != nil || total != 1 || msgs[0].ID != 18 {
 		t.Fatalf("like escape total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+
+	for _, term := range []string{"周报卡片", "本周进度", "一行文字", "云盘报告.pdf", "方案.txt", "提醒内容", "群聊的聊天记录", "点赞这条", "王五", "旧版正文"} {
+		total, msgs, err := r.Search(term, Query{Limit: 50})
+		if err != nil || total != 1 || len(msgs) != 1 {
+			t.Fatalf("search %q total=%d msgs=%+v err=%v", term, total, msgs, err)
+		}
+	}
+
+	total, msgs, err = r.Search("大家注意", Query{Limit: 50})
+	if err != nil || total != 2 || msgs[0].ID != 20 || msgs[1].ID != 5 {
+		t.Fatalf("quote search total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+
+	total, _, err = r.Search("这条已撤回", Query{Limit: 50})
+	if err != nil || total != 0 {
+		t.Fatalf("recalled quote search total=%d err=%v", total, err)
 	}
 
 	if _, _, err := r.Search("  ", Query{Limit: 50}); err == nil {
@@ -483,18 +669,18 @@ func TestSearchContentFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		100, f.cids["group"], "77777777", f.base.UnixMilli()+100000, 1200,
-		`{"attachments":[{"type":1200,"extension":{"markdown":"正文片段A","title":"隐藏标题B"}}]}`, 0, "", "", 0)
-	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`{"attachments":[{"type":1200,"extension":{"markdown":"正文片段A","title":"隐藏标题B"}}]}`, 0, "", "", 0, "")
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		101, f.cids["group"], "77777777", f.base.UnixMilli()+101000, 501, `{"text":""}`, 0, "",
-		`[{"type":501,"extension":{"f_name":"隐藏文件名C","markdown":"原始附件说明D","desc":"原始附件描述E"}}]`, 0)
-	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`[{"type":501,"extension":{"f_name":"隐藏文件名C","markdown":"原始附件说明D","desc":"原始附件描述E"}}]`, 0, "")
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		102, f.cids["group"], "77777777", f.base.UnixMilli()+102000, 300,
-		`{"attachments":[{"type":300,"extension":{"h_tl":"应用F","b_tl":"卡片标题G","b_content":"卡片正文H","author":"隐藏作者I","b_form":"[{\"k\":\"字段J\",\"v\":\"字段值K\"}]"}}]}`, 0, "", "", 0)
-	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`{"attachments":[{"type":300,"extension":{"h_tl":"应用F","b_tl":"卡片标题G","b_content":"卡片正文H","author":"隐藏作者I","b_form":"[{\"k\":\"字段J\",\"v\":\"字段值K\"}]"}}]}`, 0, "", "", 0, "")
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		103, f.cids["group"], "77777777", f.base.UnixMilli()+103000, 3100,
-		`{"attachments":[{"type":3100,"extension":{"desc":"引用描述M","title":"隐藏引用标题L"}}]}`, 0, "", "", 0)
+		`{"attachments":[{"type":3100,"extension":{"desc":"引用描述M","title":"隐藏引用标题L"}}]}`, 0, "", "", 0, "")
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
