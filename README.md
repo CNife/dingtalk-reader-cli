@@ -94,6 +94,7 @@ dingtalk-reader search 周报 --cid g123 --format text
 - 不联网。
 - 日志、错误信息与同步状态不打印 UID、盐值、联系人姓名、会话名或消息正文。
 - `sync` 的 JSON 输出只包含耗时、WAL 帧数、最新消息时间、会话数、用户数与是否跳过。
+- 仅限读取本人设备上的本人数据；使用者须确保对数据拥有合法访问权限并自行承担合规责任。
 
 ## 测试
 
@@ -105,4 +106,6 @@ go test ./...
 
 ## 许可
 
-本项目从 dingtalk-agent（MIT）剥离，保留上游声明，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+本项目以 MIT 许可发布，见 [LICENSE](LICENSE)。
+
+核心实现派生自 [dingtalk-agent](https://github.com/qqshow/dingtalk-agent)（MIT，HEAD `79ea985`），版权归上游贡献者；上游声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
