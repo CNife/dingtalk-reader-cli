@@ -8,7 +8,9 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/CNife/dingtalk-reader-cli/internal/reader"
 	"github.com/CNife/dingtalk-reader-cli/internal/vault"
@@ -25,27 +27,260 @@ const (
 
 var errNoSnapshot = errors.New("尚未同步：请先运行 dingtalk-reader sync，或为本次命令加 --sync")
 
-const usageText = `dingtalk-reader — 只读钉钉消息读取 CLI
+const timeHelp = `时间格式 T:
+  YYYY-MM-DD            整日（如 2026-12-11）
+  today / yesterday     今天 / 昨天
+  -N                    N 天前（如 -7）
+  YYYY-MM-DD HH:MM      精确到分钟（如 2026-12-11 14:30）
+  RFC3339               带时区（如 2026-12-11T14:30:00+08:00）
+  -2h / -30m            相对现在的小时 / 分钟
 
-用法:
-  dingtalk-reader sync [--force]
-  dingtalk-reader conversations [--keyword K] [--type single|group] [--unread-only] [--limit N] [--offset N] [--sync]
-  dingtalk-reader messages <cid> [--date D | --from D --to D] [--limit N] [--offset N] [--sync]
-  dingtalk-reader search <query> [--cid CID] [--from D --to D] [--limit N] [--offset N] [--sync]
-  dingtalk-reader version
+时间区间含起点、不含终点；纯日期的 --to 表示该日结束（次日 0 点）。`
 
-日期 D 可为 YYYY-MM-DD、today、yesterday、-N（N 天前）。
---limit 默认 50，0 表示不限制；messages 的 --offset 0 是最近一页，向更早翻页。
-读取命令默认使用已有快照；加 --sync 先刷新快照。
-
-全局参数:
+const globalHelp = `全局参数:
   --data DIR           数据目录（默认 $DINGTALK_READER_DATA 或 ~/.local/share/dingtalk-reader-cli）
   --dingtalk-dir DIR   钉钉账号目录（默认自动查找，可用 DINGTALK_DIR）
   --uid UID            钉钉数字 UID（默认自动识别，可用 DINGTALK_UID）
   --format json|text   输出格式（默认 json）
   -v                   输出调试日志到 stderr
+  -h, --help           查看帮助
 
-退出码: 0 成功，1 运行错误，2 参数错误，3 尚无快照
+退出码: 0 成功，1 运行错误，2 参数错误，3 尚无快照`
+
+const rootUsage = `dingtalk-reader — 只读钉钉消息读取 CLI
+
+用法:
+  dingtalk-reader <命令> [参数]
+
+命令:
+  sync          解密最新钉钉数据，生成只读明文快照
+  status        查看当前快照路径、账号、同步时间与统计
+  conversations 列出会话（关键词、未读、待回复、项目群等过滤）
+  unread        未读会话与最近未读正文速览
+  contacts      搜索联系人（姓名、昵称、拼音、别名）
+  members       列出群成员、群昵称与发言次数
+  messages      读取消息：单会话或跨会话消息流，可跳转上下文
+  search        全库搜索（多词 AND、引号短语）
+  version       输出版本
+  help [命令]   查看帮助
+
+每个子命令都支持 --help，包含完整参数、时间格式与示例。
+
+` + timeHelp + `
+
+` + globalHelp + `
+
+常见组合:
+  dingtalk-reader sync
+  dingtalk-reader conversations --unread-only --format text
+  dingtalk-reader unread --max-messages 5
+  dingtalk-reader messages --date today --limit 20
+  dingtalk-reader messages g1 --around 12345 --context 3
+  dingtalk-reader search "部署 失败" --from -7 --format text
+`
+
+const syncUsage = `用法:
+  dingtalk-reader sync [--force]
+
+把钉钉账号目录中的加密 dingtalk.db 与 WAL 解密为不可变明文快照。
+账号目录与 UID 未显式指定时自动发现；源库大小和修改时间未变化时跳过解密
+（输出 skipped: true）。--force 强制重建快照，仅在怀疑快照异常时使用。
+绝不写入钉钉源目录。
+
+参数:
+  --force   忽略指纹短路，强制重建快照
+
+示例:
+  dingtalk-reader sync
+  dingtalk-reader sync --force
+
+` + globalHelp + `
+`
+
+const statusUsage = `用法:
+  dingtalk-reader status
+
+只读查看当前快照：快照路径、账号 UID、同步时间、最新消息时间，以及
+会话、用户与消息计数。不加 --sync，不访问钉钉源库。
+
+示例:
+  dingtalk-reader status
+  dingtalk-reader status --format text
+
+` + globalHelp + `
+`
+
+const versionUsage = `用法:
+  dingtalk-reader version
+
+输出版本号。
+
+示例:
+  dingtalk-reader version
+  dingtalk-reader version --help
+
+` + globalHelp + `
+`
+
+const conversationsUsage = `用法:
+  dingtalk-reader conversations [参数]
+
+列出会话，默认置顶优先、再按最后活跃时间倒序。
+
+参数:
+  --keyword K          关键词；匹配会话名、cid，单聊还匹配对方姓名、昵称、拼音与别名
+  --type single|group  只列单聊或群聊
+  --project-only       只列项目群
+  --no-bots            排除机器人会话
+  --unread-only        只列桌面端未读数大于 0 的会话
+  --awaiting-reply     只列等待我回复的会话：
+                         单聊：最后一条可见消息来自对方
+                         群聊：最近一次单独 @我 之后我尚未发言
+  --no-top             忽略置顶排序，全部按最后活跃时间倒序
+  --active-since T     只列 T 之后有活动的会话
+  --include-archived   包含已归档会话（默认排除）
+  --limit N            默认 50，0 表示不限制
+  --offset N           默认 0
+  --sync               先同步再读
+
+示例:
+  dingtalk-reader conversations --keyword 项目 --type group
+  dingtalk-reader conversations --awaiting-reply --format text
+  dingtalk-reader conversations --unread-only --no-bots
+  dingtalk-reader conversations --project-only --active-since -7
+
+` + timeHelp + `
+
+` + globalHelp + `
+`
+
+const unreadUsage = `用法:
+  dingtalk-reader unread [参数]
+
+列出桌面端未读数大于 0 的会话，并给出每个会话最近 N 条未读的他人消息正文。
+排序：@我 > 单聊 > 群聊 > 机器人，同级按最后活跃时间倒序。
+未读计数会被桌面端清零；需要不依赖计数的「待回复」请用
+conversations --awaiting-reply。
+
+参数:
+  --max-messages N   每个会话最多返回的未读正文条数，默认 5
+  --no-bots          排除机器人会话
+  --sync             先同步再读
+
+示例:
+  dingtalk-reader unread
+  dingtalk-reader unread --max-messages 10 --format text
+
+` + globalHelp + `
+`
+
+const contactsUsage = `用法:
+  dingtalk-reader contacts [QUERY] [参数]
+
+搜索联系人，返回 uid、姓名、昵称、拼音、别名、单聊 cid 与共同群。
+QUERY 可匹配姓名、昵称、拼音、别名或 uid；省略时列出联系人。
+
+参数:
+  --no-bots          排除机器人
+  --limit N          默认 50，0 表示不限制
+  --sync             先同步再读
+
+示例:
+  dingtalk-reader contacts 张三
+  dingtalk-reader contacts zhang --format text
+  dingtalk-reader contacts --limit 200
+
+` + globalHelp + `
+`
+
+const membersUsage = `用法:
+  dingtalk-reader members <cid> [参数]
+
+列出群成员：uid、姓名、群昵称、角色、是否群主与历史发言次数。
+成员来源包括群昵称表、群主、成员扩展与历史消息发送者。
+
+参数:
+  --keyword K        过滤姓名、昵称、别名、群昵称或 uid
+  --limit N          默认 100，0 表示不限制
+  --sync             先同步再读
+
+示例:
+  dingtalk-reader members g1
+  dingtalk-reader members g1 --keyword 张 --format text
+
+` + globalHelp + `
+`
+
+const messagesUsage = `用法:
+  dingtalk-reader messages [<cid>] [参数]
+
+读取消息。给出 <cid> 时读取该会话，按时间正序，--offset 0 是最近一页，
+继续翻页向更早移动。省略 <cid> 时跨全部会话拉取时间窗内最近的消息，
+按时间倒序（最新在前），--offset 0 同样是最新一页；可用 --group-by-conv
+按会话分组，组内消息仍是最新在前。
+
+参数:
+  --date D            指定某一天（仅日期）
+  --from T            起始时间（含）
+  --to T              结束时间（不含）
+  --sender S          发送者姓名、别名、昵称、拼音或 UID
+  --mentions-me       只看 @我 的消息
+  --mentions-all      只看 @所有人 的消息
+  --around MID        以指定消息为中心取前后上下文，必须同时给出 <cid>
+  --context N         --around 的前后条数，默认 5，0 表示只取该条
+  --no-bots           排除机器人会话与机器人发送的消息
+  --group-by-conv     按会话分组（跨会话时尤其有用）：
+                         单聊 > 有 @我 的群 > 我参与发言的群 > 项目群 > 普通群，
+                         同级按组内最新消息时间倒序
+  --limit N           默认 50，0 表示不限制
+  --offset N          默认 0
+  --sync              先同步再读
+
+--date 与 --from/--to 互斥；--around 与 --date/--from/--to/--sender/
+--mentions-me/--mentions-all/--group-by-conv 互斥，且不应用 --limit/--offset。
+
+` + timeHelp + `
+
+` + globalHelp + `
+
+示例:
+  dingtalk-reader messages g1 --date 2026-12-11
+  dingtalk-reader messages g1 --from -2h --format text
+  dingtalk-reader messages --from today --mentions-me
+  dingtalk-reader messages --group-by-conv --limit 100
+  dingtalk-reader messages g1 --around 12345 --context 3
+`
+
+const searchUsage = `用法:
+  dingtalk-reader search <词...> [参数]
+
+全库搜索消息正文、卡片、引用原文、合并转发摘要、名片与附件描述。
+多个参数按 AND 匹配；用引号包住的一个参数表示精确短语。例如
+search 部署 失败 匹配同时包含「部署」和「失败」的消息；
+search "部署 失败" 只匹配连续出现「部署 失败」的消息。
+结果按时间倒序，并在 JSON（mid）与 text（[#mid]）中明确标出消息 id。
+
+参数:
+  --cid CID           只搜指定会话
+  --type single|group 只搜单聊或群聊
+  --no-bots           排除机器人会话与机器人发送的消息
+  --from T            起始时间（含）
+  --to T              结束时间（不含）
+  --sender S          发送者姓名、别名、昵称、拼音或 UID
+  --mentions-me       只看 @我 的消息
+  --limit N           默认 50，0 表示不限制
+  --offset N          默认 0
+  --sync              先同步再读
+
+` + timeHelp + `
+
+` + globalHelp + `
+
+示例:
+  dingtalk-reader search 部署 失败
+  dingtalk-reader search "部署 失败" --from -7 --format text
+  dingtalk-reader search 周报 --cid g1 --sender 张三
+  dingtalk-reader search 上线 --type group --mentions-me
 `
 
 type globals struct {
@@ -64,7 +299,7 @@ func run(args []string) int {
 	if special, ok := leadingSpecial(args); ok {
 		switch special {
 		case "help":
-			fmt.Print(usageText)
+			fmt.Print(rootUsage)
 			return exitOK
 		case "version":
 			fmt.Println(version)
@@ -74,33 +309,80 @@ func run(args []string) int {
 	cmd, rest := splitCommand(args)
 	switch cmd {
 	case "help":
-		fmt.Print(usageText)
-		return exitOK
+		return commandHelp(rest)
 	case "version":
-		fmt.Println(version)
-		return exitOK
+		return commandVersion(rest)
 	case "sync":
 		return commandSync(rest)
+	case "status":
+		return commandStatus(rest)
 	case "conversations":
 		return commandConversations(rest)
+	case "unread":
+		return commandUnread(rest)
+	case "contacts":
+		return commandContacts(rest)
+	case "members":
+		return commandMembers(rest)
 	case "messages":
 		return commandMessages(rest)
 	case "search":
 		return commandSearch(rest)
 	case "":
-		fmt.Fprint(os.Stderr, usageText)
+		fmt.Fprint(os.Stderr, rootUsage)
 		return exitUsage
 	default:
 		fmt.Fprintf(os.Stderr, "未知命令: %s\n\n", cmd)
-		fmt.Fprint(os.Stderr, usageText)
+		fmt.Fprint(os.Stderr, rootUsage)
 		return exitUsage
 	}
+}
+
+func commandHelp(args []string) int {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+		fmt.Print(rootUsage)
+		return exitOK
+	}
+	usages := map[string]string{
+		"sync":          syncUsage,
+		"status":        statusUsage,
+		"version":       versionUsage,
+		"conversations": conversationsUsage,
+		"unread":        unreadUsage,
+		"contacts":      contactsUsage,
+		"members":       membersUsage,
+		"messages":      messagesUsage,
+		"search":        searchUsage,
+	}
+	usage, ok := usages[strings.TrimSpace(args[0])]
+	if !ok {
+		fmt.Fprintf(os.Stderr, "未知命令: %s\n\n", args[0])
+		fmt.Fprint(os.Stderr, rootUsage)
+		return exitUsage
+	}
+	fmt.Print(usage)
+	return exitOK
+}
+
+func commandVersion(args []string) int {
+	for _, a := range args {
+		switch a {
+		case "-h", "--help":
+			fmt.Print(versionUsage)
+			return exitOK
+		default:
+			return usageError(versionUsage, fmt.Errorf("version 不接受参数: %s", a))
+		}
+	}
+	fmt.Println(version)
+	return exitOK
 }
 
 var valueFlags = map[string]bool{
 	"data": true, "dingtalk-dir": true, "uid": true, "format": true,
 	"keyword": true, "type": true, "limit": true, "offset": true,
-	"date": true, "from": true, "to": true, "cid": true,
+	"date": true, "from": true, "to": true, "cid": true, "sender": true,
+	"around": true, "context": true, "max-messages": true, "active-since": true,
 }
 
 func leadingSpecial(args []string) (string, bool) {
@@ -198,6 +480,14 @@ func parseFlags(fs *flag.FlagSet, args []string) ([]string, error) {
 }
 
 func openVault(g *globals) (*vault.Vault, error) {
+	return openVaultMode(g, false)
+}
+
+func openVaultReadOnly(g *globals) (*vault.Vault, error) {
+	return openVaultMode(g, true)
+}
+
+func openVaultMode(g *globals, readOnly bool) (*vault.Vault, error) {
 	level := slog.LevelWarn
 	if g.verbose {
 		level = slog.LevelDebug
@@ -214,6 +504,9 @@ func openVault(g *globals) (*vault.Vault, error) {
 	data := g.data
 	if data == "" {
 		data = strings.TrimSpace(os.Getenv("DINGTALK_READER_DATA"))
+	}
+	if readOnly {
+		return vault.OpenReadOnly(vault.Options{DataDir: data, DingTalkDir: dir, UID: uid})
 	}
 	return vault.Open(vault.Options{DataDir: data, DingTalkDir: dir, UID: uid})
 }
@@ -234,13 +527,13 @@ func commandSync(args []string) int {
 	force := fs.Bool("force", false, "")
 	positionals, err := parseFlags(fs, args)
 	if err != nil {
-		return usageError(err)
+		return usageError(syncUsage, err)
 	}
 	if err := validateFormat(g); err != nil {
-		return usageError(err)
+		return usageError(syncUsage, err)
 	}
 	if len(positionals) > 0 {
-		return usageError(fmt.Errorf("sync 不接受参数: %s", strings.Join(positionals, " ")))
+		return usageError(syncUsage, fmt.Errorf("sync 不接受参数: %s", strings.Join(positionals, " ")))
 	}
 	v, err := openVault(g)
 	if err != nil {
@@ -271,30 +564,105 @@ func printSyncText(res *vault.SyncResult) {
 	fmt.Printf("会话 %d 个，用户 %d 个\n", res.Conversations, res.Users)
 }
 
+type statusResult struct {
+	Snapshot          string `json:"snapshot"`
+	UID               string `json:"uid"`
+	SyncedAt          string `json:"synced_at,omitempty"`
+	SyncedAtMS        int64  `json:"synced_at_ms,omitempty"`
+	LatestMessageAt   string `json:"latest_message_at,omitempty"`
+	LatestMessageTime int64  `json:"latest_message_time"`
+	Conversations     int    `json:"conversations"`
+	Users             int    `json:"users"`
+	Messages          int64  `json:"messages"`
+}
+
+func commandStatus(args []string) int {
+	g := &globals{format: "json"}
+	fs := newFlagSet("status", g)
+	positionals, err := parseFlags(fs, args)
+	if err != nil {
+		return usageError(statusUsage, err)
+	}
+	if err := validateFormat(g); err != nil {
+		return usageError(statusUsage, err)
+	}
+	if len(positionals) > 0 {
+		return usageError(statusUsage, fmt.Errorf("status 不接受参数: %s", strings.Join(positionals, " ")))
+	}
+	v, err := openVaultReadOnly(g)
+	if err != nil {
+		return fail(err)
+	}
+	path, uid, err := v.Current()
+	if err != nil {
+		if os.IsNotExist(err) {
+			fmt.Fprintln(os.Stderr, "错误:", errNoSnapshot)
+			return exitNoSnapshot
+		}
+		return fail(err)
+	}
+	if explicit := v.ExplicitUID(); explicit != "" && explicit != uid {
+		return fail(errors.New("指定的 UID 与现有快照不一致，请先运行 sync"))
+	}
+	r, err := reader.Open(path, uid)
+	if err != nil {
+		return fail(err)
+	}
+	defer r.Close()
+	st := r.Stats()
+	synced := v.SyncedAt()
+	out := statusResult{
+		Snapshot: path, UID: uid, SyncedAt: formatMS(synced), SyncedAtMS: synced,
+		LatestMessageAt: st.LatestMessageAt, LatestMessageTime: st.LatestMessageTime,
+		Conversations: st.Conversations, Users: st.Users, Messages: st.Messages,
+	}
+	if g.format == "text" {
+		fmt.Println("快照:", out.Snapshot)
+		fmt.Println("账号:", out.UID)
+		if out.SyncedAt != "" {
+			fmt.Println("同步时间:", out.SyncedAt)
+		}
+		if out.LatestMessageAt != "" {
+			fmt.Println("最新消息:", out.LatestMessageAt)
+		} else {
+			fmt.Println("最新消息: 无")
+		}
+		fmt.Printf("会话 %d 个，用户 %d 个，消息 %d 条\n", out.Conversations, out.Users, out.Messages)
+		return exitOK
+	}
+	return outputJSON(out)
+}
+
 func commandConversations(args []string) int {
 	g := &globals{format: "json"}
 	fs := newFlagSet("conversations", g)
 	keyword := fs.String("keyword", "", "")
 	typ := fs.String("type", "", "")
+	projectOnly := fs.Bool("project-only", false, "")
+	noBots := fs.Bool("no-bots", false, "")
 	unreadOnly := fs.Bool("unread-only", false, "")
+	awaiting := fs.Bool("awaiting-reply", false, "")
+	noTop := fs.Bool("no-top", false, "")
+	activeSince := fs.String("active-since", "", "")
+	includeArchived := fs.Bool("include-archived", false, "")
 	limit := fs.Int("limit", 50, "")
 	offset := fs.Int("offset", 0, "")
 	refresh := fs.Bool("sync", false, "")
 	positionals, err := parseFlags(fs, args)
 	if err != nil {
-		return usageError(err)
+		return usageError(conversationsUsage, err)
 	}
 	if err := validateFormat(g); err != nil {
-		return usageError(err)
+		return usageError(conversationsUsage, err)
 	}
 	if len(positionals) > 0 {
-		return usageError(fmt.Errorf("conversations 不接受位置参数: %s", strings.Join(positionals, " ")))
+		return usageError(conversationsUsage, fmt.Errorf("conversations 不接受位置参数: %s", strings.Join(positionals, " ")))
 	}
 	if *typ != "" && *typ != "single" && *typ != "group" {
-		return usageError(fmt.Errorf("--type 只能是 single 或 group"))
+		return usageError(conversationsUsage, fmt.Errorf("--type 只能是 single 或 group"))
 	}
 	if *limit < 0 || *offset < 0 {
-		return usageError(fmt.Errorf("--limit 和 --offset 不能为负数"))
+		return usageError(conversationsUsage, fmt.Errorf("--limit 和 --offset 不能为负数"))
 	}
 	v, err := openVault(g)
 	if err != nil {
@@ -305,13 +673,20 @@ func commandConversations(args []string) int {
 		return code
 	}
 	defer r.Close()
-	total, convs, err := r.Conversations(reader.ConvQuery{Keyword: *keyword, Type: *typ, UnreadOnly: *unreadOnly, Limit: *limit, Offset: *offset})
+	total, convs, err := r.Conversations(reader.ConvQuery{
+		Keyword: *keyword, Type: *typ, UnreadOnly: *unreadOnly, AwaitingReply: *awaiting,
+		NoTop: *noTop, NoBots: *noBots, ProjectOnly: *projectOnly, ActiveSince: *activeSince,
+		IncludeArchived: *includeArchived, Limit: *limit, Offset: *offset,
+	})
 	if err != nil {
-		return fail(err)
+		return queryError(err)
 	}
 	if g.format == "text" {
 		for _, c := range convs {
 			fmt.Println(conversationLine(c))
+			if c.Awaiting != nil {
+				fmt.Printf("    ↳ 待回复 %s %s: %s\n", c.Awaiting.LastSender, c.Awaiting.LastAt, c.Awaiting.LastText)
+			}
 		}
 		return exitOK
 	}
@@ -333,8 +708,10 @@ func conversationLine(c reader.Conversation) string {
 		b.WriteString("单聊")
 	case c.IsProject:
 		b.WriteString("项目群")
-	default:
+	case c.Type == "group":
 		b.WriteString("群聊")
+	default:
+		b.WriteString(c.Type)
 	}
 	b.WriteString("「" + c.Title + "」")
 	if c.Type == "group" {
@@ -346,11 +723,239 @@ func conversationLine(c reader.Conversation) string {
 	if c.IsBot {
 		b.WriteString(" [机器人]")
 	}
+	if c.IsArchived {
+		b.WriteString(" [归档]")
+	}
+	if c.Awaiting != nil {
+		b.WriteString(" [待回复]")
+	}
 	if c.LastModifyAt != "" {
 		b.WriteString(" " + c.LastModifyAt)
 	}
 	b.WriteString(" cid=" + c.CID)
 	return b.String()
+}
+
+func commandUnread(args []string) int {
+	g := &globals{format: "json"}
+	fs := newFlagSet("unread", g)
+	maxMessages := fs.Int("max-messages", 5, "")
+	noBots := fs.Bool("no-bots", false, "")
+	refresh := fs.Bool("sync", false, "")
+	positionals, err := parseFlags(fs, args)
+	if err != nil {
+		return usageError(unreadUsage, err)
+	}
+	if err := validateFormat(g); err != nil {
+		return usageError(unreadUsage, err)
+	}
+	if len(positionals) > 0 {
+		return usageError(unreadUsage, fmt.Errorf("unread 不接受位置参数: %s", strings.Join(positionals, " ")))
+	}
+	if *maxMessages < 0 {
+		return usageError(unreadUsage, fmt.Errorf("--max-messages 不能为负数"))
+	}
+	v, err := openVault(g)
+	if err != nil {
+		return fail(err)
+	}
+	r, code := openReader(g, v, *refresh)
+	if r == nil {
+		return code
+	}
+	defer r.Close()
+	list, err := r.Unread(*maxMessages, *noBots)
+	if err != nil {
+		return fail(err)
+	}
+	if g.format == "text" {
+		for _, u := range list {
+			fmt.Println(unreadLine(u))
+			for _, m := range u.Messages {
+				fmt.Println("    " + messageLine(m, false, false))
+			}
+		}
+		return exitOK
+	}
+	return outputJSON(struct {
+		Total         int                         `json:"total"`
+		Conversations []reader.UnreadConversation `json:"conversations"`
+	}{len(list), list})
+}
+
+func unreadLine(u reader.UnreadConversation) string {
+	kind := "群聊"
+	if u.Type == "single" {
+		kind = "单聊"
+	} else if u.IsProject {
+		kind = "项目群"
+	}
+	var flags []string
+	if u.MentionsMe {
+		flags = append(flags, "@我")
+	}
+	if u.MentionsAll {
+		flags = append(flags, "@所有人")
+	}
+	if u.IsBot {
+		flags = append(flags, "机器人")
+	}
+	line := fmt.Sprintf("%s「%s」未读%d %s cid=%s", kind, u.Title, u.Unread, u.LastAt, u.CID)
+	if len(flags) > 0 {
+		line += " [" + strings.Join(flags, " ") + "]"
+	}
+	return line
+}
+
+func commandContacts(args []string) int {
+	g := &globals{format: "json"}
+	fs := newFlagSet("contacts", g)
+	noBots := fs.Bool("no-bots", false, "")
+	limit := fs.Int("limit", 50, "")
+	refresh := fs.Bool("sync", false, "")
+	positionals, err := parseFlags(fs, args)
+	if err != nil {
+		return usageError(contactsUsage, err)
+	}
+	if err := validateFormat(g); err != nil {
+		return usageError(contactsUsage, err)
+	}
+	if len(positionals) > 1 {
+		return usageError(contactsUsage, fmt.Errorf("contacts 最多接受一个查询词"))
+	}
+	if *limit < 0 {
+		return usageError(contactsUsage, fmt.Errorf("--limit 不能为负数"))
+	}
+	query := ""
+	if len(positionals) == 1 {
+		query = positionals[0]
+	}
+	v, err := openVault(g)
+	if err != nil {
+		return fail(err)
+	}
+	r, code := openReader(g, v, *refresh)
+	if r == nil {
+		return code
+	}
+	defer r.Close()
+	list := r.Contacts(query, *noBots, *limit)
+	if g.format == "text" {
+		for _, c := range list {
+			fmt.Println(contactLine(c))
+		}
+		return exitOK
+	}
+	return outputJSON(struct {
+		Total    int                  `json:"total"`
+		Contacts []reader.ContactItem `json:"contacts"`
+	}{len(list), list})
+}
+
+func contactLine(c reader.ContactItem) string {
+	var b strings.Builder
+	b.WriteString(c.Name)
+	if c.Nick != "" && c.Nick != c.Name {
+		b.WriteString("(" + c.Nick + ")")
+	}
+	if c.Alias != "" {
+		b.WriteString(" 别名:" + c.Alias)
+	}
+	b.WriteString(" uid=" + fmt.Sprint(c.UID))
+	if c.IsBot {
+		b.WriteString(" [机器人]")
+	}
+	if c.SingleCID != "" {
+		b.WriteString(" 单聊=" + c.SingleCID)
+	}
+	if len(c.Groups) > 0 {
+		titles := make([]string, 0, len(c.Groups))
+		for _, g := range c.Groups {
+			titles = append(titles, g.Title)
+		}
+		b.WriteString(" 共同群:" + strings.Join(titles, ","))
+	}
+	return b.String()
+}
+
+func commandMembers(args []string) int {
+	g := &globals{format: "json"}
+	fs := newFlagSet("members", g)
+	keyword := fs.String("keyword", "", "")
+	limit := fs.Int("limit", 100, "")
+	refresh := fs.Bool("sync", false, "")
+	positionals, err := parseFlags(fs, args)
+	if err != nil {
+		return usageError(membersUsage, err)
+	}
+	if err := validateFormat(g); err != nil {
+		return usageError(membersUsage, err)
+	}
+	if len(positionals) != 1 {
+		return usageError(membersUsage, fmt.Errorf("members 需要一个群 cid"))
+	}
+	if *limit < 0 {
+		return usageError(membersUsage, fmt.Errorf("--limit 不能为负数"))
+	}
+	v, err := openVault(g)
+	if err != nil {
+		return fail(err)
+	}
+	r, code := openReader(g, v, *refresh)
+	if r == nil {
+		return code
+	}
+	defer r.Close()
+	cid := positionals[0]
+	list, err := r.Members(cid, *keyword, *limit)
+	if err != nil {
+		return queryError(err)
+	}
+	if g.format == "text" {
+		for _, m := range list {
+			fmt.Println(memberLine(m))
+		}
+		return exitOK
+	}
+	return outputJSON(struct {
+		Total   int             `json:"total"`
+		CID     string          `json:"cid"`
+		Title   string          `json:"title"`
+		Members []reader.Member `json:"members"`
+	}{len(list), cid, r.ConvTitle(cid), list})
+}
+
+func memberLine(m reader.Member) string {
+	var b strings.Builder
+	if m.IsOwner {
+		b.WriteString("★ ")
+	} else {
+		b.WriteString("  ")
+	}
+	b.WriteString(m.Name)
+	if m.GroupNick != "" && m.GroupNick != m.Name {
+		b.WriteString("(" + m.GroupNick + ")")
+	}
+	if m.Role != "" {
+		b.WriteString(" " + m.Role)
+	}
+	if m.IsBot {
+		b.WriteString(" [机器人]")
+	}
+	b.WriteString(" uid=" + fmt.Sprint(m.UID))
+	fmt.Fprintf(&b, " 发言%d", m.Messages)
+	return b.String()
+}
+
+type messageGroup struct {
+	CID       string           `json:"cid"`
+	Title     string           `json:"title"`
+	Type      string           `json:"type"`
+	IsProject bool             `json:"is_project,omitempty"`
+	IsBot     bool             `json:"is_bot,omitempty"`
+	LastTime  int64            `json:"last_time"`
+	Messages  []reader.Message `json:"messages"`
+	rank      int
 }
 
 func commandMessages(args []string) int {
@@ -359,24 +964,49 @@ func commandMessages(args []string) int {
 	date := fs.String("date", "", "")
 	from := fs.String("from", "", "")
 	to := fs.String("to", "", "")
+	sender := fs.String("sender", "", "")
+	mentionsMe := fs.Bool("mentions-me", false, "")
+	mentionsAll := fs.Bool("mentions-all", false, "")
+	around := fs.Int64("around", 0, "")
+	context := fs.Int("context", 5, "")
+	noBots := fs.Bool("no-bots", false, "")
+	groupByConv := fs.Bool("group-by-conv", false, "")
 	limit := fs.Int("limit", 50, "")
 	offset := fs.Int("offset", 0, "")
 	refresh := fs.Bool("sync", false, "")
 	positionals, err := parseFlags(fs, args)
 	if err != nil {
-		return usageError(err)
+		return usageError(messagesUsage, err)
 	}
 	if err := validateFormat(g); err != nil {
-		return usageError(err)
+		return usageError(messagesUsage, err)
 	}
-	if len(positionals) != 1 {
-		return usageError(fmt.Errorf("messages 需要一个会话 cid"))
+	if len(positionals) > 1 {
+		return usageError(messagesUsage, fmt.Errorf("messages 最多接受一个会话 cid"))
+	}
+	cid := ""
+	if len(positionals) == 1 {
+		cid = positionals[0]
 	}
 	if *date != "" && (*from != "" || *to != "") {
-		return usageError(fmt.Errorf("--date 与 --from/--to 不能同时使用"))
+		return usageError(messagesUsage, fmt.Errorf("--date 与 --from/--to 不能同时使用"))
 	}
 	if *limit < 0 || *offset < 0 {
-		return usageError(fmt.Errorf("--limit 和 --offset 不能为负数"))
+		return usageError(messagesUsage, fmt.Errorf("--limit 和 --offset 不能为负数"))
+	}
+	if *context < 0 {
+		return usageError(messagesUsage, fmt.Errorf("--context 不能为负数"))
+	}
+	if *around < 0 {
+		return usageError(messagesUsage, fmt.Errorf("--around 需要正整数 mid"))
+	}
+	if *around != 0 {
+		if cid == "" {
+			return usageError(messagesUsage, fmt.Errorf("--around 需要同时给出会话 cid"))
+		}
+		if *date != "" || *from != "" || *to != "" || *sender != "" || *mentionsMe || *mentionsAll || *groupByConv {
+			return usageError(messagesUsage, fmt.Errorf("--around 不能与 --date/--from/--to/--sender/--mentions-me/--mentions-all/--group-by-conv 同时使用"))
+		}
 	}
 	v, err := openVault(g)
 	if err != nil {
@@ -387,18 +1017,56 @@ func commandMessages(args []string) int {
 		return code
 	}
 	defer r.Close()
-	total, msgs, err := r.Messages(positionals[0], reader.Query{Date: *date, From: *from, To: *to, Limit: *limit, Offset: *offset})
-	if err != nil {
-		if errors.Is(err, reader.ErrInvalidQuery) {
-			return parameterError(err)
+	if *around != 0 {
+		total, msgs, err := r.Around(cid, *around, *context, *noBots)
+		if err != nil {
+			return fail(err)
 		}
-		return fail(err)
+		if g.format == "text" {
+			for _, m := range msgs {
+				line := messageLine(m, false, true)
+				if m.ID == *around {
+					line = "▶ " + line
+				}
+				fmt.Println(line)
+			}
+			return exitOK
+		}
+		return outputJSON(struct {
+			Total    int              `json:"total"`
+			Around   int64            `json:"around"`
+			Messages []reader.Message `json:"messages"`
+		}{total, *around, msgs})
+	}
+	total, msgs, err := r.Messages(cid, reader.Query{
+		Date: *date, From: *from, To: *to, Sender: *sender,
+		MentionsMe: *mentionsMe, MentionsAll: *mentionsAll, NoBots: *noBots,
+		Limit: *limit, Offset: *offset,
+	})
+	if err != nil {
+		return queryError(err)
 	}
 	if g.format == "text" {
+		if *groupByConv {
+			for _, grp := range groupMessages(r, msgs) {
+				fmt.Printf("[%s] %s %d条 cid=%s\n", groupKind(grp), grp.Title, len(grp.Messages), grp.CID)
+				for _, m := range grp.Messages {
+					fmt.Println("    " + messageLine(m, false, false))
+				}
+			}
+			return exitOK
+		}
 		for _, m := range msgs {
-			fmt.Println(messageLine(m, false))
+			fmt.Println(messageLine(m, cid == "", false))
 		}
 		return exitOK
+	}
+	if *groupByConv {
+		groups := groupMessages(r, msgs)
+		return outputJSON(struct {
+			Total  int            `json:"total"`
+			Groups []messageGroup `json:"groups"`
+		}{total, groups})
 	}
 	return outputJSON(struct {
 		Total    int              `json:"total"`
@@ -406,30 +1074,113 @@ func commandMessages(args []string) int {
 	}{total, msgs})
 }
 
+func groupKind(g messageGroup) string {
+	switch {
+	case g.Type == "single":
+		return "单聊"
+	case g.IsProject:
+		return "项目群"
+	default:
+		return "群聊"
+	}
+}
+
+func groupMessages(r *reader.Reader, msgs []reader.Message) []messageGroup {
+	index := map[string]*messageGroup{}
+	out := []messageGroup{}
+	for _, m := range msgs {
+		grp := index[m.CID]
+		if grp == nil {
+			c := r.Conversation(m.CID)
+			grp = &messageGroup{CID: m.CID, Title: r.ConvTitle(m.CID), Messages: []reader.Message{}}
+			if c != nil {
+				grp.Type, grp.IsProject, grp.IsBot = c.Type, c.IsProject, c.IsBot
+			}
+			index[m.CID] = grp
+		}
+		grp.Messages = append(grp.Messages, m)
+		if m.CreatedAt > grp.LastTime {
+			grp.LastTime = m.CreatedAt
+		}
+	}
+	for _, grp := range index {
+		grp.rank = groupRank(r, *grp)
+		out = append(out, *grp)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].rank != out[j].rank {
+			return out[i].rank < out[j].rank
+		}
+		if out[i].LastTime != out[j].LastTime {
+			return out[i].LastTime > out[j].LastTime
+		}
+		return out[i].CID < out[j].CID
+	})
+	return out
+}
+
+func groupRank(r *reader.Reader, g messageGroup) int {
+	if g.Type == "single" {
+		return 0
+	}
+	for _, m := range g.Messages {
+		if m.MentionsMe {
+			return 1
+		}
+	}
+	if r.HasSpoken(g.CID) {
+		return 2
+	}
+	if g.IsProject {
+		return 3
+	}
+	return 4
+}
+
+func searchTerms(positionals []string) []string {
+	terms := make([]string, 0, len(positionals))
+	for _, p := range positionals {
+		p = strings.TrimSpace(p)
+		p = strings.Trim(p, `"`)
+		if p != "" {
+			terms = append(terms, p)
+		}
+	}
+	return terms
+}
+
 func commandSearch(args []string) int {
 	g := &globals{format: "json"}
 	fs := newFlagSet("search", g)
 	cid := fs.String("cid", "", "")
+	typ := fs.String("type", "", "")
+	noBots := fs.Bool("no-bots", false, "")
 	from := fs.String("from", "", "")
 	to := fs.String("to", "", "")
+	sender := fs.String("sender", "", "")
+	mentionsMe := fs.Bool("mentions-me", false, "")
 	limit := fs.Int("limit", 50, "")
 	offset := fs.Int("offset", 0, "")
 	refresh := fs.Bool("sync", false, "")
 	positionals, err := parseFlags(fs, args)
 	if err != nil {
-		return usageError(err)
+		return usageError(searchUsage, err)
 	}
 	if err := validateFormat(g); err != nil {
-		return usageError(err)
+		return usageError(searchUsage, err)
 	}
-	if len(positionals) != 1 {
-		return usageError(fmt.Errorf("search 需要一个搜索词"))
+	if len(positionals) == 0 {
+		return usageError(searchUsage, fmt.Errorf("search 需要一个搜索词"))
 	}
-	if strings.TrimSpace(positionals[0]) == "" {
-		return usageError(fmt.Errorf("搜索词不能为空"))
+	terms := searchTerms(positionals)
+	if len(terms) == 0 {
+		return usageError(searchUsage, fmt.Errorf("搜索词不能为空"))
+	}
+	if *typ != "" && *typ != "single" && *typ != "group" {
+		return usageError(searchUsage, fmt.Errorf("--type 只能是 single 或 group"))
 	}
 	if *limit < 0 || *offset < 0 {
-		return usageError(fmt.Errorf("--limit 和 --offset 不能为负数"))
+		return usageError(searchUsage, fmt.Errorf("--limit 和 --offset 不能为负数"))
 	}
 	v, err := openVault(g)
 	if err != nil {
@@ -440,16 +1191,16 @@ func commandSearch(args []string) int {
 		return code
 	}
 	defer r.Close()
-	total, msgs, err := r.Search(positionals[0], reader.Query{CID: *cid, From: *from, To: *to, Limit: *limit, Offset: *offset})
+	total, msgs, err := r.SearchTerms(terms, reader.Query{
+		CID: *cid, Type: *typ, NoBots: *noBots, From: *from, To: *to,
+		Sender: *sender, MentionsMe: *mentionsMe, Limit: *limit, Offset: *offset,
+	})
 	if err != nil {
-		if errors.Is(err, reader.ErrInvalidQuery) {
-			return parameterError(err)
-		}
-		return fail(err)
+		return queryError(err)
 	}
 	if g.format == "text" {
 		for _, m := range msgs {
-			fmt.Println(messageLine(m, true))
+			fmt.Println(messageLine(m, true, true))
 		}
 		return exitOK
 	}
@@ -488,7 +1239,7 @@ func openReader(g *globals, v *vault.Vault, refresh bool) (*reader.Reader, int) 
 	return nil, fail(lastErr)
 }
 
-func messageLine(m reader.Message, withConv bool) string {
+func messageLine(m reader.Message, withConv, showMid bool) string {
 	sender := m.SenderName
 	if m.IsMine {
 		sender = "我"
@@ -497,6 +1248,9 @@ func messageLine(m reader.Message, withConv bool) string {
 		sender = "未知"
 	}
 	var b strings.Builder
+	if showMid {
+		fmt.Fprintf(&b, "[#%d] ", m.ID)
+	}
 	if withConv {
 		b.WriteString("[" + m.ConversationTitle + "] ")
 	}
@@ -619,6 +1373,13 @@ func formatSize(n int64) string {
 	return strings.TrimSuffix(fmt.Sprintf("%.1f", v), ".0") + units[i]
 }
 
+func formatMS(ms int64) string {
+	if ms == 0 {
+		return ""
+	}
+	return time.UnixMilli(ms).Format("2006-01-02 15:04:05")
+}
+
 func outputJSON(v any) int {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetEscapeHTML(false)
@@ -635,14 +1396,17 @@ func fail(err error) int {
 	return exitError
 }
 
-func parameterError(err error) int {
-	fmt.Fprintln(os.Stderr, "错误:", err)
-	return exitUsage
+func queryError(err error) int {
+	if errors.Is(err, reader.ErrInvalidQuery) {
+		fmt.Fprintln(os.Stderr, "错误:", err)
+		return exitUsage
+	}
+	return fail(err)
 }
 
-func usageError(err error) int {
+func usageError(usage string, err error) int {
 	if errors.Is(err, flag.ErrHelp) {
-		fmt.Print(usageText)
+		fmt.Print(usage)
 		return exitOK
 	}
 	if errors.Is(err, errVersion) {
@@ -650,6 +1414,6 @@ func usageError(err error) int {
 		return exitOK
 	}
 	fmt.Fprintln(os.Stderr, "错误:", err)
-	fmt.Fprint(os.Stderr, "\n"+usageText)
+	fmt.Fprint(os.Stderr, "\n"+usage)
 	return exitUsage
 }

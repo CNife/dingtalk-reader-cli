@@ -139,7 +139,7 @@ func (c *WorkCard) Text() string {
 }
 
 type Message struct {
-	ID                int64             `json:"id"`
+	ID                int64             `json:"mid"`
 	CID               string            `json:"cid"`
 	ConversationTitle string            `json:"conversation_title,omitempty"`
 	SenderID          int64             `json:"sender_id"`

@@ -524,7 +524,7 @@ func TestCLIReadsV3(t *testing.T) {
 	var msgs struct {
 		Total    int `json:"total"`
 		Messages []struct {
-			ID           int64  `json:"id"`
+			ID           int64  `json:"mid"`
 			Text         string `json:"text"`
 			SenderName   string `json:"sender_name"`
 			IsMine       bool   `json:"is_mine"`
@@ -577,7 +577,7 @@ func TestCLIReadsV3(t *testing.T) {
 	var found struct {
 		Total    int `json:"total"`
 		Messages []struct {
-			ID                int64  `json:"id"`
+			ID                int64  `json:"mid"`
 			ConversationTitle string `json:"conversation_title"`
 			CID               string `json:"cid"`
 		} `json:"messages"`
@@ -648,12 +648,12 @@ func TestCLIReadsV3(t *testing.T) {
 	}
 
 	_, stderr, code = runCLI(t, home, "messages", "g1", "--data", dataDir, "--date", "nonsense")
-	if code != 2 || !strings.Contains(stderr, "日期") {
+	if code != 2 || !strings.Contains(stderr, "时间") {
 		t.Fatalf("bad date exit=%d stderr=%s", code, stderr)
 	}
 
 	_, stderr, code = runCLI(t, home, "search", "WAL", "--data", dataDir, "--from", "开")
-	if code != 2 || !strings.Contains(stderr, "日期") {
+	if code != 2 || !strings.Contains(stderr, "时间") {
 		t.Fatalf("bad range exit=%d stderr=%s", code, stderr)
 	}
 
@@ -936,9 +936,9 @@ func TestCLIUsage(t *testing.T) {
 	home := t.TempDir()
 	dataDir := filepath.Join(t.TempDir(), "data")
 
-	_, stderr, code := runCLI(t, home, "messages", "--data", dataDir)
+	_, stderr, code := runCLI(t, home, "messages", "--data", dataDir, "--around", "1")
 	if code != 2 || !strings.Contains(stderr, "cid") {
-		t.Fatalf("missing cid exit=%d stderr=%s", code, stderr)
+		t.Fatalf("around without cid exit=%d stderr=%s", code, stderr)
 	}
 
 	_, stderr, code = runCLI(t, home, "conversations", "--data", dataDir, "--format", "xml")
@@ -955,4 +955,654 @@ func TestCLIUsage(t *testing.T) {
 	if code != 0 || strings.TrimSpace(stdout) == "" {
 		t.Fatalf("version exit=%d out=%q", code, stdout)
 	}
+}
+
+func buildFeature(t *testing.T, path, myUID string) []byte {
+	t.Helper()
+	peer := "77777777"
+	peerB := "66666666"
+	bot := "88888888"
+	single := myUID + ":" + peer
+	botSingle := myUID + ":" + bot
+	db, err := sqlitex.Open(path, "mode=rwc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	execSQL(t, db, "PRAGMA page_size=4096")
+	execSQL(t, db, "PRAGMA journal_mode=WAL")
+	for _, q := range []string{
+		`CREATE TABLE tbconversation (cid TEXT, type INTEGER, title TEXT, memberCount INTEGER, createAt INTEGER,
+			lastModify INTEGER, unreadCount INTEGER, top INTEGER, ownerId INTEGER, isNotification INTEGER,
+			extension TEXT, status INTEGER)`,
+		`CREATE TABLE tbuser_profile_v2 (uid INTEGER, nick TEXT, realName TEXT, nickPinyin TEXT,
+			alias TEXT, mobile TEXT, email TEXT, userType INTEGER)`,
+		`CREATE TABLE tbuser_alias_name (uid INTEGER, aliasName TEXT)`,
+		`CREATE TABLE tbuser_group_nick (cid TEXT, uid INTEGER, groupNick TEXT, memberExtension TEXT)`,
+		`CREATE TABLE tbmsg_000 (mid INTEGER, cid TEXT, senderId INTEGER, createdAt INTEGER, contentType INTEGER,
+			content TEXT, recallStatus INTEGER, atIds TEXT, attachments TEXT, creatorType INTEGER, extension TEXT)`,
+		`CREATE TABLE tbmsg_001 (mid INTEGER, cid TEXT, senderId INTEGER, createdAt INTEGER, contentType INTEGER,
+			content TEXT, recallStatus INTEGER, atIds TEXT, attachments TEXT, creatorType INTEGER, extension TEXT)`,
+		`CREATE TABLE im_image_info (primary_key INTEGER, cid TEXT, mid INTEGER, url TEXT, local_path TEXT, image_type INTEGER)`,
+	} {
+		execSQL(t, db, q)
+	}
+	base := time.Date(time.Now().Year(), time.Now().Month(), time.Now().Day(), 10, 0, 0, 0, time.Local)
+	ms := func(seconds int64) int64 { return base.UnixMilli() + seconds*1000 }
+
+	for _, u := range []struct {
+		uid, nick, real, pinyin, alias, mobile, email string
+		userType                                      int
+	}{
+		{myUID, "我", "我本人", "wobenren", "", "", "", 0},
+		{peer, "张三", "张三", "zhangsan", "阿三", "13800000001", "zs@example.com", 0},
+		{peerB, "王五", "王五", "wangwu", "", "", "", 0},
+		{bot, "机器人", "机器人", "jiqiren", "", "", "", 2},
+	} {
+		execSQL(t, db, `INSERT INTO tbuser_profile_v2 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			u.uid, u.nick, u.real, u.pinyin, u.alias, u.mobile, u.email, u.userType)
+	}
+	execSQL(t, db, `INSERT INTO tbuser_alias_name VALUES (?, ?)`, peer, "老张")
+	execSQL(t, db, `INSERT INTO tbuser_group_nick VALUES (?, ?, ?, ?)`, "g1", peer, "张三（项目）", `{"role":"负责人"}`)
+	execSQL(t, db, `INSERT INTO tbuser_group_nick VALUES (?, ?, ?, ?)`, "g1", peerB, "老王", "")
+
+	conv := func(cid string, typ int, title string, members, last, unread, top, owner int64, ext string, status int) {
+		execSQL(t, db, `INSERT INTO tbconversation VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+			cid, typ, title, members, ms(-100), last, unread, top, owner, ext, status)
+	}
+	conv(single, 1, "", 2, ms(300), 3, 0, 0, "", 1)
+	conv("g1", 2, "项目群", 4, ms(180), 2, 1, 77777777, `{"sceneGroupCode":"project"}`, 1)
+	conv("g2", 2, "项目二", 3, ms(60), 0, 0, 66666666, `{"sceneGroupCode":"project"}`, 1)
+	conv("g3", 2, "普通群", 2, ms(30), 1, 0, 0, "", 1)
+	conv(botSingle, 1, "", 2, ms(10), 1, 0, 0, "", 1)
+	conv("g4", 2, "已归档", 2, ms(-5000), 0, 0, 0, "", 0)
+
+	msg := func(table string, mid, cid, sender string, created int64, text, at string) {
+		execSQL(t, db, `INSERT INTO "`+table+`" VALUES (?, ?, ?, ?, 1, ?, 0, ?, '', 0, '')`,
+			mid, cid, sender, created, `{"text":"`+text+`"}`, at)
+	}
+	msg("tbmsg_000", "1", single, peer, ms(0), "单聊问题", "")
+	msg("tbmsg_000", "2", single, myUID, ms(30), "单聊回答", "")
+	msg("tbmsg_000", "3", single, peer, ms(120), "单聊追问", "")
+	msg("tbmsg_001", "10", "g1", peer, ms(40), "群消息一", "")
+	msg("tbmsg_001", "11", "g1", myUID, ms(50), "我来过", "")
+	msg("tbmsg_001", "12", "g1", peer, ms(60), "各位 @所有人 通知", "")
+	msg("tbmsg_001", "13", "g1", peerB, ms(180), "@"+myUID+" 请查看", `{"`+myUID+`":"我"}`)
+	msg("tbmsg_001", "20", "g2", peerB, ms(60), "项目二消息", "")
+	msg("tbmsg_001", "21", "g3", peerB, ms(30), "普通群消息", "")
+	msg("tbmsg_001", "30", botSingle, bot, ms(10), "机器人播报", "")
+
+	execSQL(t, db, "PRAGMA wal_checkpoint(FULL)")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func createFeature(t *testing.T, home string) string {
+	t.Helper()
+	acct := filepath.Join(home, ".config", "DingTalk", testUID+"_v2")
+	plain := filepath.Join(t.TempDir(), "plain.db")
+	raw := buildFeature(t, plain, testUID)
+	mustWrite(t, filepath.Join(acct, "DBFiles", "dingtalk.db"), encryptPages([]byte(testV2Key), raw))
+	return acct
+}
+
+func setupFeature(t *testing.T) (string, string) {
+	t.Helper()
+	home := t.TempDir()
+	createFeature(t, home)
+	dataDir := filepath.Join(t.TempDir(), "data")
+	if _, stderr, code := runCLI(t, home, "sync", "--data", dataDir); code != 0 {
+		t.Fatalf("sync exit=%d stderr=%s", code, stderr)
+	}
+	return home, dataDir
+}
+
+func TestCLIQueryOverview(t *testing.T) {
+	home, dataDir := setupFeature(t)
+	single := testUID + ":77777777"
+
+	stdout, stderr, code := runCLI(t, home, "status", "--data", dataDir)
+	if code != 0 {
+		t.Fatalf("status exit=%d stderr=%s", code, stderr)
+	}
+	var status struct {
+		Snapshot          string `json:"snapshot"`
+		UID               string `json:"uid"`
+		SyncedAt          string `json:"synced_at"`
+		LatestMessageAt   string `json:"latest_message_at"`
+		LatestMessageTime int64  `json:"latest_message_time"`
+		Conversations     int    `json:"conversations"`
+		Users             int    `json:"users"`
+		Messages          int64  `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.UID != testUID || status.Snapshot == "" || status.SyncedAt == "" {
+		t.Fatalf("status = %+v", status)
+	}
+	if status.Conversations != 5 || status.Users != 4 || status.Messages != 10 || status.LatestMessageTime == 0 {
+		t.Fatalf("status stats = %+v", status)
+	}
+	if _, err := os.Stat(status.Snapshot); err != nil {
+		t.Fatalf("snapshot path = %s: %v", status.Snapshot, err)
+	}
+	stdout, _, code = runCLI(t, home, "status", "--data", dataDir, "--format", "text")
+	if code != 0 || !strings.Contains(stdout, "快照:") || !strings.Contains(stdout, "账号: "+testUID) || !strings.Contains(stdout, "会话 5 个") {
+		t.Fatalf("status text exit=%d out=%s", code, stdout)
+	}
+
+	type convList struct {
+		Total         int `json:"total"`
+		Conversations []struct {
+			CID        string `json:"cid"`
+			Title      string `json:"title"`
+			IsArchived bool   `json:"is_archived"`
+			Awaiting   *struct {
+				Reason   string `json:"reason"`
+				LastText string `json:"last_text"`
+			} `json:"awaiting"`
+		} `json:"conversations"`
+	}
+	list := func(args ...string) convList {
+		t.Helper()
+		stdout, stderr, code := runCLI(t, home, append([]string{"conversations", "--data", dataDir}, args...)...)
+		if code != 0 {
+			t.Fatalf("conversations %v exit=%d stderr=%s", args, code, stderr)
+		}
+		var out convList
+		if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	if c := list(); c.Total != 5 || c.Conversations[0].CID != "g1" {
+		t.Fatalf("conversations = %+v", c)
+	}
+	if c := list("--no-bots"); c.Total != 4 {
+		t.Fatalf("no-bots conversations = %+v", c)
+	}
+	if c := list("--project-only"); c.Total != 2 {
+		t.Fatalf("project-only conversations = %+v", c)
+	}
+	if c := list("--include-archived"); c.Total != 6 || !c.Conversations[5].IsArchived {
+		t.Fatalf("include-archived conversations = %+v", c)
+	}
+	if c := list("--keyword", "老张"); c.Total != 1 || c.Conversations[0].CID != single {
+		t.Fatalf("alias keyword conversations = %+v", c)
+	}
+	if c := list("--keyword", "zhang"); c.Total != 1 || c.Conversations[0].CID != single {
+		t.Fatalf("pinyin keyword conversations = %+v", c)
+	}
+	if c := list("--no-top"); c.Total != 5 || c.Conversations[0].CID != single {
+		t.Fatalf("no-top conversations = %+v", c)
+	}
+	if c := list("--active-since", "today"); c.Total != 5 {
+		t.Fatalf("active-since conversations = %+v", c)
+	}
+	awaiting := list("--awaiting-reply")
+	if awaiting.Total != 3 {
+		t.Fatalf("awaiting conversations = %+v", awaiting)
+	}
+	reasons := map[string]string{}
+	for _, c := range awaiting.Conversations {
+		if c.Awaiting == nil {
+			t.Fatalf("missing awaiting detail: %+v", c)
+		}
+		reasons[c.CID] = c.Awaiting.Reason
+	}
+	if reasons["g1"] != "群里@我未回复" || reasons[single] != "单聊未回复" {
+		t.Fatalf("awaiting reasons = %+v", reasons)
+	}
+	stdout, _, code = runCLI(t, home, "conversations", "--data", dataDir, "--awaiting-reply", "--format", "text")
+	if code != 0 || !strings.Contains(stdout, "待回复") || !strings.Contains(stdout, "单聊追问") {
+		t.Fatalf("awaiting text exit=%d out=%s", code, stdout)
+	}
+	if c := list("--unread-only"); c.Total != 4 {
+		t.Fatalf("unread-only conversations = %+v", c)
+	}
+	if c := list("--unread-only", "--no-bots"); c.Total != 3 {
+		t.Fatalf("unread-only no-bots conversations = %+v", c)
+	}
+	if _, _, code := runCLI(t, home, "conversations", "--data", dataDir, "--active-since", "nonsense"); code != 2 {
+		t.Fatalf("bad active-since exit=%d", code)
+	}
+
+	stdout, stderr, code = runCLI(t, home, "unread", "--data", dataDir)
+	if code != 0 {
+		t.Fatalf("unread exit=%d stderr=%s", code, stderr)
+	}
+	var unread struct {
+		Total         int `json:"total"`
+		Conversations []struct {
+			CID        string `json:"cid"`
+			MentionsMe bool   `json:"mentions_me"`
+			Unread     int64  `json:"unread"`
+			Messages   []struct {
+				MID    int64  `json:"mid"`
+				IsMine bool   `json:"is_mine"`
+				Text   string `json:"text"`
+			} `json:"messages"`
+		} `json:"conversations"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &unread); err != nil {
+		t.Fatal(err)
+	}
+	if unread.Total != 4 || unread.Conversations[0].CID != "g1" || !unread.Conversations[0].MentionsMe {
+		t.Fatalf("unread = %+v", unread)
+	}
+	for _, c := range unread.Conversations {
+		if len(c.Messages) == 0 {
+			t.Fatalf("unread %s has no messages", c.CID)
+		}
+		for _, m := range c.Messages {
+			if m.IsMine || m.MID == 0 {
+				t.Fatalf("unread message = %+v", m)
+			}
+		}
+	}
+	stdout, _, code = runCLI(t, home, "unread", "--data", dataDir, "--max-messages", "1", "--no-bots")
+	if code != 0 || strings.Contains(stdout, `"cid": "`+testUID+":88888888") {
+		t.Fatalf("unread filtered exit=%d out=%s", code, stdout)
+	}
+	if err := json.Unmarshal([]byte(stdout), &unread); err != nil || unread.Total != 3 {
+		t.Fatalf("unread filtered = %s (%v)", stdout, err)
+	}
+	for _, c := range unread.Conversations {
+		if len(c.Messages) != 1 {
+			t.Fatalf("unread max=1 = %+v", c)
+		}
+	}
+	stdout, _, code = runCLI(t, home, "unread", "--data", dataDir, "--format", "text")
+	if code != 0 || !strings.Contains(stdout, "@我") || !strings.Contains(stdout, "请查看") {
+		t.Fatalf("unread text exit=%d out=%s", code, stdout)
+	}
+
+	stdout, stderr, code = runCLI(t, home, "contacts", "老张", "--data", dataDir)
+	if code != 0 {
+		t.Fatalf("contacts exit=%d stderr=%s", code, stderr)
+	}
+	var contacts struct {
+		Total    int `json:"total"`
+		Contacts []struct {
+			UID       int64    `json:"uid"`
+			Name      string   `json:"name"`
+			Alias     string   `json:"alias"`
+			Aliases   []string `json:"aliases"`
+			Pinyin    string   `json:"pinyin"`
+			SingleCID string   `json:"single_cid"`
+			Groups    []struct {
+				CID   string `json:"cid"`
+				Title string `json:"title"`
+			} `json:"groups"`
+		} `json:"contacts"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &contacts); err != nil {
+		t.Fatal(err)
+	}
+	if contacts.Total != 1 || contacts.Contacts[0].UID != 77777777 || contacts.Contacts[0].Name != "张三" {
+		t.Fatalf("contacts = %+v", contacts)
+	}
+	peer := contacts.Contacts[0]
+	if peer.Alias != "阿三" || len(peer.Aliases) != 1 || peer.Aliases[0] != "老张" || peer.Pinyin != "zhangsan" {
+		t.Fatalf("contact profile = %+v", peer)
+	}
+	if peer.SingleCID != single || len(peer.Groups) != 1 || peer.Groups[0].CID != "g1" {
+		t.Fatalf("contact relations = %+v", peer)
+	}
+	stdout, _, code = runCLI(t, home, "contacts", "zhang", "--data", dataDir, "--format", "text")
+	if code != 0 || !strings.Contains(stdout, "张三") || !strings.Contains(stdout, "共同群:项目群") {
+		t.Fatalf("contacts text exit=%d out=%s", code, stdout)
+	}
+	stdout, _, code = runCLI(t, home, "contacts", "--data", dataDir, "--no-bots")
+	if code != 0 {
+		t.Fatalf("contacts no-bots exit=%d", code)
+	}
+	if err := json.Unmarshal([]byte(stdout), &contacts); err != nil || contacts.Total != 2 {
+		t.Fatalf("contacts no-bots = %s (%v)", stdout, err)
+	}
+
+	stdout, stderr, code = runCLI(t, home, "members", "g1", "--data", dataDir)
+	if code != 0 {
+		t.Fatalf("members exit=%d stderr=%s", code, stderr)
+	}
+	var members struct {
+		Total   int    `json:"total"`
+		CID     string `json:"cid"`
+		Title   string `json:"title"`
+		Members []struct {
+			UID       int64  `json:"uid"`
+			Name      string `json:"name"`
+			GroupNick string `json:"group_nick"`
+			Role      string `json:"role"`
+			IsOwner   bool   `json:"is_owner"`
+			Messages  int64  `json:"messages"`
+		} `json:"members"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &members); err != nil {
+		t.Fatal(err)
+	}
+	if members.Total != 3 || members.CID != "g1" || members.Title != "项目群" {
+		t.Fatalf("members = %+v", members)
+	}
+	if !members.Members[0].IsOwner || members.Members[0].UID != 77777777 || members.Members[0].Messages != 2 {
+		t.Fatalf("owner member = %+v", members.Members[0])
+	}
+	if members.Members[0].GroupNick != "张三（项目）" || members.Members[0].Role != "负责人" {
+		t.Fatalf("owner member profile = %+v", members.Members[0])
+	}
+	stdout, _, code = runCLI(t, home, "members", "g1", "--data", dataDir, "--keyword", "老王", "--format", "text")
+	if code != 0 || !strings.Contains(stdout, "王五") || !strings.Contains(stdout, "发言1") {
+		t.Fatalf("members keyword exit=%d out=%s", code, stdout)
+	}
+	_, stderr, code = runCLI(t, home, "members", single, "--data", dataDir)
+	if code != 2 || !strings.Contains(stderr, "群聊") {
+		t.Fatalf("members single exit=%d stderr=%s", code, stderr)
+	}
+}
+
+func TestCLIMessageFlow(t *testing.T) {
+	home, dataDir := setupFeature(t)
+	single := testUID + ":77777777"
+
+	type msgList struct {
+		Total    int `json:"total"`
+		Messages []struct {
+			MID               int64  `json:"mid"`
+			CID               string `json:"cid"`
+			Text              string `json:"text"`
+			SenderID          int64  `json:"sender_id"`
+			ConversationTitle string `json:"conversation_title"`
+		} `json:"messages"`
+	}
+	runList := func(args ...string) msgList {
+		t.Helper()
+		stdout, stderr, code := runCLI(t, home, append([]string{"messages", "--data", dataDir}, args...)...)
+		if code != 0 {
+			t.Fatalf("messages %v exit=%d stderr=%s", args, code, stderr)
+		}
+		var out msgList
+		if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+			t.Fatalf("%v: %v (%s)", args, err, stdout)
+		}
+		return out
+	}
+
+	feed := runList()
+	if feed.Total != 10 || len(feed.Messages) != 10 || feed.Messages[0].MID != 13 {
+		t.Fatalf("cross feed = %+v", feed)
+	}
+	if feed.Messages[1].MID != 3 || feed.Messages[2].MID != 20 {
+		t.Fatalf("cross feed order = %+v", feed.Messages)
+	}
+	stdout, _, code := runCLI(t, home, "messages", "--data", dataDir, "--format", "text")
+	if code != 0 || !strings.Contains(stdout, "[项目群]") || !strings.Contains(stdout, "cid=g1") {
+		t.Fatalf("cross feed text exit=%d out=%s", code, stdout)
+	}
+	if feed := runList("--mentions-me"); feed.Total != 1 || feed.Messages[0].MID != 13 {
+		t.Fatalf("mentions-me = %+v", feed)
+	}
+	if feed := runList("--mentions-all"); feed.Total != 1 || feed.Messages[0].MID != 12 {
+		t.Fatalf("mentions-all = %+v", feed)
+	}
+	if feed := runList("--sender", "王五"); feed.Total != 3 {
+		t.Fatalf("sender = %+v", feed)
+	}
+	for _, m := range runList("--sender", "王五").Messages {
+		if m.SenderID != 66666666 {
+			t.Fatalf("sender leaked %+v", m)
+		}
+	}
+	if feed := runList("--no-bots"); feed.Total != 9 {
+		t.Fatalf("no-bots feed = %+v", feed)
+	}
+	if feed := runList("--limit", "2", "--offset", "1"); feed.Total != 10 || feed.Messages[0].MID != 3 || feed.Messages[1].MID != 20 {
+		t.Fatalf("feed paging = %+v", feed)
+	}
+	if feed := runList("--from", "today"); feed.Total != 10 {
+		t.Fatalf("feed today = %+v", feed)
+	}
+	if feed := runList("--date", "yesterday"); feed.Total != 0 {
+		t.Fatalf("feed yesterday = %+v", feed)
+	}
+
+	if feed := runList(single, "--limit", "1"); feed.Total != 3 || len(feed.Messages) != 1 || feed.Messages[0].MID != 3 {
+		t.Fatalf("single paging = %+v", feed)
+	}
+
+	stdout, _, code = runCLI(t, home, "messages", "--data", dataDir, "--group-by-conv")
+	if code != 0 {
+		t.Fatalf("group-by-conv exit=%d", code)
+	}
+	var grouped struct {
+		Total  int `json:"total"`
+		Groups []struct {
+			CID      string `json:"cid"`
+			Title    string `json:"title"`
+			Type     string `json:"type"`
+			Messages []struct {
+				MID int64 `json:"mid"`
+			} `json:"messages"`
+		} `json:"groups"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &grouped); err != nil {
+		t.Fatal(err)
+	}
+	if grouped.Total != 10 || len(grouped.Groups) != 5 {
+		t.Fatalf("grouped = %+v", grouped)
+	}
+	order := []string{single, testUID + ":88888888", "g1", "g2", "g3"}
+	for i, cid := range order {
+		if grouped.Groups[i].CID != cid {
+			t.Fatalf("group order[%d] = %s, want %s (%+v)", i, grouped.Groups[i].CID, cid, grouped.Groups)
+		}
+	}
+	if grouped.Groups[2].Title != "项目群" || len(grouped.Groups[2].Messages) != 4 {
+		t.Fatalf("g1 group = %+v", grouped.Groups[2])
+	}
+	stdout, _, code = runCLI(t, home, "messages", "--data", dataDir, "--group-by-conv", "--no-bots", "--format", "text")
+	if code != 0 || strings.Contains(stdout, "机器人播报") || !strings.Contains(stdout, "[项目群] 项目群") {
+		t.Fatalf("grouped text exit=%d out=%s", code, stdout)
+	}
+
+	stdout, _, code = runCLI(t, home, "messages", "g1", "--data", dataDir, "--around", "12", "--context", "1")
+	if code != 0 {
+		t.Fatalf("around exit=%d", code)
+	}
+	var around struct {
+		Total    int   `json:"total"`
+		Around   int64 `json:"around"`
+		Messages []struct {
+			MID int64 `json:"mid"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &around); err != nil {
+		t.Fatal(err)
+	}
+	if around.Total != 3 || around.Around != 12 || around.Messages[1].MID != 12 {
+		t.Fatalf("around = %+v", around)
+	}
+	stdout, _, code = runCLI(t, home, "messages", "g1", "--data", dataDir, "--around", "12", "--context", "1", "--format", "text")
+	if code != 0 || !strings.Contains(stdout, "▶ [#12]") {
+		t.Fatalf("around text exit=%d out=%s", code, stdout)
+	}
+
+	type searchList struct {
+		Total    int `json:"total"`
+		Messages []struct {
+			MID  int64  `json:"mid"`
+			CID  string `json:"cid"`
+			Text string `json:"text"`
+		} `json:"messages"`
+	}
+	runSearch := func(args ...string) searchList {
+		t.Helper()
+		stdout, stderr, code := runCLI(t, home, append([]string{"search", "--data", dataDir}, args...)...)
+		if code != 0 {
+			t.Fatalf("search %v exit=%d stderr=%s", args, code, stderr)
+		}
+		var out searchList
+		if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+			t.Fatalf("%v: %v (%s)", args, err, stdout)
+		}
+		return out
+	}
+
+	if found := runSearch("项目", "消息"); found.Total != 1 || found.Messages[0].MID != 20 {
+		t.Fatalf("search AND = %+v", found)
+	}
+	if found := runSearch(`"项目二消息"`); found.Total != 1 || found.Messages[0].MID != 20 {
+		t.Fatalf("search phrase = %+v", found)
+	}
+	if found := runSearch("消息", "--sender", "王五"); found.Total != 2 {
+		t.Fatalf("search sender = %+v", found)
+	}
+	if found := runSearch("消息", "--type", "group"); found.Total != 3 {
+		t.Fatalf("search type = %+v", found)
+	}
+	if found := runSearch("消息", "--cid", "g1"); found.Total != 1 || found.Messages[0].MID != 10 {
+		t.Fatalf("search cid = %+v", found)
+	}
+	if found := runSearch("请查看", "--mentions-me"); found.Total != 1 || found.Messages[0].MID != 13 {
+		t.Fatalf("search mentions = %+v", found)
+	}
+	if found := runSearch("机器人", "--no-bots"); found.Total != 0 {
+		t.Fatalf("search no-bots = %+v", found)
+	}
+	if found := runSearch("机器人"); found.Total != 1 || found.Messages[0].MID != 30 {
+		t.Fatalf("search bot = %+v", found)
+	}
+
+	today := time.Now().Format("2006-01-02")
+	if feed := runList("--from", today+" 10:00", "--to", today+" 10:03"); feed.Total != 9 {
+		t.Fatalf("minute window = %+v", feed)
+	}
+	start := time.Date(time.Now().Year(), time.Now().Month(), time.Now().Day(), 10, 0, 30, 0, time.Local)
+	if feed := runList("--from", start.Format(time.RFC3339), "--to", start.Add(2*time.Minute).Format(time.RFC3339)); feed.Total != 7 {
+		t.Fatalf("rfc3339 window = %+v", feed)
+	}
+	if found := runSearch("消息", "--from", today+" 10:00", "--to", today+" 10:03"); found.Total != 3 {
+		t.Fatalf("search minute window = %+v", found)
+	}
+	stdout, statusStderr, code := runCLI(t, home, "status", "--data", dataDir)
+	if code != 0 {
+		t.Fatalf("status exit=%d stderr=%s", code, statusStderr)
+	}
+	var snap struct {
+		Snapshot string `json:"snapshot"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &snap); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sqlitex.Open(snap.Snapshot, "mode=rw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	for _, m := range []struct {
+		mid int64
+		at  time.Time
+	}{
+		{50, now.Add(-45 * time.Minute)},
+		{51, now.Add(-15 * time.Minute)},
+	} {
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+			m.mid, "rel-window", "77777777", m.at.UnixMilli(), `{"text":"相对窗口"}`)
+	}
+	execSQL(t, db, "PRAGMA wal_checkpoint(TRUNCATE)")
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if feed := runList("rel-window", "--from", "-30m"); feed.Total != 1 || len(feed.Messages) != 1 || feed.Messages[0].MID != 51 {
+		t.Fatalf("relative window = %+v", feed)
+	}
+	if feed := runList("rel-window", "--from", "-1h"); feed.Total != 2 {
+		t.Fatalf("relative wider window = %+v", feed)
+	}
+
+	stdout, _, code = runCLI(t, home, "search", "请查看", "--data", dataDir, "--format", "text")
+	if code != 0 || !strings.Contains(stdout, "[#13]") || !strings.Contains(stdout, "cid=g1") {
+		t.Fatalf("search text mid exit=%d out=%s", code, stdout)
+	}
+	stdout, _, code = runCLI(t, home, "search", "消息", "--data", dataDir)
+	if code != 0 {
+		t.Fatalf("search json exit=%d", code)
+	}
+	if !strings.Contains(stdout, `"mid": 10`) {
+		t.Fatalf("search json mid missing: %s", stdout)
+	}
+}
+
+func TestCLIHelpAndValidation(t *testing.T) {
+	home, dataDir := setupFeature(t)
+	single := testUID + ":77777777"
+
+	for _, tc := range []struct {
+		args []string
+		want []string
+	}{
+		{[]string{"--help"}, []string{"命令:", "contacts", "时间格式 T", "--format json|text"}},
+		{[]string{"messages", "--help"}, []string{"--around", "--group-by-conv", "时间格式 T", "--context N"}},
+		{[]string{"search", "--help"}, []string{"引号", "AND", "--sender", "--mentions-me"}},
+		{[]string{"conversations", "--help"}, []string{"--awaiting-reply", "--include-archived", "--no-top"}},
+		{[]string{"unread", "--help"}, []string{"--max-messages", "未读"}},
+		{[]string{"contacts", "--help"}, []string{"QUERY", "共同群"}},
+		{[]string{"members", "--help"}, []string{"群昵称", "发言次数"}},
+		{[]string{"status", "--help"}, []string{"快照路径", "同步时间"}},
+		{[]string{"version", "--help"}, []string{"用法:", "输出版本号"}},
+		{[]string{"help", "version"}, []string{"用法:", "输出版本号"}},
+		{[]string{"sync", "--help"}, []string{"--force", "指纹"}},
+		{[]string{"help", "search"}, []string{"引号", "时间格式 T"}},
+	} {
+		stdout, stderr, code := runCLI(t, home, tc.args...)
+		if code != 0 {
+			t.Fatalf("%v exit=%d stderr=%s", tc.args, code, stderr)
+		}
+		for _, want := range tc.want {
+			if !strings.Contains(stdout, want) {
+				t.Fatalf("%v help missing %q: %s", tc.args, want, stdout)
+			}
+		}
+	}
+
+	bad := [][]string{
+		{"messages", "--data", dataDir, "--around", "12"},
+		{"messages", "--data", dataDir, "--around", "12", "--date", "today"},
+		{"messages", "--data", dataDir, "--date", todayArg(), "--from", "today"},
+		{"messages", "--data", dataDir, "--context", "-1", single},
+		{"members", "--data", dataDir},
+		{"contacts", "--data", dataDir, "a", "b"},
+		{"unread", "--data", dataDir, "--max-messages", "-2"},
+		{"search", "--data", dataDir, "--type", "all", "x"},
+		{"search", "--data", dataDir, "--from", "nonsense", "x"},
+		{"conversations", "--data", dataDir, "--type", "all"},
+	}
+	for _, args := range bad {
+		_, stderr, code := runCLI(t, home, args...)
+		if code != 2 {
+			t.Fatalf("%v exit=%d stderr=%s", args, code, stderr)
+		}
+	}
+	_, stderr, code := runCLI(t, home, "messages", "g1", "--data", dataDir, "--around", "999", "--context", "1")
+	if code != 1 || !strings.Contains(stderr, "未找到") {
+		t.Fatalf("missing mid exit=%d stderr=%s", code, stderr)
+	}
+	fresh := filepath.Join(t.TempDir(), "fresh")
+	_, stderr, code = runCLI(t, home, "status", "--data", fresh)
+	if code != 3 || !strings.Contains(stderr, "尚未同步") {
+		t.Fatalf("status no snapshot exit=%d stderr=%s", code, stderr)
+	}
+	if _, err := os.Stat(fresh); !os.IsNotExist(err) {
+		t.Fatalf("status created data dir: %v", err)
+	}
+}
+
+func todayArg() string {
+	return time.Now().Format("2006-01-02")
 }

@@ -38,8 +38,10 @@ func buildFixture(t *testing.T) fixture {
 		`CREATE TABLE tbconversation (cid TEXT, type INTEGER, title TEXT, memberCount INTEGER, createAt INTEGER,
 			lastModify INTEGER, unreadCount INTEGER, top INTEGER, ownerId INTEGER, isNotification INTEGER,
 			extension TEXT, status INTEGER)`,
-		`CREATE TABLE tbuser_profile_v2 (uid INTEGER, nick TEXT, realName TEXT, userType INTEGER)`,
-		`CREATE TABLE tbuser_group_nick (cid TEXT, uid INTEGER, groupNick TEXT)`,
+		`CREATE TABLE tbuser_profile_v2 (uid INTEGER, nick TEXT, realName TEXT, nickPinyin TEXT,
+			alias TEXT, mobile TEXT, email TEXT, userType INTEGER)`,
+		`CREATE TABLE tbuser_alias_name (uid INTEGER, aliasName TEXT)`,
+		`CREATE TABLE tbuser_group_nick (cid TEXT, uid INTEGER, groupNick TEXT, memberExtension TEXT)`,
 		`CREATE TABLE tbmsg_000 (mid INTEGER, cid TEXT, senderId INTEGER, createdAt INTEGER, contentType INTEGER,
 			content TEXT, recallStatus INTEGER, atIds TEXT, attachments TEXT, creatorType INTEGER, extension TEXT)`,
 		`CREATE TABLE tbmsg_001 (mid INTEGER, cid TEXT, senderId INTEGER, createdAt INTEGER, contentType INTEGER,
@@ -61,24 +63,26 @@ func buildFixture(t *testing.T) fixture {
 	ms := func(offset int64) int64 { return base.UnixMilli() + offset*1000 }
 
 	for _, u := range []struct {
-		uid        string
-		nick, real string
-		userType   int
+		uid, nick, real, pinyin, alias, mobile, email string
+		userType                                      int
 	}{
-		{myUID, "我", "我本人", 0},
-		{peer, "张三", "张三", 0},
-		{bot, "机器人", "机器人", 2},
-		{other, "李四", "李四", 0},
+		{myUID, "我", "我本人", "wobenren", "", "", "", 0},
+		{peer, "张三", "张三", "zhangsan", "阿三", "13800000001", "zs@example.com", 0},
+		{bot, "机器人", "机器人", "jiqiren", "", "", "", 2},
+		{other, "李四", "李四", "lisi", "", "", "", 0},
 	} {
-		insert(t, db, `INSERT INTO tbuser_profile_v2 VALUES (?, ?, ?, ?)`, u.uid, u.nick, u.real, u.userType)
+		insert(t, db, `INSERT INTO tbuser_profile_v2 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			u.uid, u.nick, u.real, u.pinyin, u.alias, u.mobile, u.email, u.userType)
 	}
-	insert(t, db, `INSERT INTO tbuser_group_nick VALUES (?, ?, ?)`, group, peer, "张三（项目）")
+	insert(t, db, `INSERT INTO tbuser_alias_name VALUES (?, ?)`, peer, "老张")
+	insert(t, db, `INSERT INTO tbuser_group_nick VALUES (?, ?, ?, ?)`, group, peer, "张三（项目）", `{"role":"负责人"}`)
 
 	conv := func(cid string, typ int, title string, members, last, unread, top int64, ext string, status int) {
 		insert(t, db, `INSERT INTO tbconversation VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`,
 			cid, typ, title, members, ms(0), last, unread, top, ext, status)
 	}
-	conv(group, 2, "项目群", 5, ms(5000), 0, 1, `{"sceneGroupCode":"project"}`, 1)
+	conv(group, 2, "项目群", 5, ms(500), 0, 1, `{"sceneGroupCode":"project"}`, 1)
+	insert(t, db, `UPDATE tbconversation SET ownerId = ? WHERE cid = ?`, peer, group)
 	conv(single, 1, "", 2, ms(4000), 2, 0, "", 1)
 	conv(botSingle, 1, "", 2, ms(3000), 0, 0, "", 1)
 	conv(plain, 2, "普通群", 3, ms(2000), 0, 0, "", 1)
@@ -186,6 +190,7 @@ func buildFixture(t *testing.T) fixture {
 	msg("tbmsg_001", "36", group, peer, ms(35000), 1, `{"text":"两张 [图片] [图片]"}`, "", "", "", 0, 0)
 	insert(t, db, `INSERT INTO im_image_info VALUES (5, ?, 36, ?, ?, 2)`, group, "https://example.com/missing.png", filepath.Join(dir, "missing.png"))
 	insert(t, db, `INSERT INTO im_image_info VALUES (6, ?, 36, ?, ?, 2)`, group, "https://example.com/cached.png", cached)
+	msg("tbmsg_001", "40", botSingle, bot, ms(37000), 1, `{"text":"机器人播报"}`, "", "", "", 0, 0)
 	msg("tbmsg_001", "37", group, peer, ms(36000), 202,
 		`{"text":"链接附件 https://example.com/link","attachments":[{"type":202,"url":"https://example.com/link"}]}`, "", "", "", 0, 0)
 
@@ -703,5 +708,715 @@ func TestSearchContentFields(t *testing.T) {
 		if err != nil || total != 1 || len(msgs) != 1 || msgs[0].ID != c.id {
 			t.Fatalf("search %q total=%d msgs=%+v err=%v", c.term, total, msgs, err)
 		}
+	}
+}
+
+func TestParseTimeFormats(t *testing.T) {
+	day, isDay, err := parseTime("2026-12-11")
+	if err != nil || !isDay || day.Hour() != 0 || day.Day() != 11 {
+		t.Fatalf("date = %v day=%v err=%v", day, isDay, err)
+	}
+	instant, isDay, err := parseTime("2026-12-11 14:30")
+	if err != nil || isDay || instant.Hour() != 14 || instant.Minute() != 30 {
+		t.Fatalf("datetime = %v day=%v err=%v", instant, isDay, err)
+	}
+	rfc, isDay, err := parseTime("2026-12-11T14:30:00+08:00")
+	wantRFC := time.Date(2026, 12, 11, 14, 30, 0, 0, time.FixedZone("UTC+8", 8*60*60))
+	if err != nil || isDay || !rfc.Equal(wantRFC) {
+		t.Fatalf("rfc3339 = %v day=%v err=%v", rfc, isDay, err)
+	}
+	now := time.Now()
+	for _, c := range []struct {
+		spec string
+		dur  time.Duration
+	}{
+		{"-2h", 2 * time.Hour},
+		{"-30m", 30 * time.Minute},
+	} {
+		got, isDay, err := parseTime(c.spec)
+		if err != nil {
+			t.Fatalf("%s: %v", c.spec, err)
+		}
+		if isDay || got.After(now.Add(-c.dur).Add(time.Minute)) || got.Before(now.Add(-c.dur).Add(-time.Minute)) {
+			t.Fatalf("%s = %v day=%v", c.spec, got, isDay)
+		}
+	}
+	if _, _, err := parseTime("2026-12-11T14:30"); err == nil {
+		t.Fatal("timezone-less T separator accepted")
+	}
+	if _, _, err := parseTime("2026-12-11 14:30:05"); err == nil {
+		t.Fatal("second precision accepted")
+	}
+	if _, _, err := parseTime("-2d"); err == nil {
+		t.Fatal("day-unit relative offset accepted")
+	}
+	if _, _, err := parseTime("nonsense"); err == nil {
+		t.Fatal("invalid time accepted")
+	}
+	if _, err := parseDay("2026-12-11 14:30"); err == nil {
+		t.Fatal("datetime accepted by parseDay")
+	}
+	from, to, hasFrom, hasTo, err := parseRange(Query{From: "2026-12-11 14:30", To: "2026-12-11 15:00"})
+	wantFrom := time.Date(2026, 12, 11, 14, 30, 0, 0, time.Local).UnixMilli()
+	wantTo := time.Date(2026, 12, 11, 15, 0, 0, 0, time.Local).UnixMilli()
+	if err != nil || !hasFrom || !hasTo || from != wantFrom || to != wantTo {
+		t.Fatalf("range = %d,%d,%v,%v,%v", from, to, hasFrom, hasTo, err)
+	}
+	_, to, _, _, err = parseRange(Query{To: "2026-12-11"})
+	if err != nil || to != time.Date(2026, 12, 12, 0, 0, 0, 0, time.Local).UnixMilli() {
+		t.Fatalf("day upper bound = %d err=%v", to, err)
+	}
+	if _, _, _, _, err := parseRange(Query{From: "nonsense"}); err == nil {
+		t.Fatal("invalid from accepted")
+	}
+}
+
+func TestConversationsExtended(t *testing.T) {
+	f := buildFixture(t)
+	r := openFixture(t, f)
+
+	for _, kw := range []string{"老张", "zhangsan", "阿三"} {
+		total, convs, err := r.Conversations(ConvQuery{Keyword: kw, Limit: 50})
+		if err != nil || total != 1 || convs[0].CID != f.cids["single"] {
+			t.Fatalf("keyword %q total=%d convs=%+v err=%v", kw, total, convs, err)
+		}
+	}
+
+	total, convs, err := r.Conversations(ConvQuery{NoTop: true, Limit: 50})
+	if err != nil || total != 4 || convs[0].CID != f.cids["single"] {
+		t.Fatalf("no-top total=%d convs=%+v err=%v", total, convs, err)
+	}
+
+	total, _, err = r.Conversations(ConvQuery{NoBots: true, Limit: 50})
+	if err != nil || total != 3 {
+		t.Fatalf("no-bots total=%d err=%v", total, err)
+	}
+
+	total, convs, err = r.Conversations(ConvQuery{ProjectOnly: true, Limit: 50})
+	if err != nil || total != 1 || convs[0].CID != f.cids["group"] {
+		t.Fatalf("project-only total=%d convs=%+v err=%v", total, convs, err)
+	}
+
+	total, convs, err = r.Conversations(ConvQuery{IncludeArchived: true, Limit: 50})
+	if err != nil || total != 5 || !convs[4].IsArchived || convs[4].Title != "已归档" {
+		t.Fatalf("include-archived total=%d convs=%+v err=%v", total, convs, err)
+	}
+
+	since := f.base.Add(2500 * time.Second).Format("2006-01-02 15:04")
+	total, convs, err = r.Conversations(ConvQuery{ActiveSince: since, Limit: 50})
+	if err != nil || total != 2 || convs[0].CID != f.cids["single"] || convs[1].CID != f.cids["bot"] {
+		t.Fatalf("active-since total=%d convs=%+v err=%v", total, convs, err)
+	}
+
+	if _, _, err := r.Conversations(ConvQuery{ActiveSince: "nonsense"}); err == nil {
+		t.Fatal("invalid active-since accepted")
+	}
+}
+
+func TestMessagesCrossConversation(t *testing.T) {
+	f := buildFixture(t)
+	r := openFixture(t, f)
+
+	total, msgs, err := r.Messages("", Query{Limit: 2})
+	if err != nil || total != 37 || len(msgs) != 2 || msgs[0].ID != 40 || msgs[1].ID != 37 {
+		t.Fatalf("cross feed total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+	total, msgs, err = r.Messages("", Query{Limit: 2, Offset: 1})
+	if err != nil || total != 37 || len(msgs) != 2 || msgs[0].ID != 37 || msgs[1].ID != 36 {
+		t.Fatalf("cross offset total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+	total, msgs, err = r.Messages("", Query{Limit: 0})
+	if err != nil || total != 37 || len(msgs) != 37 {
+		t.Fatalf("cross unlimited total=%d len=%d err=%v", total, len(msgs), err)
+	}
+	total, msgs, err = r.Messages("", Query{Sender: "张三", Limit: 50})
+	if err != nil || total == 0 {
+		t.Fatalf("sender total=%d err=%v", total, err)
+	}
+	for _, m := range msgs {
+		if m.SenderID != 77777777 {
+			t.Fatalf("sender filter leaked %+v", m)
+		}
+	}
+	total, msgs, err = r.Messages("", Query{MentionsMe: true, Limit: 50})
+	if err != nil || total != 1 || msgs[0].ID != 4 {
+		t.Fatalf("mentions-me total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+	total, msgs, err = r.Messages("", Query{MentionsAll: true, Limit: 50})
+	if err != nil || total != 1 || msgs[0].ID != 5 {
+		t.Fatalf("mentions-all total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+	total, msgs, err = r.Messages("", Query{NoBots: true, Limit: 50})
+	if err != nil || total != 36 {
+		t.Fatalf("no-bots total=%d err=%v", total, err)
+	}
+	for _, m := range msgs {
+		if m.CID == f.cids["bot"] || m.SenderID == 88888888 {
+			t.Fatalf("no-bots leaked %+v", m)
+		}
+	}
+	total, msgs, err = r.Messages(f.cids["bot"], Query{NoBots: true, Limit: 50})
+	if err != nil || total != 0 || len(msgs) != 0 {
+		t.Fatalf("bot conversation total=%d err=%v", total, err)
+	}
+	total, msgs, err = r.Messages("", Query{Sender: "不存在的人", Limit: 50})
+	if err != nil || total != 0 {
+		t.Fatalf("unknown sender total=%d err=%v", total, err)
+	}
+}
+
+func TestMessagesAround(t *testing.T) {
+	f := buildFixture(t)
+	r := openFixture(t, f)
+
+	total, msgs, err := r.Around(f.cids["group"], 10, 2, false)
+	if err != nil || total != 5 || len(msgs) != 5 {
+		t.Fatalf("around total=%d len=%d err=%v", total, len(msgs), err)
+	}
+	for i, want := range []int64{8, 9, 10, 11, 17} {
+		if msgs[i].ID != want {
+			t.Fatalf("around[%d] = %d, want %d", i, msgs[i].ID, want)
+		}
+	}
+	total, msgs, err = r.Around(f.cids["group"], 10, 0, false)
+	if err != nil || total != 1 || msgs[0].ID != 10 {
+		t.Fatalf("around zero total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+	if _, _, err := r.Around(f.cids["group"], 3, 2, false); err == nil {
+		t.Fatal("recalled mid accepted")
+	}
+	if _, _, err := r.Around("missing", 10, 2, false); err == nil {
+		t.Fatal("unknown cid accepted")
+	}
+	r.Close()
+
+	db, err := sqlitex.Open(f.path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+		43, f.cids["group"], "88888888", f.base.UnixMilli()+43000*1000, `{"text":"机器人上下文"}`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r = openFixture(t, f)
+	total, msgs, err = r.Around(f.cids["group"], 43, 1, true)
+	if err != nil || total != 0 || len(msgs) != 0 {
+		t.Fatalf("around bot excluded total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+	total, msgs, err = r.Around(f.cids["group"], 43, 1, false)
+	if err != nil || total != 2 || msgs[1].ID != 43 {
+		t.Fatalf("around bot included total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+}
+
+func TestSearchExtended(t *testing.T) {
+	f := buildFixture(t)
+	r := openFixture(t, f)
+
+	check := func(name, term string, q Query, want int, ids ...int64) {
+		t.Helper()
+		total, msgs, err := r.Search(term, q)
+		if err != nil || total != want || len(msgs) != wantedLen(want, len(ids)) {
+			t.Fatalf("%s total=%d len=%d err=%v", name, total, len(msgs), err)
+		}
+		for i, id := range ids {
+			if msgs[i].ID != id {
+				t.Fatalf("%s msgs[%d]=%d want=%d", name, i, msgs[i].ID, id)
+			}
+		}
+	}
+
+	check("and", "张三 编码", Query{Limit: 50}, 1, 7)
+	check("phrase", `"完成了编码"`, Query{Limit: 50}, 1, 7)
+	check("quoted miss", `"测试 请"`, Query{Limit: 50}, 0)
+	check("sender", "测试", Query{Sender: "张三", Limit: 50}, 1, 4)
+	check("alias sender", "测试", Query{Sender: "老张", Limit: 50}, 1, 4)
+	check("group type", "普通群消息", Query{Type: "group", Limit: 50}, 1, 12)
+	check("single type", "普通群消息", Query{Type: "single", Limit: 50}, 0)
+	check("mentions me", "测试", Query{MentionsMe: true, Limit: 50}, 1, 4)
+	check("no bots", "机器人播报", Query{NoBots: true, Limit: 50}, 0)
+	check("with bots", "机器人播报", Query{Limit: 50}, 1, 40)
+	check("cid bot excluded", "机器人播报", Query{CID: f.cids["bot"], NoBots: true, Limit: 50}, 0)
+
+	total, msgs, err := r.Search("未知类型", Query{Limit: 50})
+	if err != nil || total != 1 || msgs[0].ID != 15 {
+		t.Fatalf("plain search total=%d err=%v", total, err)
+	}
+	terms := parseSearchTerms(`  部署  "上线 失败"  `)
+	if len(terms) != 2 || terms[0] != "部署" || terms[1] != "上线 失败" {
+		t.Fatalf("terms = %v", terms)
+	}
+	terms = parseSearchTerms(`a b`)
+	if len(terms) != 2 || terms[0] != "a" || terms[1] != "b" {
+		t.Fatalf("terms = %v", terms)
+	}
+}
+
+func wantedLen(want, ids int) int {
+	if ids > 0 {
+		return ids
+	}
+	return 0
+}
+
+func TestUnreadConversations(t *testing.T) {
+	f := buildFixture(t)
+	db, err := sqlitex.Open(f.path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	insert(t, db, `UPDATE tbconversation SET unreadCount = 1 WHERE cid IN (?, ?)`, f.cids["plain"], f.cids["bot"])
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := openFixture(t, f)
+
+	list, err := r.Unread(5, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 3 || list[0].CID != f.cids["single"] {
+		t.Fatalf("unread = %+v", list)
+	}
+	if list[0].Unread != 2 || len(list[0].Messages) != 2 || !list[0].MentionsMe || !list[0].MentionsAll {
+		t.Fatalf("single unread = %+v", list[0])
+	}
+	if list[0].Messages[0].ID != 4 || list[0].Messages[1].ID != 5 {
+		t.Fatalf("single unread messages = %+v", list[0].Messages)
+	}
+	if list[1].CID != f.cids["plain"] || list[1].IsBot || list[2].CID != f.cids["bot"] || !list[2].IsBot {
+		t.Fatalf("unread order = %+v", list)
+	}
+
+	list, err = r.Unread(1, false)
+	if err != nil || len(list[0].Messages) != 1 || list[0].Messages[0].ID != 5 || !list[0].MentionsMe {
+		t.Fatalf("unread max=1 = %+v err=%v", list, err)
+	}
+
+	list, err = r.Unread(5, true)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("unread no-bots = %+v err=%v", list, err)
+	}
+}
+
+func TestUnreadUsesUnreadBoundaryAndKeepsMissingMessages(t *testing.T) {
+	f := buildFixture(t)
+	db, err := sqlitex.Open(f.path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	insert(t, db, `UPDATE tbconversation SET unreadCount = 1 WHERE cid IN (?, ?)`, f.cids["single"], f.cids["plain"])
+	insert(t, db, `INSERT INTO tbmsg_000 VALUES (?, ?, ?, ?, 1, ?, 0, ?, '', 0, '')`,
+		60, f.cids["single"], f.myUID, f.base.UnixMilli()+60000*1000,
+		`{"text":"我自己提到自己"}`, `{"`+f.myUID+`":"我"}`)
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, ?, '', 2, '')`,
+		61, f.cids["plain"], "99999999", f.base.UnixMilli()+61000*1000,
+		`{"text":"系统消息"}`, `{"`+f.myUID+`":"我"}`)
+	insert(t, db, `INSERT INTO tbconversation VALUES (?, 2, ?, 2, ?, ?, 2, 0, 0, 0, '', 1)`,
+		"empty-unread", "空未读群", f.base.UnixMilli()-1000, f.base.UnixMilli()+500)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := openFixture(t, f)
+	list, err := r.Unread(5, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byCID := map[string]UnreadConversation{}
+	for _, u := range list {
+		byCID[u.CID] = u
+	}
+	if u, ok := byCID[f.cids["single"]]; !ok || u.MentionsMe || len(u.Messages) != 0 {
+		t.Fatalf("self mention ranked as unread mention: %+v", byCID[f.cids["single"]])
+	}
+	if u, ok := byCID[f.cids["plain"]]; !ok || u.MentionsMe || len(u.Messages) != 0 {
+		t.Fatalf("system mention ranked as unread mention: %+v", byCID[f.cids["plain"]])
+	}
+	if u, ok := byCID["empty-unread"]; !ok || u.Unread != 2 || len(u.Messages) != 0 {
+		t.Fatalf("unread conversation without local messages = %+v", byCID["empty-unread"])
+	}
+}
+
+func TestAwaitingIncludesArchivedAndBots(t *testing.T) {
+	f := buildFixture(t)
+	db, err := sqlitex.Open(f.path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, ?, '', 0, '')`,
+		80, "archived", "77777777", f.base.UnixMilli()+80000*1000,
+		`{"text":"@`+f.myUID+` 归档群里请回复"}`, `{"`+f.myUID+`":"我"}`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := openFixture(t, f)
+	list, err := r.AwaitingReplies()
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundArchived := false
+	for _, a := range list {
+		if a.CID == "archived" {
+			foundArchived = true
+		}
+	}
+	if !foundArchived {
+		t.Fatalf("archived awaiting missing: %+v", list)
+	}
+	total, convs, err := r.Conversations(ConvQuery{AwaitingReply: true, IncludeArchived: true, Limit: 50})
+	if err != nil || total != 3 {
+		t.Fatalf("awaiting include-archived total=%d convs=%+v err=%v", total, convs, err)
+	}
+	total, convs, err = r.Conversations(ConvQuery{AwaitingReply: true, IncludeArchived: true, NoBots: true, Limit: 50})
+	if err != nil || total != 2 {
+		t.Fatalf("awaiting include-archived no-bots total=%d convs=%+v err=%v", total, convs, err)
+	}
+	for _, c := range convs {
+		if c.CID == f.cids["bot"] {
+			t.Fatalf("bot awaiting leaked with --no-bots: %+v", convs)
+		}
+	}
+}
+
+func TestAwaitingReplies(t *testing.T) {
+	f := buildFixture(t)
+	r := openFixture(t, f)
+	list, err := r.AwaitingReplies()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 || list[0].CID != f.cids["bot"] {
+		t.Fatalf("awaiting = %+v", list)
+	}
+	byCID := map[string]Awaiting{}
+	for _, a := range list {
+		byCID[a.CID] = a
+	}
+	if a := byCID[f.cids["single"]]; a.LastMID != 5 || a.Reason != "单聊未回复" {
+		t.Fatalf("single awaiting = %+v", list)
+	}
+	if _, ok := byCID[f.cids["bot"]]; !ok {
+		t.Fatalf("bot awaiting missing: %+v", list)
+	}
+	total, convs, err := r.Conversations(ConvQuery{AwaitingReply: true, Limit: 50})
+	if err != nil || total != 2 {
+		t.Fatalf("awaiting conversations total=%d convs=%+v err=%v", total, convs, err)
+	}
+	foundSingle := false
+	for _, c := range convs {
+		if c.CID == f.cids["single"] && c.Awaiting != nil {
+			foundSingle = true
+		}
+	}
+	if !foundSingle {
+		t.Fatalf("awaiting single conversation missing: %+v", convs)
+	}
+	total, _, err = r.Conversations(ConvQuery{AwaitingReply: true, NoBots: true, Limit: 50})
+	if err != nil || total != 1 {
+		t.Fatalf("awaiting no-bots total=%d err=%v", total, err)
+	}
+	r.Close()
+
+	db, err := sqlitex.Open(f.path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, ?, '', 0, '')`,
+		41, f.cids["group"], "77777777", f.base.UnixMilli()+38000*1000,
+		`{"text":"@42424242 请回复"}`, `{"42424242":"我"}`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r, err = Open(f.path, f.myUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err = r.AwaitingReplies()
+	if err != nil || len(list) != 3 {
+		t.Fatalf("group awaiting = %+v err=%v", list, err)
+	}
+	foundGroup := false
+	for _, a := range list {
+		if a.CID == f.cids["group"] {
+			foundGroup = a.LastMID == 41 && a.Reason == "群里@我未回复"
+		}
+	}
+	if !foundGroup {
+		t.Fatalf("group awaiting missing: %+v", list)
+	}
+	r.Close()
+
+	db, err = sqlitex.Open(f.path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+		42, f.cids["group"], f.myUID, f.base.UnixMilli()+39000*1000, `{"text":"已回复"}`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r, err = Open(f.path, f.myUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	list, err = r.AwaitingReplies()
+	if err != nil || len(list) != 2 {
+		t.Fatalf("after reply awaiting = %+v err=%v", list, err)
+	}
+	foundSingle = false
+	for _, a := range list {
+		if a.CID == f.cids["single"] {
+			foundSingle = true
+		}
+	}
+	if !foundSingle {
+		t.Fatalf("after reply single awaiting missing: %+v", list)
+	}
+}
+
+func TestMentionFiltersUseAtIDsSemantics(t *testing.T) {
+	f := buildFixture(t)
+	db, err := sqlitex.Open(f.path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, ?, '', 0, '')`,
+		50, f.cids["group"], "77777777", f.base.UnixMilli()+50000*1000, `{"text":"值里只是名字"}`, `{"123":"42424242"}`)
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, ?, '', 0, '')`,
+		51, f.cids["group"], "77777777", f.base.UnixMilli()+51000*1000, `{"text":"所有人标记"}`, `{"-2":"all"}`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := openFixture(t, f)
+	total, msgs, err := r.Search("值里只是名字", Query{MentionsMe: true, Limit: 50})
+	if err != nil || total != 0 || len(msgs) != 0 {
+		t.Fatalf("mention key filter total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+	total, msgs, err = r.Search("所有人标记", Query{MentionsAll: true, Limit: 50})
+	if err != nil || total != 1 || len(msgs) != 1 || msgs[0].ID != 51 {
+		t.Fatalf("mention all filter total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+}
+
+func TestGroupAwaitingIgnoresMentionsAll(t *testing.T) {
+	f := buildFixture(t)
+	db, err := sqlitex.Open(f.path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, ?, '', 0, '')`,
+		52, f.cids["group"], "77777777", f.base.UnixMilli()+52000*1000,
+		`{"text":"@所有人 也@你"}`, `{"42424242":"我","-1":"所有人"}`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := openFixture(t, f)
+	list, err := r.AwaitingReplies()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range list {
+		if a.CID == f.cids["group"] {
+			t.Fatalf("mentions-all treated as direct mention: %+v", a)
+		}
+	}
+}
+
+func TestMentionFiltersMatchParsedSemantics(t *testing.T) {
+	f := buildFixture(t)
+	db, err := sqlitex.Open(f.path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1200, ?, 0, '', '', 0, '')`,
+		70, f.cids["group"], "77777777", f.base.UnixMilli()+70000*1000,
+		`{"attachments":[{"type":1200,"extension":{"markdown":"全员通知 @所有人"}}]}`)
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, ?, '', 2, '')`,
+		71, f.cids["group"], "77777777", f.base.UnixMilli()+71000*1000,
+		`{"text":"系统消息提到我"}`, `{"`+f.myUID+`":"我"}`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := openFixture(t, f)
+	total, msgs, err := r.Messages("", Query{MentionsAll: true, Limit: 50})
+	if err != nil || total != 2 {
+		t.Fatalf("mentions-all total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+	foundRich := false
+	for _, m := range msgs {
+		if m.ID == 70 {
+			foundRich = true
+		}
+	}
+	if !foundRich {
+		t.Fatalf("rich text @所有人 missed: %+v", msgs)
+	}
+	total, msgs, err = r.Messages("", Query{MentionsMe: true, Limit: 50})
+	if err != nil || total != 1 || msgs[0].ID != 4 {
+		t.Fatalf("mentions-me total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+	total, msgs, err = r.Search("全员通知", Query{MentionsAll: true, Limit: 50})
+	if err != nil || total != 1 || msgs[0].ID != 70 {
+		t.Fatalf("search mentions-all total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+	total, msgs, err = r.Search("系统消息提到我", Query{MentionsMe: true, Limit: 50})
+	if err != nil || total != 0 || len(msgs) != 0 {
+		t.Fatalf("search mentions-me leaked system message total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+}
+
+func TestAliasOnlyContactUID(t *testing.T) {
+	f := buildFixture(t)
+	db, err := sqlitex.Open(f.path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	insert(t, db, `INSERT INTO tbuser_alias_name VALUES (?, ?)`, "55555555", "小王")
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := openFixture(t, f)
+	list := r.Contacts("小王", false, 0)
+	if len(list) != 1 || list[0].UID != 55555555 || list[0].Name != "小王" {
+		t.Fatalf("alias-only contact = %+v", list)
+	}
+}
+
+func TestContactsAndMembers(t *testing.T) {
+	f := buildFixture(t)
+	r := openFixture(t, f)
+
+	all := r.Contacts("", false, 0)
+	if len(all) != 3 || all[0].UID != 77777777 {
+		t.Fatalf("contacts = %+v", all)
+	}
+	peer := all[0]
+	if peer.Name != "张三" || peer.Alias != "阿三" || len(peer.Aliases) != 1 || peer.Aliases[0] != "老张" {
+		t.Fatalf("peer contact = %+v", peer)
+	}
+	if peer.Pinyin != "zhangsan" {
+		t.Fatalf("peer profile = %+v", peer)
+	}
+	if peer.SingleCID != f.cids["single"] || len(peer.Groups) != 1 || peer.Groups[0].CID != f.cids["group"] {
+		t.Fatalf("peer relations = %+v", peer)
+	}
+
+	for _, q := range []string{"老张", "zhang", "阿三", "77777777"} {
+		list := r.Contacts(q, false, 0)
+		if len(list) != 1 || list[0].UID != 77777777 {
+			t.Fatalf("contacts %q = %+v", q, list)
+		}
+	}
+	if list := r.Contacts("", true, 0); len(list) != 2 {
+		t.Fatalf("contacts no-bots = %+v", list)
+	}
+	if list := r.Contacts("李", false, 1); len(list) != 1 || list[0].Name != "李四" {
+		t.Fatalf("contacts limit = %+v", list)
+	}
+
+	members, err := r.Members(f.cids["group"], "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(members) != 2 || !members[0].IsOwner || members[0].UID != 77777777 {
+		t.Fatalf("members = %+v", members)
+	}
+	owner := members[0]
+	if owner.GroupNick != "张三（项目）" || owner.Role != "负责人" || owner.Messages != 25 {
+		t.Fatalf("owner member = %+v", owner)
+	}
+	if members[1].UID != 42424242 || members[1].Messages != 1 {
+		t.Fatalf("my member = %+v", members[1])
+	}
+	members, err = r.Members(f.cids["group"], "张三", 0)
+	if err != nil || len(members) != 1 || members[0].UID != 77777777 {
+		t.Fatalf("members keyword = %+v err=%v", members, err)
+	}
+	members, err = r.Members(f.cids["group"], "", 1)
+	if err != nil || len(members) != 1 {
+		t.Fatalf("members limit = %+v err=%v", members, err)
+	}
+	if _, err := r.Members(f.cids["single"], "", 0); err == nil {
+		t.Fatal("members accepted a single chat")
+	}
+	if list, err := r.Members("missing", "", 0); err != nil || len(list) != 0 {
+		t.Fatalf("members missing = %+v err=%v", list, err)
+	}
+}
+
+func TestMembersExcludeSystemMessages(t *testing.T) {
+	f := buildFixture(t)
+	db, err := sqlitex.Open(f.path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+		72, f.cids["group"], "99999999", f.base.UnixMilli()+72000*1000, `{"text":"真实发言"}`)
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 2, '')`,
+		73, f.cids["group"], "99999999", f.base.UnixMilli()+73000*1000, `{"text":"系统提示"}`)
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 2, '')`,
+		74, f.cids["group"], "12121212", f.base.UnixMilli()+74000*1000, `{"text":"仅系统记录"}`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := openFixture(t, f)
+	members, err := r.Members(f.cids["group"], "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byUID := map[int64]Member{}
+	for _, m := range members {
+		byUID[m.UID] = m
+	}
+	if m, ok := byUID[99999999]; !ok || m.Messages != 1 {
+		t.Fatalf("system message counted as speech: %+v", byUID[99999999])
+	}
+	if _, ok := byUID[12121212]; ok {
+		t.Fatalf("system-only sender listed as member: %+v", members)
+	}
+}
+
+func TestUnknownSingleContactNotBot(t *testing.T) {
+	f := buildFixture(t)
+	db, err := sqlitex.Open(f.path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unknown := f.myUID + ":12345678"
+	insert(t, db, `INSERT INTO tbconversation VALUES (?, 1, '', 2, ?, ?, 0, 0, 0, 0, '', 1)`,
+		unknown, f.base.UnixMilli()-2000, f.base.UnixMilli())
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := openFixture(t, f)
+	total, convs, err := r.Conversations(ConvQuery{NoBots: true, Limit: 50})
+	if err != nil || total != 4 {
+		t.Fatalf("no-bots total=%d convs=%+v err=%v", total, convs, err)
+	}
+	found := false
+	for _, c := range convs {
+		if c.CID == unknown {
+			found = !c.IsBot
+		}
+	}
+	if !found {
+		t.Fatalf("unknown contact treated as bot: %+v", convs)
+	}
+}
+
+func TestStats(t *testing.T) {
+	f := buildFixture(t)
+	r := openFixture(t, f)
+	st := r.Stats()
+	if st.Conversations != 4 || st.Users != 4 || st.Messages != 37 {
+		t.Fatalf("stats = %+v", st)
+	}
+	if st.LatestMessageTime != f.base.UnixMilli()+37000*1000 || st.LatestMessageAt == "" {
+		t.Fatalf("stats latest = %+v", st)
+	}
+	if r.MyUID() != f.myUID || r.Path() == "" {
+		t.Fatalf("reader identity uid=%q path=%q", r.MyUID(), r.Path())
 	}
 }
