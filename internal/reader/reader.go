@@ -14,23 +14,24 @@ import (
 )
 
 type Reader struct {
-	path       string
-	db         *sql.DB
-	myUID      int64
-	users      map[int64]User
-	aliases    map[int64][]string
-	seats      map[string]map[int64]seat
-	convs      []Conversation
-	convByID   map[string]*Conversation
-	cidTable   map[string]string
-	tables     []string
-	quoteCache map[string]*quoteHit
-	hasExt     map[string]bool
-	botIDs     []int64
-	botCIDs    []string
-	memberOnce sync.Once
-	membership map[int64][]string
-	spoken     map[string]bool
+	path         string
+	db           *sql.DB
+	myUID        int64
+	users        map[int64]User
+	aliases      map[int64][]string
+	seats        map[string]map[int64]seat
+	convs        []Conversation
+	convByID     map[string]*Conversation
+	cidTable     map[string]string
+	tables       []string
+	quoteCache   map[string]*quoteHit
+	quoteLookups int
+	hasExt       map[string]bool
+	botIDs       []int64
+	botCIDs      []string
+	memberOnce   sync.Once
+	membership   map[int64][]string
+	spoken       map[string]bool
 }
 
 type quoteHit struct {
@@ -512,7 +513,8 @@ func (r *Reader) HasSpoken(cid string) bool {
 	found := false
 	if table := r.cidTable[cid]; table != "" {
 		var one any
-		err := r.db.QueryRow(`SELECT 1 FROM "`+table+`" WHERE cid = ? AND senderId = ? AND recallStatus = 0 LIMIT 1`,
+		err := r.db.QueryRow(`SELECT 1 FROM "`+table+`" WHERE cid = ? AND senderId = ? AND recallStatus = 0
+			AND NOT (`+systemMsgCond+`) LIMIT 1`,
 			cid, r.myUID).Scan(&one)
 		found = err == nil
 	}

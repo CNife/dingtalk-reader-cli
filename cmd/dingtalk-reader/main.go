@@ -177,7 +177,7 @@ conversations --awaiting-reply。
 const contactsUsage = `用法:
   dingtalk-reader contacts [QUERY] [参数]
 
-搜索联系人，返回 uid、姓名、昵称、拼音、别名、单聊 cid 与共同群。
+搜索联系人，返回 uid、姓名、别名、单聊 cid 与共同群。
 QUERY 可匹配姓名、昵称、拼音、别名或 uid；省略时列出联系人。
 
 参数:
@@ -365,14 +365,17 @@ func commandHelp(args []string) int {
 }
 
 func commandVersion(args []string) int {
-	for _, a := range args {
-		switch a {
-		case "-h", "--help":
-			fmt.Print(versionUsage)
-			return exitOK
-		default:
-			return usageError(versionUsage, fmt.Errorf("version 不接受参数: %s", a))
-		}
+	g := &globals{format: "json"}
+	fs := newFlagSet("version", g)
+	positionals, err := parseFlags(fs, args)
+	if err != nil {
+		return usageError(versionUsage, err)
+	}
+	if err := validateFormat(g); err != nil {
+		return usageError(versionUsage, err)
+	}
+	if len(positionals) > 0 {
+		return usageError(versionUsage, fmt.Errorf("version 不接受参数: %s", strings.Join(positionals, " ")))
 	}
 	fmt.Println(version)
 	return exitOK
@@ -855,16 +858,10 @@ func commandContacts(args []string) int {
 func contactLine(c reader.ContactItem) string {
 	var b strings.Builder
 	b.WriteString(c.Name)
-	if c.Nick != "" && c.Nick != c.Name {
-		b.WriteString("(" + c.Nick + ")")
-	}
 	if c.Alias != "" {
 		b.WriteString(" 别名:" + c.Alias)
 	}
 	b.WriteString(" uid=" + fmt.Sprint(c.UID))
-	if c.IsBot {
-		b.WriteString(" [机器人]")
-	}
 	if c.SingleCID != "" {
 		b.WriteString(" 单聊=" + c.SingleCID)
 	}

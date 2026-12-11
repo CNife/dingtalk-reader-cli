@@ -2,6 +2,7 @@ package reader
 
 import (
 	"database/sql"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -1296,9 +1297,6 @@ func TestContactsAndMembers(t *testing.T) {
 	if peer.Name != "张三" || peer.Alias != "阿三" || len(peer.Aliases) != 1 || peer.Aliases[0] != "老张" {
 		t.Fatalf("peer contact = %+v", peer)
 	}
-	if peer.Pinyin != "zhangsan" {
-		t.Fatalf("peer profile = %+v", peer)
-	}
 	if peer.SingleCID != f.cids["single"] || len(peer.Groups) != 1 || peer.Groups[0].CID != f.cids["group"] {
 		t.Fatalf("peer relations = %+v", peer)
 	}
@@ -1358,6 +1356,10 @@ func TestMembersExcludeSystemMessages(t *testing.T) {
 		73, f.cids["group"], "99999999", f.base.UnixMilli()+73000*1000, `{"text":"系统提示"}`)
 	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 2, '')`,
 		74, f.cids["group"], "12121212", f.base.UnixMilli()+74000*1000, `{"text":"仅系统记录"}`)
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 104, ?, 0, '', '', 0, '')`,
+		75, f.cids["group"], "13131313", f.base.UnixMilli()+75000*1000, `{"text":"系统通知"}`)
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1202, ?, 0, '', '', 0, '')`,
+		76, f.cids["group"], "14141414", f.base.UnixMilli()+76000*1000, `{"text":"系统提示"}`)
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -1375,6 +1377,12 @@ func TestMembersExcludeSystemMessages(t *testing.T) {
 	}
 	if _, ok := byUID[12121212]; ok {
 		t.Fatalf("system-only sender listed as member: %+v", members)
+	}
+	if _, ok := byUID[13131313]; ok {
+		t.Fatalf("system notification sender listed as member: %+v", members)
+	}
+	if _, ok := byUID[14141414]; ok {
+		t.Fatalf("system prompt sender listed as member: %+v", members)
 	}
 }
 
@@ -1418,5 +1426,245 @@ func TestStats(t *testing.T) {
 	}
 	if r.MyUID() != f.myUID || r.Path() == "" {
 		t.Fatalf("reader identity uid=%q path=%q", r.MyUID(), r.Path())
+	}
+}
+
+func TestContactsOutputFields(t *testing.T) {
+	f := buildFixture(t)
+	r := openFixture(t, f)
+	list := r.Contacts("老张", false, 0)
+	if len(list) != 1 {
+		t.Fatalf("contacts = %+v", list)
+	}
+	b, err := json.Marshal(list[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(b, &fields); err != nil {
+		t.Fatal(err)
+	}
+	allowed := map[string]bool{"uid": true, "name": true, "alias": true, "aliases": true, "single_cid": true, "groups": true}
+	for name := range fields {
+		if !allowed[name] {
+			t.Fatalf("contact JSON has unexpected field %q: %s", name, b)
+		}
+	}
+	for _, name := range []string{"nick", "pinyin", "is_bot", "mobile", "email"} {
+		if _, ok := fields[name]; ok {
+			t.Fatalf("contact JSON has %q: %s", name, b)
+		}
+	}
+}
+
+func TestMentionFilterPagesWhileStreaming(t *testing.T) {
+	f := buildFixture(t)
+	db, err := sqlitex.Open(f.path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mid := range []int{90, 91, 92, 93} {
+		text := `{"text":"请回复"}`
+		if mid == 91 {
+			text = `{"text":"请回复 [图片]"}`
+		}
+		insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, ?, '', 0, '')`,
+			mid, f.cids["group"], "77777777", f.base.UnixMilli()+(40000+int64(mid))*1000,
+			text, `{"`+f.myUID+`":"我"}`)
+	}
+	imgPath := filepath.Join(filepath.Dir(f.path), "mention.png")
+	if err := os.WriteFile(imgPath, []byte(strings.Repeat("x", 1024)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	insert(t, db, `INSERT INTO im_image_info VALUES (9, ?, 91, ?, ?, 2)`,
+		f.cids["group"], "https://example.com/mention.png", imgPath)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := openFixture(t, f)
+
+	total, msgs, err := r.Messages("", Query{MentionsMe: true, Limit: 1})
+	if err != nil || total != 5 || len(msgs) != 1 || msgs[0].ID != 93 {
+		t.Fatalf("cross mentions page total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+	total, msgs, err = r.Messages("", Query{MentionsMe: true, Limit: 1, Offset: 1})
+	if err != nil || total != 5 || len(msgs) != 1 || msgs[0].ID != 92 {
+		t.Fatalf("cross mentions offset total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+	total, msgs, err = r.Messages(f.cids["group"], Query{MentionsMe: true, Limit: 2, Offset: 1})
+	if err != nil || total != 4 || len(msgs) != 2 || msgs[0].ID != 91 || msgs[1].ID != 92 {
+		t.Fatalf("single mentions page total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+	if len(msgs) > 0 && (msgs[0].ImageInfo == nil || !msgs[0].ImageInfo.Cached) {
+		t.Fatalf("returned mention missing image info: %+v", msgs[0].ImageInfo)
+	}
+	total, msgs, err = r.Messages(f.cids["group"], Query{MentionsMe: true, Limit: 0, Offset: 1})
+	if err != nil || total != 4 || len(msgs) != 3 || msgs[0].ID != 90 || msgs[2].ID != 92 {
+		t.Fatalf("single mentions unlimited total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+}
+
+func TestMentionScanDoesNotCacheScannedQuotes(t *testing.T) {
+	f := buildFixture(t)
+	db, err := sqlitex.Open(f.path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := f.base.UnixMilli() + 60000*1000
+	for i := 0; i < 40; i++ {
+		src := 1000 + i
+		insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+			src, f.cids["group"], "77777777", at+int64(i)*2000, `{"text":"原始消息"}`)
+		insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 3100, ?, 0, '', '', 0, ?)`,
+			2000+i, f.cids["group"], "77777777", at+int64(i)*2000+1000, `{"text":"回复"}`,
+			`{"topicSourceMsgId":"`+strconv.Itoa(src)+`","topicSourceCid":"`+f.cids["group"]+`"}`)
+	}
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+		5000, f.cids["group"], "77777777", at+100000, `{"text":"被引用正文"}`)
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 3100, ?, 0, ?, '', 0, ?)`,
+		5001, f.cids["group"], "77777777", at+101000, `{"text":"回复引用"}`, `{"`+f.myUID+`":"我"}`,
+		`{"topicSourceMsgId":"5000","topicSourceCid":"`+f.cids["group"]+`"}`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	cross := openFixture(t, f)
+	total, msgs, err := cross.Messages("", Query{MentionsMe: true, Limit: 1})
+	if err != nil || total != 2 || len(msgs) != 1 || msgs[0].ID != 5001 {
+		t.Fatalf("cross mentions page total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+	if msgs[0].Quote == nil || msgs[0].Quote.Text != "被引用正文" {
+		t.Fatalf("returned quote = %+v", msgs[0].Quote)
+	}
+	if got := len(cross.quoteCache); got > len(msgs) {
+		t.Fatalf("quote cache grew with scanned rows: %d entries", got)
+	}
+	if got := cross.quoteLookups; got != len(msgs) {
+		t.Fatalf("quote lookups = %d, want only returned %d", got, len(msgs))
+	}
+
+	single := openFixture(t, f)
+	total, msgs, err = single.Messages(f.cids["group"], Query{MentionsMe: true, Limit: 1})
+	if err != nil || total != 1 || len(msgs) != 1 || msgs[0].ID != 5001 {
+		t.Fatalf("single mentions page total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+	if msgs[0].Quote == nil || msgs[0].Quote.Text != "被引用正文" {
+		t.Fatalf("returned quote = %+v", msgs[0].Quote)
+	}
+	if got := len(single.quoteCache); got > len(msgs) {
+		t.Fatalf("quote cache grew with scanned rows: %d entries", got)
+	}
+	if got := single.quoteLookups; got != len(msgs) {
+		t.Fatalf("quote lookups = %d, want only returned %d", got, len(msgs))
+	}
+}
+
+func TestAwaitingIgnoresSystemMessageAsReply(t *testing.T) {
+	f := buildFixture(t)
+	db, err := sqlitex.Open(f.path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	insert(t, db, `INSERT INTO tbconversation VALUES (?, 2, ?, 2, ?, ?, 0, 0, 0, 0, '', 1)`,
+		"g9", "新群", f.base.UnixMilli(), f.base.UnixMilli()+92000*1000)
+	mentionAt := f.base.UnixMilli() + 90000*1000
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, ?, '', 0, '')`,
+		90, "g9", "77777777", mentionAt, `{"text":"@我 请回复"}`, `{"`+f.myUID+`":"我"}`)
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 102, ?, 0, '', '', 2, '')`,
+		91, "g9", f.myUID, mentionAt+1000, `{"text":"系统记录"}`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := openFixture(t, f)
+	if r.HasSpoken("g9") {
+		t.Fatal("system record counted as speech")
+	}
+	list, err := r.AwaitingReplies()
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, a := range list {
+		if a.CID == "g9" && a.LastMID == 90 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("system message treated as my reply: %+v", list)
+	}
+}
+
+func TestAwaitingOrdersSameTimestampByMID(t *testing.T) {
+	f := buildFixture(t)
+	db, err := sqlitex.Open(f.path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := f.base.UnixMilli() + 91000*1000
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+		95, f.cids["group"], f.myUID, at, `{"text":"我先发言"}`)
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, ?, '', 0, '')`,
+		96, f.cids["group"], "77777777", at, `{"text":"@我 后提及"}`, `{"`+f.myUID+`":"我"}`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := openFixture(t, f)
+	list, err := r.AwaitingReplies()
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, a := range list {
+		if a.CID == f.cids["group"] && a.LastMID == 96 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("same-timestamp later mention missed: %+v", list)
+	}
+}
+
+func TestSearchAndAwaitingRetainQuoteCache(t *testing.T) {
+	f := buildFixture(t)
+	db, err := sqlitex.Open(f.path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	insert(t, db, `INSERT INTO tbconversation VALUES (?, 2, ?, 2, ?, ?, 0, 0, 0, 0, '', 1)`,
+		"g8", "引用群", f.base.UnixMilli(), f.base.UnixMilli()+98000*1000)
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+		6000, "g8", "77777777", f.base.UnixMilli()+96000*1000, `{"text":"缓存原文"}`)
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 3100, ?, 0, ?, '', 0, ?)`,
+		6001, "g8", "77777777", f.base.UnixMilli()+97000*1000, `{"text":"回复引用"}`, `{"`+f.myUID+`":"我"}`,
+		`{"topicSourceMsgId":"6000","topicSourceCid":"g8"}`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	search := openFixture(t, f)
+	total, msgs, err := search.Search("缓存原文", Query{Limit: 50})
+	if err != nil || total != 2 || len(msgs) != 2 || msgs[0].ID != 6001 || msgs[1].ID != 6000 {
+		t.Fatalf("search quote total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+	if search.quoteLookups == 0 || len(search.quoteCache) == 0 {
+		t.Fatalf("search lost quote cache: lookups=%d cache=%d", search.quoteLookups, len(search.quoteCache))
+	}
+
+	awaiting := openFixture(t, f)
+	list, err := awaiting.AwaitingReplies()
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, a := range list {
+		if a.CID == "g8" && a.LastMID == 6001 && strings.Contains(a.LastText, "缓存原文") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("awaiting quote missing: %+v", list)
+	}
+	if awaiting.quoteLookups == 0 || len(awaiting.quoteCache) == 0 {
+		t.Fatalf("awaiting lost quote cache: lookups=%d cache=%d", awaiting.quoteLookups, len(awaiting.quoteCache))
 	}
 }

@@ -167,6 +167,9 @@ type Message struct {
 	searchText  string
 	ownText     string
 	blurredPath string
+	quoteTable  string
+	quoteCid    string
+	quoteMid    int64
 }
 
 const msgCols = `mid, cid, senderId, createdAt, contentType, content, recallStatus, atIds, attachments, creatorType, extension`
@@ -179,13 +182,13 @@ type rowsScanner interface {
 	Err() error
 }
 
-func (r *Reader) scanMessage(rows rowsScanner, withImages bool) (Message, error) {
+func (r *Reader) scanMessage(rows rowsScanner, withQuote, withImages bool) (Message, error) {
 	var mid, cid, sender, created, ct, content, recall, atIDs, atts, creator, ext any
 	if err := rows.Scan(&mid, &cid, &sender, &created, &ct, &content, &recall, &atIDs, &atts, &creator, &ext); err != nil {
 		return Message{}, err
 	}
 	m := r.parseMessage(sqlitex.Int(mid), sqlitex.Str(cid), sqlitex.Int(sender), sqlitex.Int(created),
-		sqlitex.Int(ct), sqlitex.Str(content), sqlitex.Int(recall), sqlitex.Str(atIDs), sqlitex.Str(atts), sqlitex.Str(ext), withImages)
+		sqlitex.Int(ct), sqlitex.Str(content), sqlitex.Int(recall), sqlitex.Str(atIDs), sqlitex.Str(atts), sqlitex.Str(ext), withQuote, withImages)
 	if sqlitex.Int(creator) == 2 || m.ContentType == 102 || m.ContentType == 104 || m.ContentType == 1202 {
 		m.IsSystem, m.IsMine, m.MentionsMe = true, false, false
 	}
@@ -193,10 +196,10 @@ func (r *Reader) scanMessage(rows rowsScanner, withImages bool) (Message, error)
 	return m, nil
 }
 
-func (r *Reader) scanMessages(rows rowsScanner, withImages bool) ([]Message, error) {
+func (r *Reader) scanMessages(rows rowsScanner, withQuote, withImages bool) ([]Message, error) {
 	out := []Message{}
 	for rows.Next() {
-		m, err := r.scanMessage(rows, withImages)
+		m, err := r.scanMessage(rows, withQuote, withImages)
 		if err != nil {
 			return nil, err
 		}
@@ -206,18 +209,21 @@ func (r *Reader) scanMessages(rows rowsScanner, withImages bool) ([]Message, err
 }
 
 func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, contentRaw string,
-	recall int64, atRaw, attRaw, extRaw string, withImages bool) Message {
+	recall int64, atRaw, attRaw, extRaw string, withQuote, withImages bool) Message {
 
 	content := jsonObject(contentRaw)
 	rowExt := jsonObject(extRaw)
 
 	text, card := contentText(ct, content, rowExt, attRaw)
 	ownText := text
-	quote := r.resolveQuote(ct, cid, rowExt)
-	reactions := parseReactions(rowExt)
-	if quote != nil {
-		text = quoteLine(quote) + "\n" + text
+	var quote *Quote
+	if withQuote {
+		quote = r.resolveQuote(ct, cid, rowExt)
+		if quote != nil {
+			text = quoteLine(quote) + "\n" + text
+		}
 	}
+	reactions := parseReactions(rowExt)
 	if line := reactionsLine(reactions); line != "" {
 		if strings.TrimSpace(text) != "" {
 			text += "\n" + line
@@ -263,6 +269,9 @@ func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, 
 	m.Attachments = parseAttachments(attRaw, content, rowExt)
 	m.searchText = buildSearchText(content, rowExt, attRaw, m.Text, card)
 	m.blurredPath = sqlitex.Str(content["blurredPath"])
+	if ct == CTQuote {
+		m.quoteTable, m.quoteCid, m.quoteMid = r.quoteSource(cid, rowExt)
+	}
 	if withImages {
 		r.attachImage(&m)
 	}
@@ -666,13 +675,10 @@ func quoteLine(q *Quote) string {
 	return "[引用: " + q.Text + "]"
 }
 
-func (r *Reader) resolveQuote(ct int64, cid string, rowExt map[string]any) *Quote {
-	if ct != CTQuote {
-		return nil
-	}
+func (r *Reader) quoteSource(cid string, rowExt map[string]any) (string, string, int64) {
 	sourceMid := sqlitex.Int(rowExt["topicSourceMsgId"])
 	if sourceMid == 0 {
-		return nil
+		return "", "", 0
 	}
 	sourceCID := sqlitex.Str(rowExt["topicSourceCid"])
 	if sourceCID == "" {
@@ -682,9 +688,21 @@ func (r *Reader) resolveQuote(ct int64, cid string, rowExt map[string]any) *Quot
 	if table == "" {
 		table = r.cidTable[cid]
 	}
+	return table, sourceCID, sourceMid
+}
+
+func (r *Reader) resolveQuote(ct int64, cid string, rowExt map[string]any) *Quote {
+	if ct != CTQuote {
+		return nil
+	}
+	table, sourceCID, sourceMid := r.quoteSource(cid, rowExt)
 	if table == "" {
 		return nil
 	}
+	return r.lookupQuoteCached(table, sourceCID, sourceMid)
+}
+
+func (r *Reader) lookupQuoteCached(table, sourceCID string, sourceMid int64) *Quote {
 	key := table + "/" + sourceCID + "/" + strconv.FormatInt(sourceMid, 10)
 	if hit, ok := r.quoteCache[key]; ok {
 		return hit.quote
@@ -694,7 +712,20 @@ func (r *Reader) resolveQuote(ct int64, cid string, rowExt map[string]any) *Quot
 	return quote
 }
 
+func (r *Reader) resolveMessageQuote(m *Message) {
+	if m.Quote != nil || m.quoteTable == "" {
+		return
+	}
+	quote := r.lookupQuoteCached(m.quoteTable, m.quoteCid, m.quoteMid)
+	if quote == nil {
+		return
+	}
+	m.Quote = quote
+	m.Text = cleanText(quoteLine(quote) + "\n" + m.Text)
+}
+
 func (r *Reader) lookupQuote(table string, mid int64, sourceCID string) *Quote {
+	r.quoteLookups++
 	var cid, sender, created, ct, content, atts, ext any
 	extCol := `extension`
 	if !r.hasExt[table] {

@@ -17,11 +17,8 @@ type ContactGroup struct {
 type ContactItem struct {
 	UID       int64          `json:"uid"`
 	Name      string         `json:"name"`
-	Nick      string         `json:"nick,omitempty"`
-	Pinyin    string         `json:"pinyin,omitempty"`
 	Alias     string         `json:"alias,omitempty"`
 	Aliases   []string       `json:"aliases,omitempty"`
-	IsBot     bool           `json:"is_bot"`
 	SingleCID string         `json:"single_cid,omitempty"`
 	Groups    []ContactGroup `json:"groups,omitempty"`
 	last      int64
@@ -62,8 +59,7 @@ func (r *Reader) Contacts(query string, noBots bool, limit int) []ContactItem {
 			continue
 		}
 		item := ContactItem{
-			UID: uid, Name: name, Nick: u.Nick, Pinyin: u.Pinyin, Alias: u.Alias,
-			Aliases: u.Aliases, IsBot: u.IsBot(),
+			UID: uid, Name: name, Alias: u.Alias, Aliases: u.Aliases,
 		}
 		if c := single[uid]; c != nil {
 			item.SingleCID = c.CID
