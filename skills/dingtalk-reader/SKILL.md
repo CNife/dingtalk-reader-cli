@@ -16,7 +16,7 @@ dingtalk-reader 只读本机钉钉消息：先把加密库解密为不可变明�
 - **排序**：`conversations` 置顶优先、再按最后活跃倒序；`messages` 按时间正序；`search` 按时间倒序。
 - **翻页**：`messages --offset 0` 是最近一页，offset 增大向更早移动；`search` 的 offset 同样从最新向更早推进；`conversations` 的 offset 沿既有排序向后取。
 - **日期与互斥**：日期按本机时区解析为整日区间（当日 0 点起、次日 0 点止，含起不含止）；`--date` 与 `--from` / `--to` 互斥，不可同时给出。
-- **搜索范围**：`search` 覆盖全部会话表，命中文本取自消息正文、卡片与附件描述；结论以快照内容为准，命令不联网补数据。
+- **搜索范围**：`search` 覆盖全部会话表，命中文本取自消息正文、卡片、引用原文、合并转发摘要、名片与附件描述；结论以快照内容为准，命令不联网补数据。
 
 ## 当前 Agent 的用法
 
@@ -28,9 +28,9 @@ dingtalk-reader conversations --keyword 项目 --format text
 dingtalk-reader messages <cid> --date 2026-12-07 --format text
 ```
 
-- 浏览或总结用 `--format text`，输出可读的会话行与消息行；需要 `total`、图片缓存状态、附件本地路径或卡片结构时用默认 JSON。
+- 浏览或总结用 `--format text`，输出可读的会话行与消息行，并就地渲染图片缓存状态与附件信息；需要 `total`、卡片结构或引用/回应/媒体等结构化字段时用默认 JSON。
 - JSON 的 `total` 是命中总数，配合 `--limit` / `--offset` 判断是否需要继续翻页。
-- 附件的可用性与本地路径以 JSON 的 `local_path` / `local_available` 字段为准，text 输出不含这些信息。
+- text 就地渲染消息自身内容：图片显示为 `[图片(原图): 路径]` / `[图片(缩略图): 路径]` / `[图片(未缓存)]`，附件显示为 `[文件: 名称 (大小) 路径]`（仅限带文件名的附件；未下载标 `(未下载)`，无正文时追加到行尾）；`image_info` 与 `attachments[].local_path` / `local_available` 等精确字段只在 JSON 中。
 - 汇总类任务先 `conversations --unread-only` 或 `search` 定范围，再按需取消息正文，不逐条遍历所有会话。
 - 参数名、取值与完整用法查 `dingtalk-reader --help` 及子命令的 `--help`，本技能不复述参数表。
 
