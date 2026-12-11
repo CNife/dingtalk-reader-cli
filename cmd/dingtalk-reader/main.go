@@ -110,6 +110,18 @@ const statusUsage = `用法:
 ` + globalHelp + `
 `
 
+const versionUsage = `用法:
+  dingtalk-reader version
+
+输出版本号。
+
+示例:
+  dingtalk-reader version
+  dingtalk-reader version --help
+
+` + globalHelp + `
+`
+
 const conversationsUsage = `用法:
   dingtalk-reader conversations [参数]
 
@@ -299,8 +311,7 @@ func run(args []string) int {
 	case "help":
 		return commandHelp(rest)
 	case "version":
-		fmt.Println(version)
-		return exitOK
+		return commandVersion(rest)
 	case "sync":
 		return commandSync(rest)
 	case "status":
@@ -335,6 +346,7 @@ func commandHelp(args []string) int {
 	usages := map[string]string{
 		"sync":          syncUsage,
 		"status":        statusUsage,
+		"version":       versionUsage,
 		"conversations": conversationsUsage,
 		"unread":        unreadUsage,
 		"contacts":      contactsUsage,
@@ -349,6 +361,20 @@ func commandHelp(args []string) int {
 		return exitUsage
 	}
 	fmt.Print(usage)
+	return exitOK
+}
+
+func commandVersion(args []string) int {
+	for _, a := range args {
+		switch a {
+		case "-h", "--help":
+			fmt.Print(versionUsage)
+			return exitOK
+		default:
+			return usageError(versionUsage, fmt.Errorf("version 不接受参数: %s", a))
+		}
+	}
+	fmt.Println(version)
 	return exitOK
 }
 

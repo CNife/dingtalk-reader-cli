@@ -1555,6 +1555,8 @@ func TestCLIHelpAndValidation(t *testing.T) {
 		{[]string{"contacts", "--help"}, []string{"QUERY", "共同群"}},
 		{[]string{"members", "--help"}, []string{"群昵称", "发言次数"}},
 		{[]string{"status", "--help"}, []string{"快照路径", "同步时间"}},
+		{[]string{"version", "--help"}, []string{"用法:", "输出版本号"}},
+		{[]string{"help", "version"}, []string{"用法:", "输出版本号"}},
 		{[]string{"sync", "--help"}, []string{"--force", "指纹"}},
 		{[]string{"help", "search"}, []string{"引号", "时间格式 T"}},
 	} {

@@ -377,9 +377,8 @@ func (r *Reader) loadConversations() error {
 						c.Title = name
 					}
 					c.IsBot = u.IsBot()
-				} else if c.Title == "" || c.Title == other {
+				} else if c.Title == "" {
 					c.Title = other
-					c.IsBot = true
 				}
 			}
 			c.search = r.singleSearchText(&c)
@@ -565,6 +564,8 @@ func (r *Reader) ResolveSenders(s string) []int64 {
 	return out
 }
 
+var systemMsgCond = `COALESCE(creatorType, 0) = 2 OR COALESCE(contentType, 0) IN (102, 104, 1202)`
+
 func (r *Reader) groupMembership() map[int64][]string {
 	r.memberOnce.Do(func() {
 		r.membership = map[int64][]string{}
@@ -586,7 +587,7 @@ func (r *Reader) groupMembership() map[int64][]string {
 				add(uid)
 			}
 			if t := r.cidTable[c.CID]; t != "" {
-				rows, err := r.db.Query(`SELECT senderId, COUNT(*) FROM "`+t+`" WHERE cid = ? AND recallStatus = 0 GROUP BY senderId`, c.CID)
+				rows, err := r.db.Query(`SELECT senderId, COUNT(*) FROM "`+t+`" WHERE cid = ? AND recallStatus = 0 AND NOT (`+systemMsgCond+`) GROUP BY senderId`, c.CID)
 				if err == nil {
 					for rows.Next() {
 						var uid, n any

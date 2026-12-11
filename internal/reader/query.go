@@ -161,21 +161,16 @@ func placeholders(n int) string {
 	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
 }
 
-func (r *Reader) mentionCond(q Query) (string, []any) {
+func (r *Reader) mentionKeyCond() (string, []any) {
+	return `(json_valid(atIds) AND EXISTS (SELECT 1 FROM json_each(atIds) WHERE json_each.key = ?))`,
+		[]any{strconv.FormatInt(r.myUID, 10)}
+}
+
+func mentionsMatch(m Message, q Query) bool {
 	if !q.MentionsMe && !q.MentionsAll {
-		return "", nil
+		return true
 	}
-	var parts []string
-	var args []any
-	if q.MentionsMe {
-		parts = append(parts, `(json_valid(atIds) AND EXISTS (SELECT 1 FROM json_each(atIds) WHERE json_each.key = ?))`)
-		args = append(args, strconv.FormatInt(r.myUID, 10))
-	}
-	if q.MentionsAll {
-		parts = append(parts, `(json_valid(atIds) AND EXISTS (SELECT 1 FROM json_each(atIds) WHERE json_each.key = '-1' OR json_each.value IN ('所有人', 'all')))`)
-		parts = append(parts, `(json_valid(content) AND json_extract(content, '$.text') LIKE '%@所有人%')`)
-	}
-	return "(" + strings.Join(parts, " OR ") + ")", args
+	return (q.MentionsMe && m.MentionsMe) || (q.MentionsAll && m.MentionsAll)
 }
 
 func (r *Reader) messageConds(cid string, from, to int64, hasFrom, hasTo bool, q Query, senders []int64) (string, []any) {
@@ -198,10 +193,6 @@ func (r *Reader) messageConds(cid string, from, to int64, hasFrom, hasTo bool, q
 		for _, id := range senders {
 			args = append(args, id)
 		}
-	}
-	if cond, a := r.mentionCond(q); cond != "" {
-		conds = append(conds, cond)
-		args = append(args, a...)
 	}
 	if q.NoBots {
 		if cond, a := r.botSenderCond(); cond != "" {
@@ -265,6 +256,20 @@ func (r *Reader) Messages(cid string, q Query) (int, []Message, error) {
 			}
 		}
 		where, args := r.messageConds(cid, from, to, hasFrom, hasTo, q, senders)
+		if q.MentionsMe || q.MentionsAll {
+			msgs, err := r.collect(`SELECT `+r.columns(table)+` FROM "`+table+`" WHERE `+where+` ORDER BY createdAt ASC, mid ASC`, args...)
+			if err != nil {
+				return 0, nil, err
+			}
+			filtered := []Message{}
+			for _, m := range msgs {
+				if mentionsMatch(m, q) {
+					filtered = append(filtered, m)
+				}
+			}
+			n, out := pageMessages(filtered, q)
+			return n, out, nil
+		}
 		var total int
 		if err := r.db.QueryRow(`SELECT COUNT(*) FROM "`+table+`" WHERE `+where, args...).Scan(&total); err != nil {
 			return 0, nil, err
@@ -298,6 +303,28 @@ func (r *Reader) Messages(cid string, q Query) (int, []Message, error) {
 		return 0, []Message{}, nil
 	}
 	where, args := r.messageConds("", from, to, hasFrom, hasTo, q, senders)
+	if q.MentionsMe || q.MentionsAll {
+		msgs, err := r.selectMessages(r.tables, where, "createdAt DESC, mid DESC", 0, 0, args)
+		if err != nil {
+			return 0, nil, err
+		}
+		filtered := []Message{}
+		for _, m := range msgs {
+			if mentionsMatch(m, q) {
+				filtered = append(filtered, m)
+			}
+		}
+		total := len(filtered)
+		offset := max(0, q.Offset)
+		if offset >= total {
+			return total, []Message{}, nil
+		}
+		end := total
+		if q.Limit > 0 && q.Limit < total-offset {
+			end = offset + q.Limit
+		}
+		return total, filtered[offset:end], nil
+	}
 	var parts []string
 	var countArgs []any
 	for _, t := range r.tables {
@@ -343,6 +370,21 @@ func pageBounds(total, offset, limit int) (int, int) {
 		start = 0
 	}
 	return start, n
+}
+
+func pageMessages(ordered []Message, q Query) (int, []Message) {
+	total := len(ordered)
+	if total == 0 {
+		return 0, []Message{}
+	}
+	if q.Limit > 0 || q.Offset > 0 {
+		start, n := pageBounds(total, q.Offset, q.Limit)
+		if n == 0 {
+			return total, []Message{}
+		}
+		return total, ordered[start : start+n]
+	}
+	return total, ordered
 }
 
 func parseSearchTerms(query string) []string {
@@ -460,6 +502,9 @@ func (r *Reader) SearchTerms(terms []string, q Query) (int, []Message, error) {
 			if c == nil || c.Type != q.Type {
 				continue
 			}
+		}
+		if !mentionsMatch(m, q) {
+			continue
 		}
 		if !matchSearchText(m.searchText, cleaned) {
 			continue
@@ -637,7 +682,7 @@ func (r *Reader) newestMessage(table, cid string) (*Message, error) {
 }
 
 func (r *Reader) newestMention(table, cid string) (*Message, error) {
-	cond, condArgs := r.mentionCond(Query{MentionsMe: true})
+	cond, condArgs := r.mentionKeyCond()
 	args := append([]any{cid}, condArgs...)
 	rows, err := r.db.Query(`SELECT `+r.columns(table)+` FROM "`+table+`" WHERE cid = ? AND recallStatus = 0
 		AND `+cond+` ORDER BY createdAt DESC, mid DESC`, args...)

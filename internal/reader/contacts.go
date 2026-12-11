@@ -139,7 +139,7 @@ func (r *Reader) Members(cid, keyword string, limit int) ([]Member, error) {
 	table := r.cidTable[cid]
 	counts := map[int64]int64{}
 	if table != "" {
-		rows, err := r.db.Query(`SELECT senderId, COUNT(*) FROM "`+table+`" WHERE cid = ? AND recallStatus = 0 GROUP BY senderId`, cid)
+		rows, err := r.db.Query(`SELECT senderId, COUNT(*) FROM "`+table+`" WHERE cid = ? AND recallStatus = 0 AND NOT (`+systemMsgCond+`) GROUP BY senderId`, cid)
 		if err != nil {
 			return nil, err
 		}
