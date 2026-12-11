@@ -194,6 +194,10 @@ func (v *Vault) SnapshotUID() string {
 	return p.UID
 }
 
+func (v *Vault) SyncedAt() int64 {
+	return v.state.SyncedAt
+}
+
 func (v *Vault) Current() (string, string, error) {
 	p, err := v.readPointer()
 	if err != nil {
