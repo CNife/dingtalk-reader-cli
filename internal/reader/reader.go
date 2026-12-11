@@ -512,7 +512,8 @@ func (r *Reader) HasSpoken(cid string) bool {
 	found := false
 	if table := r.cidTable[cid]; table != "" {
 		var one any
-		err := r.db.QueryRow(`SELECT 1 FROM "`+table+`" WHERE cid = ? AND senderId = ? AND recallStatus = 0 LIMIT 1`,
+		err := r.db.QueryRow(`SELECT 1 FROM "`+table+`" WHERE cid = ? AND senderId = ? AND recallStatus = 0
+			AND NOT (`+systemMsgCond+`) LIMIT 1`,
 			cid, r.myUID).Scan(&one)
 		found = err == nil
 	}

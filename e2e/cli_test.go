@@ -926,7 +926,23 @@ func TestCLIOptionParsing(t *testing.T) {
 		}
 	}
 
-	_, stderr, code := runCLI(t, home, "messages", "g1", "--data", dataDir, "--uid", "11111111")
+	for _, args := range [][]string{
+		{"version", "--format", "text"},
+		{"--format", "text", "version"},
+		{"--data", dataDir, "version"},
+		{"--data", dataDir, "version", "--format", "json"},
+	} {
+		stdout, stderr, code := runCLI(t, home, args...)
+		if code != 0 || strings.TrimSpace(stdout) != "0.1.0" {
+			t.Fatalf("%v exit=%d out=%q stderr=%s", args, code, stdout, stderr)
+		}
+	}
+	stdout, stderr, code := runCLI(t, home, "--data", dataDir, "version", "--help")
+	if code != 0 || !strings.Contains(stdout, "用法:") || !strings.Contains(stdout, "输出版本号") {
+		t.Fatalf("version global help exit=%d out=%s stderr=%s", code, stdout, stderr)
+	}
+
+	_, stderr, code = runCLI(t, home, "messages", "g1", "--data", dataDir, "--uid", "11111111")
 	if code != 1 || !strings.Contains(stderr, "UID") {
 		t.Fatalf("mismatched uid exit=%d stderr=%s", code, stderr)
 	}
@@ -1096,6 +1112,35 @@ func TestCLIQueryOverview(t *testing.T) {
 	if code != 0 || !strings.Contains(stdout, "快照:") || !strings.Contains(stdout, "账号: "+testUID) || !strings.Contains(stdout, "会话 5 个") {
 		t.Fatalf("status text exit=%d out=%s", code, stdout)
 	}
+	before, beforeNames := snapshotDir(t, dataDir)
+	dirs := []string{dataDir, filepath.Join(dataDir, "decrypted")}
+	for _, dir := range dirs {
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, stderr, code := runCLI(t, home, "status", "--data", dataDir); code != 0 {
+		t.Fatalf("read-only status exit=%d stderr=%s", code, stderr)
+	}
+	for _, dir := range dirs {
+		info, err := os.Stat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o755 {
+			t.Fatalf("status changed %s mode to %#o", dir, info.Mode().Perm())
+		}
+	}
+	after, afterNames := snapshotDir(t, dataDir)
+	if strings.Join(beforeNames, ",") != strings.Join(afterNames, ",") {
+		t.Fatalf("status created files: %v -> %v", beforeNames, afterNames)
+	}
+	for name, b := range before {
+		a := after[name]
+		if a.sum != b.sum || a.mtime != b.mtime {
+			t.Fatalf("status modified %s", name)
+		}
+	}
 
 	type convList struct {
 		Total         int `json:"total"`
@@ -1235,7 +1280,6 @@ func TestCLIQueryOverview(t *testing.T) {
 			Name      string   `json:"name"`
 			Alias     string   `json:"alias"`
 			Aliases   []string `json:"aliases"`
-			Pinyin    string   `json:"pinyin"`
 			SingleCID string   `json:"single_cid"`
 			Groups    []struct {
 				CID   string `json:"cid"`
@@ -1250,8 +1294,18 @@ func TestCLIQueryOverview(t *testing.T) {
 		t.Fatalf("contacts = %+v", contacts)
 	}
 	peer := contacts.Contacts[0]
-	if peer.Alias != "阿三" || len(peer.Aliases) != 1 || peer.Aliases[0] != "老张" || peer.Pinyin != "zhangsan" {
+	if peer.Alias != "阿三" || len(peer.Aliases) != 1 || peer.Aliases[0] != "老张" {
 		t.Fatalf("contact profile = %+v", peer)
+	}
+	var rawContacts map[string]any
+	if err := json.Unmarshal([]byte(stdout), &rawContacts); err != nil {
+		t.Fatal(err)
+	}
+	contactObj := rawContacts["contacts"].([]any)[0].(map[string]any)
+	for _, field := range []string{"nick", "pinyin", "is_bot", "mobile", "email"} {
+		if _, ok := contactObj[field]; ok {
+			t.Fatalf("contacts JSON leaked field %q: %s", field, stdout)
+		}
 	}
 	if peer.SingleCID != single || len(peer.Groups) != 1 || peer.Groups[0].CID != "g1" {
 		t.Fatalf("contact relations = %+v", peer)
@@ -1307,6 +1361,101 @@ func TestCLIQueryOverview(t *testing.T) {
 	}
 }
 
+func TestCLIAwaitingFilters(t *testing.T) {
+	home, dataDir := setupFeature(t)
+	stdout, stderr, code := runCLI(t, home, "status", "--data", dataDir)
+	if code != 0 {
+		t.Fatalf("status exit=%d stderr=%s", code, stderr)
+	}
+	var snap struct {
+		Snapshot string `json:"snapshot"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &snap); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sqlitex.Open(snap.Snapshot, "mode=rw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(time.Now().Year(), time.Now().Month(), time.Now().Day(), 10, 0, 0, 0, time.Local)
+	ms := func(seconds int64) int64 { return base.UnixMilli() + seconds*1000 }
+	at := `{"` + testUID + `":"我"}`
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, ?, '', 0, '')`,
+		80, "g4", "66666666", ms(1000), `{"text":"归档群 @你"}`, at)
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, ?, '', 0, '')`,
+		81, "g2", "66666666", ms(1100), `{"text":"项目二群 @你 请回复"}`, at)
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 102, ?, 0, '', '', 2, '')`,
+		82, "g2", testUID, ms(1200), `{"text":"系统记录"}`)
+	execSQL(t, db, "PRAGMA wal_checkpoint(TRUNCATE)")
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	type awaitingConv struct {
+		CID      string `json:"cid"`
+		Awaiting *struct {
+			LastMID int64 `json:"last_mid"`
+		} `json:"awaiting"`
+	}
+	list := func(args ...string) (int, map[string]awaitingConv) {
+		t.Helper()
+		stdout, stderr, code := runCLI(t, home, append([]string{"conversations", "--data", dataDir}, args...)...)
+		if code != 0 {
+			t.Fatalf("conversations %v exit=%d stderr=%s", args, code, stderr)
+		}
+		var out struct {
+			Total         int            `json:"total"`
+			Conversations []awaitingConv `json:"conversations"`
+		}
+		if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+			t.Fatal(err)
+		}
+		byCID := map[string]awaitingConv{}
+		for _, c := range out.Conversations {
+			byCID[c.CID] = c
+		}
+		return out.Total, byCID
+	}
+
+	total, byCID := list("--awaiting-reply")
+	if total != 4 {
+		t.Fatalf("default awaiting total=%d convs=%+v", total, byCID)
+	}
+	if c, ok := byCID["g2"]; !ok || c.Awaiting == nil || c.Awaiting.LastMID != 81 {
+		t.Fatalf("system message counted as my reply: %+v", byCID)
+	}
+	if _, ok := byCID["g4"]; ok {
+		t.Fatalf("archived awaiting leaked without --include-archived: %+v", byCID)
+	}
+	if _, ok := byCID[testUID+":88888888"]; !ok {
+		t.Fatalf("bot awaiting missing without --no-bots: %+v", byCID)
+	}
+
+	total, byCID = list("--awaiting-reply", "--include-archived")
+	if total != 5 {
+		t.Fatalf("awaiting include-archived total=%d convs=%+v", total, byCID)
+	}
+	if c, ok := byCID["g4"]; !ok || c.Awaiting == nil || c.Awaiting.LastMID != 80 {
+		t.Fatalf("archived awaiting missing with --include-archived: %+v", byCID)
+	}
+
+	total, byCID = list("--awaiting-reply", "--no-bots")
+	if total != 3 {
+		t.Fatalf("awaiting no-bots total=%d convs=%+v", total, byCID)
+	}
+	if _, ok := byCID[testUID+":88888888"]; ok {
+		t.Fatalf("bot awaiting leaked with --no-bots: %+v", byCID)
+	}
+
+	total, byCID = list("--awaiting-reply", "--include-archived", "--no-bots")
+	if total != 4 {
+		t.Fatalf("awaiting include-archived no-bots total=%d convs=%+v", total, byCID)
+	}
+	if _, ok := byCID["g4"]; !ok {
+		t.Fatalf("archived awaiting missing with combined filters: %+v", byCID)
+	}
+}
+
 func TestCLIMessageFlow(t *testing.T) {
 	home, dataDir := setupFeature(t)
 	single := testUID + ":77777777"
@@ -1347,6 +1496,12 @@ func TestCLIMessageFlow(t *testing.T) {
 	}
 	if feed := runList("--mentions-me"); feed.Total != 1 || feed.Messages[0].MID != 13 {
 		t.Fatalf("mentions-me = %+v", feed)
+	}
+	if feed := runList("--mentions-me", "--limit", "1"); feed.Total != 1 || len(feed.Messages) != 1 || feed.Messages[0].MID != 13 {
+		t.Fatalf("mentions-me paging = %+v", feed)
+	}
+	if feed := runList("--mentions-me", "--limit", "1", "--offset", "1"); feed.Total != 1 || len(feed.Messages) != 0 {
+		t.Fatalf("mentions-me offset = %+v", feed)
 	}
 	if feed := runList("--mentions-all"); feed.Total != 1 || feed.Messages[0].MID != 12 {
 		t.Fatalf("mentions-all = %+v", feed)
@@ -1431,6 +1586,9 @@ func TestCLIMessageFlow(t *testing.T) {
 	stdout, _, code = runCLI(t, home, "messages", "g1", "--data", dataDir, "--around", "12", "--context", "1", "--format", "text")
 	if code != 0 || !strings.Contains(stdout, "▶ [#12]") {
 		t.Fatalf("around text exit=%d out=%s", code, stdout)
+	}
+	if feed := runList(testUID+":88888888", "--around", "30", "--no-bots"); feed.Total != 0 || len(feed.Messages) != 0 {
+		t.Fatalf("around bot with --no-bots = %+v", feed)
 	}
 
 	type searchList struct {

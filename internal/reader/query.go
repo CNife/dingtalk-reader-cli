@@ -257,18 +257,8 @@ func (r *Reader) Messages(cid string, q Query) (int, []Message, error) {
 		}
 		where, args := r.messageConds(cid, from, to, hasFrom, hasTo, q, senders)
 		if q.MentionsMe || q.MentionsAll {
-			msgs, err := r.collect(`SELECT `+r.columns(table)+` FROM "`+table+`" WHERE `+where+` ORDER BY createdAt ASC, mid ASC`, args...)
-			if err != nil {
-				return 0, nil, err
-			}
-			filtered := []Message{}
-			for _, m := range msgs {
-				if mentionsMatch(m, q) {
-					filtered = append(filtered, m)
-				}
-			}
-			n, out := pageMessages(filtered, q)
-			return n, out, nil
+			sqlText := `SELECT ` + r.columns(table) + ` FROM "` + table + `" WHERE ` + where + ` ORDER BY createdAt DESC, mid DESC`
+			return r.scanMentionPage(sqlText, args, q, true)
 		}
 		var total int
 		if err := r.db.QueryRow(`SELECT COUNT(*) FROM "`+table+`" WHERE `+where, args...).Scan(&total); err != nil {
@@ -304,26 +294,14 @@ func (r *Reader) Messages(cid string, q Query) (int, []Message, error) {
 	}
 	where, args := r.messageConds("", from, to, hasFrom, hasTo, q, senders)
 	if q.MentionsMe || q.MentionsAll {
-		msgs, err := r.selectMessages(r.tables, where, "createdAt DESC, mid DESC", 0, 0, args)
-		if err != nil {
-			return 0, nil, err
+		var parts []string
+		var queryArgs []any
+		for _, t := range r.tables {
+			parts = append(parts, `SELECT `+r.columns(t)+` FROM "`+t+`" WHERE `+where)
+			queryArgs = append(queryArgs, args...)
 		}
-		filtered := []Message{}
-		for _, m := range msgs {
-			if mentionsMatch(m, q) {
-				filtered = append(filtered, m)
-			}
-		}
-		total := len(filtered)
-		offset := max(0, q.Offset)
-		if offset >= total {
-			return total, []Message{}, nil
-		}
-		end := total
-		if q.Limit > 0 && q.Limit < total-offset {
-			end = offset + q.Limit
-		}
-		return total, filtered[offset:end], nil
+		sqlText := `SELECT * FROM (` + strings.Join(parts, " UNION ALL ") + `) ORDER BY createdAt DESC, mid DESC`
+		return r.scanMentionPage(sqlText, queryArgs, q, false)
 	}
 	var parts []string
 	var countArgs []any
@@ -372,19 +350,47 @@ func pageBounds(total, offset, limit int) (int, int) {
 	return start, n
 }
 
-func pageMessages(ordered []Message, q Query) (int, []Message) {
-	total := len(ordered)
-	if total == 0 {
-		return 0, []Message{}
+func (r *Reader) scanMentionPage(sqlText string, args []any, q Query, ascending bool) (int, []Message, error) {
+	rows, err := r.db.Query(sqlText, args...)
+	if err != nil {
+		return 0, nil, err
 	}
-	if q.Limit > 0 || q.Offset > 0 {
-		start, n := pageBounds(total, q.Offset, q.Limit)
-		if n == 0 {
-			return total, []Message{}
+	offset := max(0, q.Offset)
+	total := 0
+	hits := []Message{}
+	for rows.Next() {
+		m, err := r.scanMessage(rows, false)
+		if err != nil {
+			rows.Close()
+			return 0, nil, err
 		}
-		return total, ordered[start : start+n]
+		if !mentionsMatch(m, q) {
+			continue
+		}
+		idx := total
+		total++
+		if idx < offset {
+			continue
+		}
+		if q.Limit > 0 && len(hits) >= q.Limit {
+			continue
+		}
+		hits = append(hits, m)
 	}
-	return total, ordered
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, nil, err
+	}
+	rows.Close()
+	if ascending {
+		for i, j := 0, len(hits)-1; i < j; i, j = i+1, j-1 {
+			hits[i], hits[j] = hits[j], hits[i]
+		}
+	}
+	for i := range hits {
+		r.attachImage(&hits[i])
+	}
+	return total, hits, nil
 }
 
 func parseSearchTerms(query string) []string {
@@ -623,11 +629,11 @@ func (r *Reader) AwaitingReplies() ([]Awaiting, error) {
 		}
 		switch c.Type {
 		case "single":
-			m, err := r.newestMessage(table, c.CID)
+			m, err := r.newestVisible(table, c.CID)
 			if err != nil {
 				return nil, err
 			}
-			if m == nil || m.IsMine || m.IsSystem {
+			if m == nil || m.IsMine {
 				continue
 			}
 			out = append(out, awaitingOf(c, m, "单聊未回复"))
@@ -664,21 +670,24 @@ func awaitingOf(c *Conversation, m *Message, reason string) Awaiting {
 	}
 }
 
-func (r *Reader) newestMessage(table, cid string) (*Message, error) {
+func (r *Reader) newestVisible(table, cid string) (*Message, error) {
 	rows, err := r.db.Query(`SELECT `+r.columns(table)+` FROM "`+table+`" WHERE cid = ? AND recallStatus = 0
-		ORDER BY createdAt DESC, mid DESC LIMIT 1`, cid)
+		ORDER BY createdAt DESC, mid DESC`, cid)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	if !rows.Next() {
-		return nil, rows.Err()
+	for rows.Next() {
+		m, err := r.scanMessage(rows, false)
+		if err != nil {
+			return nil, err
+		}
+		if m.IsSystem {
+			continue
+		}
+		return &m, nil
 	}
-	m, err := r.scanMessage(rows, false)
-	if err != nil {
-		return nil, err
-	}
-	return &m, nil
+	return nil, rows.Err()
 }
 
 func (r *Reader) newestMention(table, cid string) (*Message, error) {
@@ -695,7 +704,7 @@ func (r *Reader) newestMention(table, cid string) (*Message, error) {
 		if err != nil {
 			return nil, err
 		}
-		if m.IsMine || m.IsSystem || m.MentionsAll {
+		if m.IsMine || m.IsSystem || !m.MentionsMe || m.MentionsAll {
 			continue
 		}
 		return &m, nil
@@ -706,7 +715,7 @@ func (r *Reader) newestMention(table, cid string) (*Message, error) {
 func (r *Reader) latestMine(table, cid string) (int64, int64) {
 	var created, mid any
 	err := r.db.QueryRow(`SELECT createdAt, mid FROM "`+table+`" WHERE cid = ? AND senderId = ? AND recallStatus = 0
-		ORDER BY createdAt DESC, mid DESC LIMIT 1`, cid, r.myUID).Scan(&created, &mid)
+		AND NOT (`+systemMsgCond+`) ORDER BY createdAt DESC, mid DESC LIMIT 1`, cid, r.myUID).Scan(&created, &mid)
 	if err != nil {
 		return 0, 0
 	}
