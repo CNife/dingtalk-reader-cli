@@ -30,3 +30,31 @@ jobs:
       - name: Test
         run: |
           go test ./...
+
+  architecture:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install AEL
+        run: npm install --global @0xff-ai/ael@0.2.0
+
+      - name: Check architecture
+        if: github.event_name != 'pull_request'
+        run: ael --no-daemon check --strict
+
+      - name: Check and diff architecture
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git fetch origin "$BASE_REF"
+          TARGET="$(git merge-base "origin/$BASE_REF" HEAD)"
+          ael --no-daemon check --yes --strict --base "$TARGET"
+          ael --no-daemon diff --base "$TARGET" HEAD >> "$GITHUB_STEP_SUMMARY"
