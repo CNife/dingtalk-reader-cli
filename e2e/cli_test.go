@@ -202,12 +202,6 @@ func buildPlain(t *testing.T, path string, withWAL bool, myUID string) ([]byte, 
 		now-4000, `{"text":""}`,
 		`[{"type":501,"url":"https://example.com/attach","size":2048,"extension":{"f_name":"附件.txt","f_size":2048,"path":"`+pdfPath+`"}}]`,
 		`{"interaction":{"emotionCount":1,"sampleEmotions":[{"name":"赞","count":1}]}}`)
-	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (17, 'g1', 77777777, ?, 1201, ?, 0, '', '', 0, '')`,
-		now-3000,
-		`{"attachments":[{"type":1201,"extension":{"markdown":"## 待办\n处理审批","single_url":"https://example.com/single"}}]}`)
-	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (18, 'g1', 77777777, ?, 1201, ?, 0, '', '', 0, '')`,
-		now-2000,
-		`{"attachments":[{"type":1201,"extension":{"markdown":"按钮操作","btn_json":"{\"action_url\":\"https://example.com/button\"}"}}]}`)
 	execSQL(t, db, "PRAGMA wal_checkpoint(FULL)")
 	latest := now
 	if withWAL {
@@ -301,6 +295,75 @@ func createV3(t *testing.T, home string) string {
 		mustWrite(t, filepath.Join(acct, "DBFiles", "dingtalk.db-wal"), encryptWAL(key, rawWAL))
 	}
 	cfg := base64.StdEncoding.EncodeToString([]byte(`{"salt":"` + salt + `"}`))
+	mustWrite(t, filepath.Join(acct, "user_config"), []byte(cfg))
+	mustWrite(t, filepath.Join(base, "log", "cef_debug.log"),
+		[]byte("2026-12-07 10:00:00 INFO real_uid="+uid+" noise=1\n"))
+	return acct
+}
+
+func createLinksV3(t *testing.T, home string) string {
+	t.Helper()
+	uid := testUID
+	base := filepath.Join(home, ".config", "DingTalk")
+	acct := filepath.Join(base, "8126bcaa211aed172677_v3")
+	plain := filepath.Join(t.TempDir(), "plain.db")
+	db, err := sqlitex.Open(plain, "mode=rwc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	execSQL(t, db, "PRAGMA page_size=4096")
+	execSQL(t, db, "PRAGMA journal_mode=WAL")
+	for _, q := range []string{
+		`CREATE TABLE tbconversation (cid TEXT, type INTEGER, title TEXT, memberCount INTEGER, createAt INTEGER,
+			lastModify INTEGER, unreadCount INTEGER, top INTEGER, ownerId INTEGER, isNotification INTEGER,
+			extension TEXT, status INTEGER)`,
+		`CREATE TABLE tbuser_profile_v2 (uid INTEGER, nick TEXT, realName TEXT, userType INTEGER)`,
+		`CREATE TABLE tbuser_group_nick (cid TEXT, uid INTEGER, groupNick TEXT)`,
+		`CREATE TABLE tbmsg_000 (mid INTEGER, cid TEXT, senderId INTEGER, createdAt INTEGER, contentType INTEGER,
+			content TEXT, recallStatus INTEGER, atIds TEXT, attachments TEXT, creatorType INTEGER, extension TEXT)`,
+		`CREATE TABLE tbmsg_001 (mid INTEGER, cid TEXT, senderId INTEGER, createdAt INTEGER, contentType INTEGER,
+			content TEXT, recallStatus INTEGER, atIds TEXT, attachments TEXT, creatorType INTEGER, extension TEXT)`,
+		`CREATE TABLE im_image_info (primary_key INTEGER, cid TEXT, mid INTEGER, url TEXT, local_path TEXT, image_type INTEGER)`,
+	} {
+		execSQL(t, db, q)
+	}
+	now := time.Now().UnixMilli()
+	execSQL(t, db, `INSERT INTO tbuser_profile_v2 VALUES (?, ?, ?, ?)`, uid, "我", "我本人", 0)
+	execSQL(t, db, `INSERT INTO tbuser_profile_v2 VALUES (?, ?, ?, ?)`, testPeer, "张三", "张三", 0)
+	execSQL(t, db, `INSERT INTO tbconversation VALUES (?, 2, ?, 2, ?, ?, 0, 1, 0, 0, '', 1)`,
+		"g1", "项目群", now-100000, now-1000)
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (1, 'g1', 77777777, ?, 2900, ?, 0, '', '', 0, ?)`,
+		now-4000,
+		`{"attachments":[{"type":2900,"extension":{"LastMessageI18n":{"zh_CN":"互动卡片"}}}]}`,
+		`{"biz_custom_title":"投票卡片","biz_custom_desc":"请投票","biz_custom_action_url":"https://example.com/poll"}`)
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (2, 'g1', 77777777, ?, 2950, ?, 0, '', '', 0, ?)`,
+		now-3000,
+		`{"attachments":[{"type":2950,"extension":{"LastMessageI18n":{"zh_CN":"卡片消息"}}}]}`,
+		`{"biz_custom_title":"周报卡片","biz_custom_desc":"本周进度","biz_custom_action_url":"https://example.com/card"}`)
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (3, 'g1', 77777777, ?, 1201, ?, 0, '', '', 0, '')`,
+		now-2000,
+		`{"attachments":[{"type":1201,"extension":{"markdown":"## 待办\n处理审批","single_url":"https://example.com/single"}}]}`)
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (4, 'g1', 77777777, ?, 1201, ?, 0, '', '', 0, '')`,
+		now-1000,
+		`{"attachments":[{"type":1201,"extension":{"markdown":"按钮操作","btn_json":"{\"action_url\":\"https://example.com/button\"}"}}]}`)
+	execSQL(t, db, "PRAGMA wal_checkpoint(FULL)")
+	rawDB, err := os.ReadFile(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rawWAL []byte
+	if b, err := os.ReadFile(plain + "-wal"); err == nil {
+		rawWAL = b
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	key := []byte(testV3Key)
+	mustWrite(t, filepath.Join(acct, "DBFiles", "dingtalk.db"), encryptPages(key, rawDB))
+	if len(rawWAL) > 32 {
+		mustWrite(t, filepath.Join(acct, "DBFiles", "dingtalk.db-wal"), encryptWAL(key, rawWAL))
+	}
+	cfg := base64.StdEncoding.EncodeToString([]byte(`{"salt":"` + testSalt + `"}`))
 	mustWrite(t, filepath.Join(acct, "user_config"), []byte(cfg))
 	mustWrite(t, filepath.Join(base, "log", "cef_debug.log"),
 		[]byte("2026-12-07 10:00:00 INFO real_uid="+uid+" noise=1\n"))
@@ -559,7 +622,7 @@ func TestCLIReadsV3(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("group messages exit=%d", code)
 	}
-	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil || msgs.Total != 15 {
+	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil || msgs.Total != 13 {
 		t.Fatalf("group messages = %s (%v)", stdout, err)
 	}
 	if msgs.Messages[len(msgs.Messages)-1].Text != "WAL 中的新消息" {
@@ -570,7 +633,7 @@ func TestCLIReadsV3(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("group text messages exit=%d stderr=%s", code, stderr)
 	}
-	for _, want := range []string{"[图片(原图): ", "original.png]", "[图片(缩略图): ", "thumb.png]", "[图片(未缓存)]", "[文件: 报告.pdf (4KB) ", "/报告.pdf]", "[引用 张三: 群消息正文]", "【小程序卡片】周报卡片", "[链接: https://example.com/card]", "[链接: https://example.com/single]", "[链接: https://example.com/button]", "[回应: OK×1]", "图集 [图片(原图): ", "[引用 张三: [图片]]", "还有 [图片(原图): ", "前后 [图片(原图): ", "original.png] 中间 [图片(原图): ", "second.png]", "[回应: 赞×1] [文件: 附件.txt (2KB) "} {
+	for _, want := range []string{"[图片(原图): ", "original.png]", "[图片(缩略图): ", "thumb.png]", "[图片(未缓存)]", "[文件: 报告.pdf (4KB) ", "/报告.pdf]", "[引用 张三: 群消息正文]", "【小程序卡片】周报卡片", "[回应: OK×1]", "图集 [图片(原图): ", "[引用 张三: [图片]]", "还有 [图片(原图): ", "前后 [图片(原图): ", "original.png] 中间 [图片(原图): ", "second.png]", "[回应: 赞×1] [文件: 附件.txt (2KB) "} {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("group text messages missing %q: %s", want, stdout)
 		}
@@ -641,7 +704,7 @@ func TestCLIReadsV3(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("unlimited offset messages exit=%d", code)
 	}
-	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil || msgs.Total != 15 || len(msgs.Messages) != 14 || msgs.Messages[0].Text != "群消息正文" {
+	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil || msgs.Total != 13 || len(msgs.Messages) != 12 || msgs.Messages[0].Text != "群消息正文" {
 		t.Fatalf("unlimited offset messages = %s (%v)", stdout, err)
 	}
 
@@ -805,7 +868,7 @@ func TestCLIWALChecksum(t *testing.T) {
 			Text string `json:"text"`
 		} `json:"messages"`
 	}
-	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil || msgs.Total != 14 {
+	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil || msgs.Total != 12 {
 		t.Fatalf("messages = %s (%v)", stdout, err)
 	}
 	for _, m := range msgs.Messages {
@@ -1764,6 +1827,51 @@ func TestCLIHelpAndValidation(t *testing.T) {
 	}
 	if _, err := os.Stat(fresh); !os.IsNotExist(err) {
 		t.Fatalf("status created data dir: %v", err)
+	}
+}
+
+func TestCLITextCardAndActionLinks(t *testing.T) {
+	home := t.TempDir()
+	createLinksV3(t, home)
+	dataDir := filepath.Join(t.TempDir(), "data")
+	if _, stderr, code := runCLI(t, home, "sync", "--data", dataDir); code != 0 {
+		t.Fatalf("sync exit=%d stderr=%s", code, stderr)
+	}
+	stdout, stderr, code := runCLI(t, home, "messages", "g1", "--data", dataDir, "--format", "text")
+	if code != 0 {
+		t.Fatalf("text messages exit=%d stderr=%s", code, stderr)
+	}
+	for _, want := range []string{
+		"【互动卡片】投票卡片",
+		"[链接: https://example.com/poll]",
+		"【小程序卡片】周报卡片",
+		"[链接: https://example.com/card]",
+		"待办",
+		"处理审批",
+		"[链接: https://example.com/single]",
+		"按钮操作",
+		"[链接: https://example.com/button]",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("text messages missing %q: %s", want, stdout)
+		}
+	}
+	stdout, stderr, code = runCLI(t, home, "messages", "g1", "--data", dataDir)
+	if code != 0 {
+		t.Fatalf("json messages exit=%d stderr=%s", code, stderr)
+	}
+	var msgs struct {
+		Messages []struct {
+			Text string `json:"text"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range msgs.Messages {
+		if strings.Contains(m.Text, "[链接:") || strings.Contains(m.Text, "https://example.com/") {
+			t.Fatalf("json text unexpectedly contains link: %q", m.Text)
+		}
 	}
 }
 
