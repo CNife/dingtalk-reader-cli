@@ -1304,7 +1304,7 @@ func displayText(m reader.Message) string {
 	if m.Card != nil && m.Card.URL != "" {
 		links = append(links, m.Card.URL)
 	}
-	if action := m.ActionURL(); action != "" && (len(links) == 0 || links[0] != action) {
+	if action := m.ActionURL(); action != "" {
 		links = append(links, action)
 	}
 	for _, link := range links {
