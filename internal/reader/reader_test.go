@@ -461,8 +461,7 @@ func TestMessageTypes(t *testing.T) {
 	if interactive.Card == nil || interactive.Card.Kind != "小程序卡片" || interactive.Card.Title != "周报卡片" || interactive.Card.Body != "本周进度" {
 		t.Fatalf("interactive card = %+v", interactive.Card)
 	}
-	wantInteractive := "【小程序卡片】周报卡片\n本周进度\n[链接: https://example.com/card]"
-	if interactive.Card.URL != "https://example.com/card" || interactive.Text != wantInteractive {
+	if interactive.Card.URL != "https://example.com/card" || interactive.Text != "【小程序卡片】周报卡片\n本周进度" {
 		t.Fatalf("interactive card text = %q url=%q", interactive.Text, interactive.Card.URL)
 	}
 
@@ -644,17 +643,20 @@ func TestInteractiveActionLinks(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			text, card := contentText(1201, tc.content, map[string]any{}, "")
+			if card != nil {
+				t.Fatalf("card=%+v want nil", card)
+			}
 			if tc.wantURL == "" {
-				if card != nil || text != "纯正文" {
-					t.Fatalf("card=%+v text=%q", card, text)
+				if text != "纯正文" {
+					t.Fatalf("text=%q", text)
 				}
 				return
 			}
-			if card == nil || card.URL != tc.wantURL {
-				t.Fatalf("card=%+v want url=%q", card, tc.wantURL)
+			if got := interactiveActionURL(tc.content); got != tc.wantURL {
+				t.Fatalf("url=%q want %q", got, tc.wantURL)
 			}
-			if !strings.Contains(text, tc.wantURL) {
-				t.Fatalf("text=%q missing url=%q", text, tc.wantURL)
+			if strings.Contains(text, tc.wantURL) {
+				t.Fatalf("text=%q should not contain url=%q", text, tc.wantURL)
 			}
 		})
 	}

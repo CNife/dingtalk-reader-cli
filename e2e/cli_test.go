@@ -565,11 +565,6 @@ func TestCLIReadsV3(t *testing.T) {
 	if msgs.Messages[len(msgs.Messages)-1].Text != "WAL 中的新消息" {
 		t.Fatalf("WAL message missing: %s", stdout)
 	}
-	if !strings.Contains(stdout, "https://example.com/card") ||
-		!strings.Contains(stdout, "https://example.com/single") ||
-		!strings.Contains(stdout, "https://example.com/button") {
-		t.Fatalf("json messages missing card urls: %s", stdout)
-	}
 
 	stdout, stderr, code = runCLI(t, home, "messages", "g1", "--data", dataDir, "--format", "text")
 	if code != 0 {

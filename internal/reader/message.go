@@ -135,12 +135,6 @@ func (c *WorkCard) Text() string {
 	for _, f := range c.Fields {
 		b.WriteString("\n" + f.Name + " " + f.Value)
 	}
-	if c.URL != "" {
-		if b.Len() > 0 {
-			b.WriteString("\n")
-		}
-		b.WriteString("[链接: " + c.URL + "]")
-	}
 	return b.String()
 }
 
@@ -176,6 +170,7 @@ type Message struct {
 	quoteTable  string
 	quoteCid    string
 	quoteMid    int64
+	actionURL   string
 }
 
 const msgCols = `mid, cid, senderId, createdAt, contentType, content, recallStatus, atIds, attachments, creatorType, extension`
@@ -238,12 +233,17 @@ func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, 
 		}
 	}
 
+	actionURL := ""
+	if ct == 1201 {
+		actionURL = interactiveActionURL(content)
+	}
 	m := Message{
 		ID: mid, CID: cid, SenderID: sender, ContentType: ct,
 		Text: cleanText(text), CreatedAt: created, CreatedAtStr: formatMS(created),
 		RecallStatus: recall, AtIDs: map[string]string{}, Card: card,
 		Quote: quote, Reactions: reactions, ownText: cleanText(ownText),
 		Media: parseMedia(ct, content, attRaw), Contact: parseContact(ct, content), Ding: parseDing(ct, content),
+		actionURL: actionURL,
 	}
 	m.ContentTypeName = typeName(ct, content, rowExt, attRaw)
 	if ct == CTWorkCard && card == nil {
@@ -288,6 +288,10 @@ func (m Message) OwnText() string {
 	return m.ownText
 }
 
+func (m Message) ActionURL() string {
+	return m.actionURL
+}
+
 func (r *Reader) attachImage(m *Message) {
 	if m.ContentType == CTImage || strings.Contains(m.ownText, "[图片]") {
 		m.ImageInfo = r.imageInfo(m.CID, m.ID, map[string]any{"blurredPath": m.blurredPath})
@@ -323,14 +327,7 @@ func contentText(ct int64, content, rowExt map[string]any, attRaw string) (strin
 		}
 		return sqlitex.Str(content["text"]), nil
 	case CTRichText, 1201, 1202:
-		text := richText(content)
-		if ct == 1201 {
-			if url := interactiveActionURL(content); url != "" {
-				card := &WorkCard{Title: text, URL: url}
-				return card.Text(), card
-			}
-		}
-		return text, nil
+		return richText(content), nil
 	case CTQuote:
 		return quotePayloadText(content), nil
 	case CTInteractiveCard, CTMiniAppCard:
