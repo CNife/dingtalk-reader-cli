@@ -209,127 +209,189 @@ func (r *Reader) messageConds(cid string, from, to int64, hasFrom, hasTo bool, q
 	return strings.Join(conds, " AND "), args
 }
 
-func (r *Reader) selectMessages(tables []string, where string, order string, limit, offset int, args []any) ([]Message, error) {
-	var parts []string
-	var queryArgs []any
-	for _, t := range tables {
-		parts = append(parts, `SELECT `+r.columns(t)+` FROM "`+t+`" WHERE `+where)
-		queryArgs = append(queryArgs, args...)
-	}
-	union := strings.Join(parts, " UNION ALL ")
-	sqlText := `SELECT * FROM (` + union + `) ORDER BY ` + order
-	if limit > 0 || offset > 0 {
-		sqlText += ` LIMIT ? OFFSET ?`
-		queryArgs = append(queryArgs, limit, offset)
-	}
-	rows, err := r.db.Query(sqlText, queryArgs...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return r.scanMessages(rows, true, true)
+type messageSet struct {
+	r      *Reader
+	tables []string
+	where  string
+	args   []any
 }
 
-func (r *Reader) Messages(cid string, q Query) (int, []Message, error) {
+func (r *Reader) newMessageSet(cid string, q Query) (*messageSet, error) {
 	if err := validateQuery(q); err != nil {
-		return 0, nil, fmt.Errorf("%w：%v", ErrInvalidQuery, err)
+		return nil, fmt.Errorf("%w：%v", ErrInvalidQuery, err)
 	}
 	from, to, hasFrom, hasTo, err := parseRange(q)
 	if err != nil {
-		return 0, nil, fmt.Errorf("%w：%v", ErrInvalidQuery, err)
+		return nil, fmt.Errorf("%w：%v", ErrInvalidQuery, err)
 	}
 	var senders []int64
 	if q.Sender != "" {
 		senders = r.ResolveSenders(q.Sender)
 		if len(senders) == 0 {
-			return 0, []Message{}, nil
+			return &messageSet{r: r}, nil
 		}
 	}
+	tables := r.tables
 	if cid != "" {
-		table := r.cidTable[cid]
-		if table == "" {
-			return 0, []Message{}, nil
-		}
 		if q.NoBots {
 			if c := r.convByID[cid]; c != nil && c.IsBot {
-				return 0, []Message{}, nil
+				return &messageSet{r: r}, nil
 			}
 		}
-		where, args := r.messageConds(cid, from, to, hasFrom, hasTo, q, senders)
-		if q.MentionsMe || q.MentionsAll {
-			sqlText := `SELECT ` + r.columns(table) + ` FROM "` + table + `" WHERE ` + where + ` ORDER BY createdAt DESC, mid DESC`
-			return r.scanMentionPage(sqlText, args, q, true)
+		t := r.cidTable[cid]
+		if t == "" {
+			return &messageSet{r: r}, nil
 		}
-		var total int
-		if err := r.db.QueryRow(`SELECT COUNT(*) FROM "`+table+`" WHERE `+where, args...).Scan(&total); err != nil {
-			return 0, nil, err
-		}
-		if total == 0 {
-			return 0, []Message{}, nil
-		}
-		query := `SELECT ` + r.columns(table) + ` FROM "` + table + `" WHERE ` + where + ` ORDER BY createdAt ASC, mid ASC`
-		queryArgs := append([]any{}, args...)
-		if q.Limit > 0 || q.Offset > 0 {
-			start, n := pageBounds(total, q.Offset, q.Limit)
-			if n == 0 {
-				return total, []Message{}, nil
-			}
-			query += ` LIMIT ? OFFSET ?`
-			queryArgs = append(queryArgs, n, start)
-		}
-		rows, err := r.db.Query(query, queryArgs...)
-		if err != nil {
-			return 0, nil, err
-		}
-		defer rows.Close()
-		msgs, err := r.scanMessages(rows, true, true)
-		if msgs == nil {
-			msgs = []Message{}
-		}
-		return total, msgs, err
+		tables = []string{t}
 	}
+	if len(tables) == 0 {
+		return &messageSet{r: r}, nil
+	}
+	where, args := r.messageConds(cid, from, to, hasFrom, hasTo, q, senders)
+	return &messageSet{r: r, tables: tables, where: where, args: args}, nil
+}
 
-	if len(r.tables) == 0 {
-		return 0, []Message{}, nil
+func (s *messageSet) union() (string, []any) {
+	parts := make([]string, 0, len(s.tables))
+	args := make([]any, 0, len(s.tables)*len(s.args))
+	for _, t := range s.tables {
+		parts = append(parts, `SELECT `+s.r.columns(t)+` FROM "`+t+`" WHERE `+s.where)
+		args = append(args, s.args...)
 	}
-	where, args := r.messageConds("", from, to, hasFrom, hasTo, q, senders)
-	if q.MentionsMe || q.MentionsAll {
-		var parts []string
-		var queryArgs []any
-		for _, t := range r.tables {
-			parts = append(parts, `SELECT `+r.columns(t)+` FROM "`+t+`" WHERE `+where)
-			queryArgs = append(queryArgs, args...)
-		}
-		sqlText := `SELECT * FROM (` + strings.Join(parts, " UNION ALL ") + `) ORDER BY createdAt DESC, mid DESC`
-		return r.scanMentionPage(sqlText, queryArgs, q, false)
+	return strings.Join(parts, " UNION ALL "), args
+}
+
+func (s *messageSet) selectSQL(order string) (string, []any) {
+	if len(s.tables) == 1 {
+		return `SELECT ` + s.r.columns(s.tables[0]) + ` FROM "` + s.tables[0] + `" WHERE ` + s.where + ` ORDER BY ` + order, append([]any{}, s.args...)
 	}
-	var parts []string
-	var countArgs []any
-	for _, t := range r.tables {
-		parts = append(parts, `SELECT `+r.columns(t)+` FROM "`+t+`" WHERE `+where)
-		countArgs = append(countArgs, args...)
-	}
-	union := strings.Join(parts, " UNION ALL ")
+	union, args := s.union()
+	return `SELECT * FROM (` + union + `) ORDER BY ` + order, args
+}
+
+func (s *messageSet) count() (int, error) {
 	var total int
-	if err := r.db.QueryRow(`SELECT COUNT(*) FROM (`+union+`)`, countArgs...).Scan(&total); err != nil {
+	if len(s.tables) == 1 {
+		err := s.r.db.QueryRow(`SELECT COUNT(*) FROM "`+s.tables[0]+`" WHERE `+s.where, s.args...).Scan(&total)
+		return total, err
+	}
+	union, args := s.union()
+	err := s.r.db.QueryRow(`SELECT COUNT(*) FROM (`+union+`)`, args...).Scan(&total)
+	return total, err
+}
+
+func (s *messageSet) page(cid string, q Query) (int, []Message, error) {
+	total, err := s.count()
+	if err != nil {
 		return 0, nil, err
 	}
 	if total == 0 {
 		return 0, []Message{}, nil
 	}
-	offset := max(0, q.Offset)
-	if offset >= total {
-		return total, []Message{}, nil
+	order := "createdAt DESC, mid DESC"
+	limit, offset := q.Limit, max(0, q.Offset)
+	if cid != "" {
+		order = "createdAt ASC, mid ASC"
+		start, n := pageBounds(total, q.Offset, q.Limit)
+		if n == 0 {
+			return total, []Message{}, nil
+		}
+		limit, offset = n, start
+	} else {
+		if offset >= total {
+			return total, []Message{}, nil
+		}
+		if limit <= 0 || limit > total-offset {
+			limit = total - offset
+		}
 	}
-	limit := q.Limit
-	if limit <= 0 || limit > total-offset {
-		limit = total - offset
+	sqlText, args := s.selectSQL(order)
+	sqlText += ` LIMIT ? OFFSET ?`
+	args = append(args, limit, offset)
+	rows, err := s.r.db.Query(sqlText, args...)
+	if err != nil {
+		return 0, nil, err
 	}
-	msgs, err := r.selectMessages(r.tables, where, "createdAt DESC, mid DESC", limit, offset, args)
+	defer rows.Close()
+	msgs, err := s.r.scanMessages(rows, true, true)
 	if msgs == nil {
 		msgs = []Message{}
 	}
 	return total, msgs, err
+}
+
+type pageOpts struct {
+	ascending    bool
+	scanQuote    bool
+	resolveQuote bool
+	attachImages bool
+}
+
+func (s *messageSet) filteredPage(match func(Message) bool, opts pageOpts, offset, limit int) (int, []Message, error) {
+	if len(s.tables) == 0 {
+		return 0, []Message{}, nil
+	}
+	sqlText, args := s.selectSQL("createdAt DESC, mid DESC")
+	rows, err := s.r.db.Query(sqlText, args...)
+	if err != nil {
+		return 0, nil, err
+	}
+	total := 0
+	hits := []Message{}
+	for rows.Next() {
+		m, err := s.r.scanMessage(rows, opts.scanQuote, false)
+		if err != nil {
+			rows.Close()
+			return 0, nil, err
+		}
+		if !match(m) {
+			continue
+		}
+		idx := total
+		total++
+		if idx < offset {
+			continue
+		}
+		if limit > 0 && len(hits) >= limit {
+			continue
+		}
+		hits = append(hits, m)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, nil, err
+	}
+	rows.Close()
+	if opts.ascending {
+		for i, j := 0, len(hits)-1; i < j; i, j = i+1, j-1 {
+			hits[i], hits[j] = hits[j], hits[i]
+		}
+	}
+	for i := range hits {
+		if opts.resolveQuote {
+			s.r.resolveMessageQuote(&hits[i])
+		}
+		if opts.attachImages {
+			s.r.attachImage(&hits[i])
+		}
+	}
+	return total, hits, nil
+}
+
+func (r *Reader) Messages(cid string, q Query) (int, []Message, error) {
+	set, err := r.newMessageSet(cid, q)
+	if err != nil {
+		return 0, nil, err
+	}
+	if q.MentionsMe || q.MentionsAll {
+		return set.filteredPage(func(m Message) bool {
+			return mentionsMatch(m, q)
+		}, pageOpts{ascending: cid != "", resolveQuote: true, attachImages: true}, max(0, q.Offset), q.Limit)
+	}
+	if len(set.tables) == 0 {
+		return 0, []Message{}, nil
+	}
+	return set.page(cid, q)
 }
 
 func pageBounds(total, offset, limit int) (int, int) {
@@ -348,50 +410,6 @@ func pageBounds(total, offset, limit int) (int, int) {
 		start = 0
 	}
 	return start, n
-}
-
-func (r *Reader) scanMentionPage(sqlText string, args []any, q Query, ascending bool) (int, []Message, error) {
-	rows, err := r.db.Query(sqlText, args...)
-	if err != nil {
-		return 0, nil, err
-	}
-	offset := max(0, q.Offset)
-	total := 0
-	hits := []Message{}
-	for rows.Next() {
-		m, err := r.scanMessage(rows, false, false)
-		if err != nil {
-			rows.Close()
-			return 0, nil, err
-		}
-		if !mentionsMatch(m, q) {
-			continue
-		}
-		idx := total
-		total++
-		if idx < offset {
-			continue
-		}
-		if q.Limit > 0 && len(hits) >= q.Limit {
-			continue
-		}
-		hits = append(hits, m)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return 0, nil, err
-	}
-	rows.Close()
-	if ascending {
-		for i, j := 0, len(hits)-1; i < j; i, j = i+1, j-1 {
-			hits[i], hits[j] = hits[j], hits[i]
-		}
-	}
-	for i := range hits {
-		r.resolveMessageQuote(&hits[i])
-		r.attachImage(&hits[i])
-	}
-	return total, hits, nil
 }
 
 func parseSearchTerms(query string) []string {
@@ -452,91 +470,25 @@ func (r *Reader) SearchTerms(terms []string, q Query) (int, []Message, error) {
 	if len(cleaned) == 0 {
 		return 0, nil, errors.New("搜索词不能为空")
 	}
-	if err := validateQuery(q); err != nil {
-		return 0, nil, fmt.Errorf("%w：%v", ErrInvalidQuery, err)
-	}
-	from, to, hasFrom, hasTo, err := parseRange(q)
-	if err != nil {
-		return 0, nil, fmt.Errorf("%w：%v", ErrInvalidQuery, err)
-	}
-	var senders []int64
-	if q.Sender != "" {
-		senders = r.ResolveSenders(q.Sender)
-		if len(senders) == 0 {
-			return 0, []Message{}, nil
-		}
-	}
-	tables := r.tables
-	if q.CID != "" {
-		if q.NoBots {
-			if c := r.convByID[q.CID]; c != nil && c.IsBot {
-				return 0, []Message{}, nil
-			}
-		}
-		t := r.cidTable[q.CID]
-		if t == "" {
-			return 0, []Message{}, nil
-		}
-		tables = []string{t}
-	}
-	if len(tables) == 0 {
-		return 0, []Message{}, nil
-	}
-	where, args := r.messageConds(q.CID, from, to, hasFrom, hasTo, q, senders)
-	var parts []string
-	var queryArgs []any
-	for _, t := range tables {
-		parts = append(parts, `SELECT `+r.columns(t)+` FROM "`+t+`" WHERE `+where)
-		queryArgs = append(queryArgs, args...)
-	}
-	sqlText := `SELECT * FROM (` + strings.Join(parts, " UNION ALL ") + `) ORDER BY createdAt DESC, mid DESC`
-	rows, err := r.db.Query(sqlText, queryArgs...)
+	set, err := r.newMessageSet(q.CID, q)
 	if err != nil {
 		return 0, nil, err
 	}
-	defer rows.Close()
-
-	offset := max(0, q.Offset)
-	hits := []Message{}
-	total := 0
-	for rows.Next() {
-		m, err := r.scanMessage(rows, true, false)
-		if err != nil {
-			return 0, nil, err
-		}
+	if len(set.tables) == 0 {
+		return 0, []Message{}, nil
+	}
+	return set.filteredPage(func(m Message) bool {
 		if q.Type != "" {
 			c := r.convByID[m.CID]
 			if c == nil || c.Type != q.Type {
-				continue
+				return false
 			}
 		}
 		if !mentionsMatch(m, q) {
-			continue
+			return false
 		}
-		if !matchSearchText(m.searchText, cleaned) {
-			continue
-		}
-		idx := total
-		total++
-		if idx < offset {
-			continue
-		}
-		if q.Limit > 0 && len(hits) >= q.Limit {
-			continue
-		}
-		hits = append(hits, m)
-	}
-	if err := rows.Err(); err != nil {
-		return 0, nil, err
-	}
-	if len(hits) == 0 {
-		return total, []Message{}, nil
-	}
-	rows.Close()
-	for i := range hits {
-		r.attachImage(&hits[i])
-	}
-	return total, hits, nil
+		return matchSearchText(m.searchText, cleaned)
+	}, pageOpts{scanQuote: true, attachImages: true}, max(0, q.Offset), q.Limit)
 }
 
 func (r *Reader) Around(cid string, mid int64, context int, noBots bool) (int, []Message, error) {

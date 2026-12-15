@@ -1743,3 +1743,60 @@ func TestSearchAndAwaitingRetainQuoteCache(t *testing.T) {
 		t.Fatalf("awaiting lost quote cache: lookups=%d cache=%d", awaiting.quoteLookups, len(awaiting.quoteCache))
 	}
 }
+
+func TestSameTimestampOrdersByMidAcrossPages(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "snapshot.db")
+	db, err := sqlitex.Open(path, "mode=rwc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`CREATE TABLE tbconversation (cid TEXT, type INTEGER, title TEXT, memberCount INTEGER, createAt INTEGER,
+			lastModify INTEGER, unreadCount INTEGER, top INTEGER, ownerId INTEGER, isNotification INTEGER,
+			extension TEXT, status INTEGER)`,
+		`CREATE TABLE tbmsg_000 (mid INTEGER, cid TEXT, senderId INTEGER, createdAt INTEGER, contentType INTEGER,
+			content TEXT, recallStatus INTEGER, atIds TEXT, attachments TEXT, creatorType INTEGER, extension TEXT)`,
+		`INSERT INTO tbconversation VALUES ('c1', 1, '单聊', 2, 0, 5000, 0, 0, 0, 0, '', 1)`,
+		`INSERT INTO tbconversation VALUES ('c2', 2, '群聊', 2, 0, 5000, 0, 0, 0, 0, '', 1)`,
+	} {
+		insert(t, db, q)
+	}
+	at := `{"42424242":"我"}`
+	for _, m := range []struct {
+		mid          int
+		cid          string
+		content, ats string
+	}{
+		{1, "c1", `{"text":"一"}`, at},
+		{2, "c1", `{"text":"二"}`, ""},
+		{3, "c1", `{"text":"三"}`, at},
+		{4, "c2", `{"text":"四"}`, ""},
+		{5, "c2", `{"text":"五"}`, ""},
+	} {
+		insert(t, db, `INSERT INTO tbmsg_000 VALUES (?, ?, 1, 5000, 1, ?, 0, ?, '', 0, '')`, m.mid, m.cid, m.content, m.ats)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := openFixture(t, fixture{path: path, myUID: "42424242"})
+
+	if total, msgs, err := r.Messages("c1", Query{Limit: 2}); err != nil || total != 3 || len(msgs) != 2 || msgs[0].ID != 2 || msgs[1].ID != 3 {
+		t.Fatalf("single newest page total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+	if total, msgs, err := r.Messages("c1", Query{Limit: 2, Offset: 2}); err != nil || total != 3 || len(msgs) != 1 || msgs[0].ID != 1 {
+		t.Fatalf("single older page total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+	if total, msgs, err := r.Messages("", Query{Limit: 3}); err != nil || total != 5 || len(msgs) != 3 || msgs[0].ID != 5 || msgs[1].ID != 4 || msgs[2].ID != 3 {
+		t.Fatalf("cross page total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+	if total, msgs, err := r.Messages("c1", Query{MentionsMe: true, Limit: 1}); err != nil || total != 2 || len(msgs) != 1 || msgs[0].ID != 3 {
+		t.Fatalf("single mention newest total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+	if total, msgs, err := r.Messages("c1", Query{MentionsMe: true, Limit: 1, Offset: 1}); err != nil || total != 2 || len(msgs) != 1 || msgs[0].ID != 1 {
+		t.Fatalf("single mention older total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+	if total, msgs, err := r.Messages("", Query{MentionsMe: true, Limit: 1}); err != nil || total != 2 || len(msgs) != 1 || msgs[0].ID != 3 {
+		t.Fatalf("cross mention total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+}
