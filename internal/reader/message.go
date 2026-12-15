@@ -135,6 +135,12 @@ func (c *WorkCard) Text() string {
 	for _, f := range c.Fields {
 		b.WriteString("\n" + f.Name + " " + f.Value)
 	}
+	if c.URL != "" {
+		if b.Len() > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString("[链接: " + c.URL + "]")
+	}
 	return b.String()
 }
 
@@ -317,7 +323,14 @@ func contentText(ct int64, content, rowExt map[string]any, attRaw string) (strin
 		}
 		return sqlitex.Str(content["text"]), nil
 	case CTRichText, 1201, 1202:
-		return richText(content), nil
+		text := richText(content)
+		if ct == 1201 {
+			if url := interactiveActionURL(content); url != "" {
+				card := &WorkCard{Title: text, URL: url}
+				return card.Text(), card
+			}
+		}
+		return text, nil
 	case CTQuote:
 		return quotePayloadText(content), nil
 	case CTInteractiveCard, CTMiniAppCard:
@@ -410,6 +423,14 @@ func richText(content map[string]any) string {
 		return t
 	}
 	return sqlitex.Str(ext["desc"])
+}
+
+func interactiveActionURL(content map[string]any) string {
+	ext := firstAttachmentExt(content)
+	if u := sqlitex.Str(ext["single_url"]); u != "" {
+		return u
+	}
+	return sqlitex.Str(asMap(ext["btn_json"])["action_url"])
 }
 
 func quotePayloadText(content map[string]any) string {

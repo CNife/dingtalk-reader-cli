@@ -461,7 +461,8 @@ func TestMessageTypes(t *testing.T) {
 	if interactive.Card == nil || interactive.Card.Kind != "小程序卡片" || interactive.Card.Title != "周报卡片" || interactive.Card.Body != "本周进度" {
 		t.Fatalf("interactive card = %+v", interactive.Card)
 	}
-	if interactive.Card.URL != "https://example.com/card" || interactive.Text != "【小程序卡片】周报卡片\n本周进度" {
+	wantInteractive := "【小程序卡片】周报卡片\n本周进度\n[链接: https://example.com/card]"
+	if interactive.Card.URL != "https://example.com/card" || interactive.Text != wantInteractive {
 		t.Fatalf("interactive card text = %q url=%q", interactive.Text, interactive.Card.URL)
 	}
 
@@ -584,6 +585,78 @@ func TestMessageTypes(t *testing.T) {
 	}
 	if len(plain[4].Attachments) != 1 || plain[4].Attachments[0].Markdown != "附件说明" || plain[4].Attachments[0].Description != "附件描述" {
 		t.Fatalf("attachment fallback = %+v", plain[4].Attachments)
+	}
+}
+
+func TestInteractiveActionLinks(t *testing.T) {
+	cases := []struct {
+		name    string
+		content map[string]any
+		wantURL string
+	}{
+		{
+			name: "single_url",
+			content: map[string]any{
+				"attachments": []any{map[string]any{
+					"type": 1201,
+					"extension": map[string]any{
+						"markdown":   "## 待办\n处理审批",
+						"single_url": "https://example.com/single",
+					},
+				}},
+			},
+			wantURL: "https://example.com/single",
+		},
+		{
+			name: "btn_json action_url",
+			content: map[string]any{
+				"attachments": []any{map[string]any{
+					"type": 1201,
+					"extension": map[string]any{
+						"markdown": "按钮操作",
+						"btn_json": `{"action_url":"https://example.com/button"}`,
+					},
+				}},
+			},
+			wantURL: "https://example.com/button",
+		},
+		{
+			name: "extension as JSON string",
+			content: map[string]any{
+				"attachments": []any{map[string]any{
+					"type":      1201,
+					"extension": `{"markdown":"字符串扩展","single_url":"https://example.com/nested"}`,
+				}},
+			},
+			wantURL: "https://example.com/nested",
+		},
+		{
+			name: "no action link",
+			content: map[string]any{
+				"attachments": []any{map[string]any{
+					"type":      1201,
+					"extension": map[string]any{"markdown": "纯正文"},
+				}},
+			},
+			wantURL: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			text, card := contentText(1201, tc.content, map[string]any{}, "")
+			if tc.wantURL == "" {
+				if card != nil || text != "纯正文" {
+					t.Fatalf("card=%+v text=%q", card, text)
+				}
+				return
+			}
+			if card == nil || card.URL != tc.wantURL {
+				t.Fatalf("card=%+v want url=%q", card, tc.wantURL)
+			}
+			if !strings.Contains(text, tc.wantURL) {
+				t.Fatalf("text=%q missing url=%q", text, tc.wantURL)
+			}
+		})
 	}
 }
 
