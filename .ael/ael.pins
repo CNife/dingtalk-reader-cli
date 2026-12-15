@@ -1,0 +1,252 @@
+{
+  "entities": {
+    "invariant.exit_code_contract": {
+      "verifier_symbols": {
+        "e2e::cli_test::TestCLIHelpAndValidation": {
+          "file": "e2e/cli_test.go",
+          "signature_hash": "bc9a2f6a795a3777cb5efa982951c3e898ae36a0079c9b522f6de979c3e21fa7",
+          "body_hash": "5869fc009f7100532ef2ceb91cfe5c2a7bc18f3c31ab74d57f69e0a7b590b957"
+        },
+        "e2e::cli_test::TestCLIUsage": {
+          "file": "e2e/cli_test.go",
+          "signature_hash": "c9a7aff3a0f8aff1792cbc10d8bd6e1e167e4446e3337726e6f31e53ee626db7",
+          "body_hash": "bedb4283a47b70188ca29e0bc0ff5bebab7a7d5802a5ea3c46453a9c60adb546"
+        }
+      }
+    },
+    "invariant.failed_snapshot_cleanup": {
+      "verifier_symbols": {
+        "internal::vault::decrypt_test::TestBuildSnapshotBindsWALToMainDBPageSize::mismatch": {
+          "file": "internal/vault/decrypt_test.go",
+          "body_hash": "18569ed7b92a7f27d9afc64a11c27f69117aa79ad5b9fc3c274aa47d623b566a"
+        },
+        "internal::vault::decrypt_test::TestBuildSnapshotRejectsAESAlignedButPageMisalignedDatabase": {
+          "file": "internal/vault/decrypt_test.go",
+          "signature_hash": "d98ac03e7a138dcf32eaa5cf08f695401b04f03e2af8ff712a50a9d014de38ab",
+          "body_hash": "bc8d14b79d683354f94d0b7cc7ea8492b060e646150c2fa28219dfa6a08a9c61"
+        }
+      }
+    },
+    "invariant.half_open_time_window": {
+      "verifier_symbols": {
+        "e2e::cli_test::TestCLIMessageFlow": {
+          "file": "e2e/cli_test.go",
+          "signature_hash": "2c7dd7807432d3e9eba9a275f9a4241af87b8ca72facff389f834696238b6ae9",
+          "body_hash": "255e965bab65565f4aa7fb011151446b43c505c268155fb8dda057afeaeedd2d"
+        },
+        "internal::reader::reader_test::TestNonPositiveDateBounds": {
+          "file": "internal/reader/reader_test.go",
+          "signature_hash": "3cc7e1d3d7340678dc7e3e0ca70ddce0b8d5f490a499c9e151a921ce7a217713",
+          "body_hash": "6b683d3307ea86aa713532ecc11f994be81a01ac4093a4a4551cceeac5f13188"
+        }
+      }
+    },
+    "invariant.private_data_dir": {
+      "verifier_symbols": {
+        "e2e::cli_test::TestCLIPrivateDataDir": {
+          "file": "e2e/cli_test.go",
+          "signature_hash": "ef19be9242e35504c674dafda1d13c99cfaf96a1e15829dabc5ff3ba73f50bdd",
+          "body_hash": "ef4966db70b6f86be2be8354869c457d3c6f221a90a6a378c98d92364b173bb2"
+        },
+        "e2e::cli_test::TestCLIReadsV3": {
+          "file": "e2e/cli_test.go",
+          "signature_hash": "4bc60bb4a167988503111bb62a95511ed10fbb2adf21d3d46f3e3ab92bd6e48a",
+          "body_hash": "b5385a02ea5d1332ac105d27cef35f362a325c4359a17add6b94791972b411ba"
+        }
+      }
+    },
+    "invariant.source_untouched": {
+      "verifier_symbols": {
+        "e2e::cli_test::TestCLIReadsV3": {
+          "file": "e2e/cli_test.go",
+          "signature_hash": "4bc60bb4a167988503111bb62a95511ed10fbb2adf21d3d46f3e3ab92bd6e48a",
+          "body_hash": "b5385a02ea5d1332ac105d27cef35f362a325c4359a17add6b94791972b411ba"
+        }
+      }
+    },
+    "invariant.wal_checksum_verified": {
+      "verifier_symbols": {
+        "e2e::cli_test::TestCLIWALChecksum": {
+          "file": "e2e/cli_test.go",
+          "signature_hash": "1447a15d23fc696389448ac98082fd3b580705da2874bbc74431f8dd6534e5f3",
+          "body_hash": "4850dca8edb5e5a2e43243e3fcc281e9bc4d1209e94a1ab49e5b1b5302613ac6"
+        },
+        "internal::vault::decrypt_test::TestKnownVectorRejectsTamperedFrame": {
+          "file": "internal/vault/decrypt_test.go",
+          "signature_hash": "8ac00b58bbd1ce62c65d5575c84e4e533e0ff989af882cfc17628c3b93bbd4e1",
+          "body_hash": "74086381d0557a3e7bd328ef470dc6108d8d19c31bc9729614006f9beb87b42c"
+        }
+      }
+    },
+    "invariant.wal_page_size_bound": {
+      "verifier_symbols": {
+        "internal::vault::decrypt_test::TestBuildSnapshotBindsWALToMainDBPageSize": {
+          "file": "internal/vault/decrypt_test.go",
+          "signature_hash": "23ecea66d19b51f66634894ec2f46377ead5abaf2aa486e1319dd6db332bf125",
+          "body_hash": "ada4c9bccaa84c7b267e839b500c2c3ae2f573e2a2dfc0be8bc72bc9f0fef336"
+        },
+        "internal::vault::decrypt_test::TestDecryptWALRejectsInvalidPageSize": {
+          "file": "internal/vault/decrypt_test.go",
+          "signature_hash": "2d46a55ebfd91f62c432cf6dd1f1abd50eb9cd30da27968000190c7c504a418e",
+          "body_hash": "a7d400e382ee0fa5f35943f481f40ad682ce467cafe043a04332b535fcf0c275"
+        }
+      }
+    },
+    "operation.cli::dispatch": {
+      "signatures": {
+        "cmd::dingtalk-reader::main::run": {
+          "file": "cmd/dingtalk-reader/main.go",
+          "signature_hash": "94e52029137516c5ed6aaf7ec3dd9eaca8afe6ea2b9036a7bc75df30aca986f4"
+        }
+      }
+    },
+    "operation.cli::query": {
+      "signatures": {
+        "cmd::dingtalk-reader::main::commandContacts": {
+          "file": "cmd/dingtalk-reader/main.go",
+          "signature_hash": "1cefe818ca28601a5b259670743119d6231f19a99bc3496f8c8e81af4cdc4e24"
+        },
+        "cmd::dingtalk-reader::main::commandConversations": {
+          "file": "cmd/dingtalk-reader/main.go",
+          "signature_hash": "9fbf292ae8633ce9d62d97e4367aaefcc8d1e5cd34453024f0772536fc0ff10a"
+        },
+        "cmd::dingtalk-reader::main::commandMembers": {
+          "file": "cmd/dingtalk-reader/main.go",
+          "signature_hash": "0276668eb2c42be75866413bc46f0470189b22d522202ef5e144252162e0a31d"
+        },
+        "cmd::dingtalk-reader::main::commandMessages": {
+          "file": "cmd/dingtalk-reader/main.go",
+          "signature_hash": "00d065e6e116f4fd436c8bffc11f50122ffa7f578fce37a3bc7d48db72ca09bd"
+        },
+        "cmd::dingtalk-reader::main::commandSearch": {
+          "file": "cmd/dingtalk-reader/main.go",
+          "signature_hash": "179a9c3bf99b1b3fd5e44d3eaac7643102e5f2c81295dd9ce344abb3c3da6744"
+        },
+        "cmd::dingtalk-reader::main::commandUnread": {
+          "file": "cmd/dingtalk-reader/main.go",
+          "signature_hash": "a18e837ff70ede21fcb13b2d6700fc6d9d5d59f5dc024099f05bfcc0a68f7879"
+        }
+      }
+    },
+    "operation.cli::status": {
+      "signatures": {
+        "cmd::dingtalk-reader::main::commandStatus": {
+          "file": "cmd/dingtalk-reader/main.go",
+          "signature_hash": "47baaa7de7332d38ea4817a38d296d07b73ab946f24e61da421787a941ad5c20"
+        }
+      }
+    },
+    "operation.cli::sync": {
+      "signatures": {
+        "cmd::dingtalk-reader::main::commandSync": {
+          "file": "cmd/dingtalk-reader/main.go",
+          "signature_hash": "8b0081b68bc1254f1400e4826af3dfe25342680ab377145e5ce89b8cbd2048b1"
+        }
+      }
+    },
+    "operation.reader::conversations": {
+      "signatures": {
+        "internal::reader::query::Reader::Conversations": {
+          "file": "internal/reader/query.go",
+          "signature_hash": "2501d010ec7b5632991727c720737dc97d94028c7788e4231b57f63c35a340a5"
+        }
+      }
+    },
+    "operation.reader::messages": {
+      "signatures": {
+        "internal::reader::query::Reader::Around": {
+          "file": "internal/reader/query.go",
+          "signature_hash": "fbde6693e0f14e92a5a6e7f57148debcf7bb2243ecc98ad8d7e3ccf05bbe904b"
+        },
+        "internal::reader::query::Reader::Messages": {
+          "file": "internal/reader/query.go",
+          "signature_hash": "b7be306f7091f67710e0bc2feda2d8084ddc2bac37df45e7eb5aa897a16ff29a"
+        }
+      }
+    },
+    "operation.reader::open": {
+      "signatures": {
+        "internal::reader::reader::Open": {
+          "file": "internal/reader/reader.go",
+          "signature_hash": "ef3e6cb91d29cd1421c2f83f32d3da0ba8ed298a64e2e940a8b888815e964069"
+        }
+      }
+    },
+    "operation.reader::search": {
+      "signatures": {
+        "internal::reader::query::Reader::Search": {
+          "file": "internal/reader/query.go",
+          "signature_hash": "224397f9584a464bfb7490eda3a7ec5ad6d4b27276dcbad18a07e71d6c1083ba"
+        },
+        "internal::reader::query::Reader::SearchTerms": {
+          "file": "internal/reader/query.go",
+          "signature_hash": "2f83a0ea0ced3662df3d9c69aadcdcdfcb6d683407a123dd0449a53c977b427e"
+        }
+      }
+    },
+    "operation.reader::unread": {
+      "signatures": {
+        "internal::reader::unread::Reader::Unread": {
+          "file": "internal/reader/unread.go",
+          "signature_hash": "a4a71eb3e9fd405d1405c49ce301cd32b438242e41f6a3bfc6185628adfd7661"
+        }
+      }
+    },
+    "operation.sqlitex::open": {
+      "signatures": {
+        "internal::sqlitex::sqlitex::Open": {
+          "file": "internal/sqlitex/sqlitex.go",
+          "signature_hash": "fc91a6c4c20a9e70a9097a34d3fc89a850910d901618abc265562dbf0f2c7e02"
+        }
+      }
+    },
+    "operation.sqlitex::uri": {
+      "signatures": {
+        "internal::sqlitex::sqlitex::URI": {
+          "file": "internal/sqlitex/sqlitex.go",
+          "signature_hash": "a1f618650057577675986f9871297fe8d5b3db03ff88e94f2d64f6a411c6efb0"
+        }
+      }
+    },
+    "operation.vault::build_snapshot": {
+      "signatures": {
+        "internal::vault::decrypt::buildSnapshot": {
+          "file": "internal/vault/decrypt.go",
+          "signature_hash": "4ec8058ed89402ba54d7b3e15bfc022e3cfdc4a7b2c0c327601747392a5f8fad"
+        }
+      }
+    },
+    "operation.vault::current": {
+      "signatures": {
+        "internal::vault::vault::Vault::Current": {
+          "file": "internal/vault/vault.go",
+          "signature_hash": "cc7ec10ed5c5af5f20a1cd1280fb9163687c77c9f5b5006e39de254305d65b6a"
+        }
+      }
+    },
+    "operation.vault::open": {
+      "signatures": {
+        "internal::vault::vault::Open": {
+          "file": "internal/vault/vault.go",
+          "signature_hash": "92d082239a84478d282f61d59dc7c97852c6eae696d114a208e03ae7820c6d36"
+        }
+      }
+    },
+    "operation.vault::open_read_only": {
+      "signatures": {
+        "internal::vault::vault::OpenReadOnly": {
+          "file": "internal/vault/vault.go",
+          "signature_hash": "b88786a7c8ab4f3422213070e91a6ed0b492dc3eacb7543df75bf5f863ec743b"
+        }
+      }
+    },
+    "operation.vault::sync": {
+      "signatures": {
+        "internal::vault::vault::Vault::Sync": {
+          "file": "internal/vault/vault.go",
+          "signature_hash": "0fdb27156ea9f4adc1c4816741c63c12fd7da0e259dc06b4d85326f077657ddd"
+        }
+      }
+    }
+  }
+}
