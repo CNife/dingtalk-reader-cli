@@ -1300,6 +1300,19 @@ func displayText(m reader.Message) string {
 			t = strings.ReplaceAll(t, "@"+uid, "@"+name)
 		}
 	}
+	var links []string
+	if m.Card != nil && m.Card.URL != "" {
+		links = append(links, m.Card.URL)
+	}
+	if action := m.ActionURL(); action != "" {
+		links = append(links, action)
+	}
+	for _, link := range links {
+		if strings.TrimSpace(t) != "" {
+			t += " "
+		}
+		t += "[链接: " + link + "]"
+	}
 	t = strings.Join(strings.Fields(t), " ")
 	if strings.TrimSpace(t) == "" {
 		t = "[" + m.ContentTypeName + "]"

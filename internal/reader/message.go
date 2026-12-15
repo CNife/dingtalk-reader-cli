@@ -170,6 +170,7 @@ type Message struct {
 	quoteTable  string
 	quoteCid    string
 	quoteMid    int64
+	actionURL   string
 }
 
 const msgCols = `mid, cid, senderId, createdAt, contentType, content, recallStatus, atIds, attachments, creatorType, extension`
@@ -232,12 +233,17 @@ func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, 
 		}
 	}
 
+	actionURL := ""
+	if ct == 1201 {
+		actionURL = interactiveActionURL(content)
+	}
 	m := Message{
 		ID: mid, CID: cid, SenderID: sender, ContentType: ct,
 		Text: cleanText(text), CreatedAt: created, CreatedAtStr: formatMS(created),
 		RecallStatus: recall, AtIDs: map[string]string{}, Card: card,
 		Quote: quote, Reactions: reactions, ownText: cleanText(ownText),
 		Media: parseMedia(ct, content, attRaw), Contact: parseContact(ct, content), Ding: parseDing(ct, content),
+		actionURL: actionURL,
 	}
 	m.ContentTypeName = typeName(ct, content, rowExt, attRaw)
 	if ct == CTWorkCard && card == nil {
@@ -280,6 +286,10 @@ func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, 
 
 func (m Message) OwnText() string {
 	return m.ownText
+}
+
+func (m Message) ActionURL() string {
+	return m.actionURL
 }
 
 func (r *Reader) attachImage(m *Message) {
@@ -410,6 +420,14 @@ func richText(content map[string]any) string {
 		return t
 	}
 	return sqlitex.Str(ext["desc"])
+}
+
+func interactiveActionURL(content map[string]any) string {
+	ext := firstAttachmentExt(content)
+	if u := sqlitex.Str(ext["single_url"]); u != "" {
+		return u
+	}
+	return sqlitex.Str(asMap(ext["btn_json"])["action_url"])
 }
 
 func quotePayloadText(content map[string]any) string {
