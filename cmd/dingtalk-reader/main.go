@@ -582,58 +582,37 @@ type statusResult struct {
 func commandStatus(args []string) int {
 	g := &globals{format: "json"}
 	fs := newFlagSet("status", g)
-	positionals, err := parseFlags(fs, args)
-	if err != nil {
-		return usageError(statusUsage, err)
-	}
-	if err := validateFormat(g); err != nil {
-		return usageError(statusUsage, err)
-	}
-	if len(positionals) > 0 {
-		return usageError(statusUsage, fmt.Errorf("status 不接受参数: %s", strings.Join(positionals, " ")))
-	}
-	v, err := openVaultReadOnly(g)
-	if err != nil {
-		return fail(err)
-	}
-	path, uid, err := v.Current()
-	if err != nil {
-		if os.IsNotExist(err) {
-			fmt.Fprintln(os.Stderr, "错误:", errNoSnapshot)
-			return exitNoSnapshot
-		}
-		return fail(err)
-	}
-	if explicit := v.ExplicitUID(); explicit != "" && explicit != uid {
-		return fail(errors.New("指定的 UID 与现有快照不一致，请先运行 sync"))
-	}
-	r, err := reader.Open(path, uid)
-	if err != nil {
-		return fail(err)
-	}
-	defer r.Close()
-	st := r.Stats()
-	synced := v.SyncedAt()
-	out := statusResult{
-		Snapshot: path, UID: uid, SyncedAt: formatMS(synced), SyncedAtMS: synced,
-		LatestMessageAt: st.LatestMessageAt, LatestMessageTime: st.LatestMessageTime,
-		Conversations: st.Conversations, Users: st.Users, Messages: st.Messages,
-	}
-	if g.format == "text" {
-		fmt.Println("快照:", out.Snapshot)
-		fmt.Println("账号:", out.UID)
-		if out.SyncedAt != "" {
-			fmt.Println("同步时间:", out.SyncedAt)
-		}
-		if out.LatestMessageAt != "" {
-			fmt.Println("最新消息:", out.LatestMessageAt)
-		} else {
-			fmt.Println("最新消息: 无")
-		}
-		fmt.Printf("会话 %d 个，用户 %d 个，消息 %d 条\n", out.Conversations, out.Users, out.Messages)
-		return exitOK
-	}
-	return outputJSON(out)
+	return runQuery(queryRun{
+		g: g, usage: statusUsage, fs: fs, args: args, readOnly: true,
+		validate: func(positionals []string) error {
+			if len(positionals) > 0 {
+				return fmt.Errorf("status 不接受参数: %s", strings.Join(positionals, " "))
+			}
+			return nil
+		},
+		query: func(s *querySession) (any, func(), error) {
+			st := s.r.Stats()
+			synced := s.v.SyncedAt()
+			out := statusResult{
+				Snapshot: s.path, UID: s.uid, SyncedAt: formatMS(synced), SyncedAtMS: synced,
+				LatestMessageAt: st.LatestMessageAt, LatestMessageTime: st.LatestMessageTime,
+				Conversations: st.Conversations, Users: st.Users, Messages: st.Messages,
+			}
+			return out, func() {
+				fmt.Println("快照:", out.Snapshot)
+				fmt.Println("账号:", out.UID)
+				if out.SyncedAt != "" {
+					fmt.Println("同步时间:", out.SyncedAt)
+				}
+				if out.LatestMessageAt != "" {
+					fmt.Println("最新消息:", out.LatestMessageAt)
+				} else {
+					fmt.Println("最新消息: 无")
+				}
+				fmt.Printf("会话 %d 个，用户 %d 个，消息 %d 条\n", out.Conversations, out.Users, out.Messages)
+			}, nil
+		},
+	})
 }
 
 func commandConversations(args []string) int {
@@ -651,52 +630,43 @@ func commandConversations(args []string) int {
 	limit := fs.Int("limit", 50, "")
 	offset := fs.Int("offset", 0, "")
 	refresh := fs.Bool("sync", false, "")
-	positionals, err := parseFlags(fs, args)
-	if err != nil {
-		return usageError(conversationsUsage, err)
-	}
-	if err := validateFormat(g); err != nil {
-		return usageError(conversationsUsage, err)
-	}
-	if len(positionals) > 0 {
-		return usageError(conversationsUsage, fmt.Errorf("conversations 不接受位置参数: %s", strings.Join(positionals, " ")))
-	}
-	if *typ != "" && *typ != "single" && *typ != "group" {
-		return usageError(conversationsUsage, fmt.Errorf("--type 只能是 single 或 group"))
-	}
-	if *limit < 0 || *offset < 0 {
-		return usageError(conversationsUsage, fmt.Errorf("--limit 和 --offset 不能为负数"))
-	}
-	v, err := openVault(g)
-	if err != nil {
-		return fail(err)
-	}
-	r, code := openReader(g, v, *refresh)
-	if r == nil {
-		return code
-	}
-	defer r.Close()
-	total, convs, err := r.Conversations(reader.ConvQuery{
-		Keyword: *keyword, Type: *typ, UnreadOnly: *unreadOnly, AwaitingReply: *awaiting,
-		NoTop: *noTop, NoBots: *noBots, ProjectOnly: *projectOnly, ActiveSince: *activeSince,
-		IncludeArchived: *includeArchived, Limit: *limit, Offset: *offset,
-	})
-	if err != nil {
-		return queryError(err)
-	}
-	if g.format == "text" {
-		for _, c := range convs {
-			fmt.Println(conversationLine(c))
-			if c.Awaiting != nil {
-				fmt.Printf("    ↳ 待回复 %s %s: %s\n", c.Awaiting.LastSender, c.Awaiting.LastAt, c.Awaiting.LastText)
+	return runQuery(queryRun{
+		g: g, usage: conversationsUsage, fs: fs, args: args, refresh: refresh,
+		validate: func(positionals []string) error {
+			if len(positionals) > 0 {
+				return fmt.Errorf("conversations 不接受位置参数: %s", strings.Join(positionals, " "))
 			}
-		}
-		return exitOK
-	}
-	return outputJSON(struct {
-		Total         int                   `json:"total"`
-		Conversations []reader.Conversation `json:"conversations"`
-	}{total, convs})
+			if *typ != "" && *typ != "single" && *typ != "group" {
+				return fmt.Errorf("--type 只能是 single 或 group")
+			}
+			if *limit < 0 || *offset < 0 {
+				return fmt.Errorf("--limit 和 --offset 不能为负数")
+			}
+			return nil
+		},
+		query: func(s *querySession) (any, func(), error) {
+			total, convs, err := s.r.Conversations(reader.ConvQuery{
+				Keyword: *keyword, Type: *typ, UnreadOnly: *unreadOnly, AwaitingReply: *awaiting,
+				NoTop: *noTop, NoBots: *noBots, ProjectOnly: *projectOnly, ActiveSince: *activeSince,
+				IncludeArchived: *includeArchived, Limit: *limit, Offset: *offset,
+			})
+			if err != nil {
+				return nil, nil, err
+			}
+			result := struct {
+				Total         int                   `json:"total"`
+				Conversations []reader.Conversation `json:"conversations"`
+			}{total, convs}
+			return result, func() {
+				for _, c := range convs {
+					fmt.Println(conversationLine(c))
+					if c.Awaiting != nil {
+						fmt.Printf("    ↳ 待回复 %s %s: %s\n", c.Awaiting.LastSender, c.Awaiting.LastAt, c.Awaiting.LastText)
+					}
+				}
+			}, nil
+		},
+	})
 }
 
 func conversationLine(c reader.Conversation) string {
@@ -745,45 +715,36 @@ func commandUnread(args []string) int {
 	maxMessages := fs.Int("max-messages", 5, "")
 	noBots := fs.Bool("no-bots", false, "")
 	refresh := fs.Bool("sync", false, "")
-	positionals, err := parseFlags(fs, args)
-	if err != nil {
-		return usageError(unreadUsage, err)
-	}
-	if err := validateFormat(g); err != nil {
-		return usageError(unreadUsage, err)
-	}
-	if len(positionals) > 0 {
-		return usageError(unreadUsage, fmt.Errorf("unread 不接受位置参数: %s", strings.Join(positionals, " ")))
-	}
-	if *maxMessages < 0 {
-		return usageError(unreadUsage, fmt.Errorf("--max-messages 不能为负数"))
-	}
-	v, err := openVault(g)
-	if err != nil {
-		return fail(err)
-	}
-	r, code := openReader(g, v, *refresh)
-	if r == nil {
-		return code
-	}
-	defer r.Close()
-	list, err := r.Unread(*maxMessages, *noBots)
-	if err != nil {
-		return fail(err)
-	}
-	if g.format == "text" {
-		for _, u := range list {
-			fmt.Println(unreadLine(u))
-			for _, m := range u.Messages {
-				fmt.Println("    " + messageLine(m, false, false))
+	return runQuery(queryRun{
+		g: g, usage: unreadUsage, fs: fs, args: args, refresh: refresh,
+		validate: func(positionals []string) error {
+			if len(positionals) > 0 {
+				return fmt.Errorf("unread 不接受位置参数: %s", strings.Join(positionals, " "))
 			}
-		}
-		return exitOK
-	}
-	return outputJSON(struct {
-		Total         int                         `json:"total"`
-		Conversations []reader.UnreadConversation `json:"conversations"`
-	}{len(list), list})
+			if *maxMessages < 0 {
+				return fmt.Errorf("--max-messages 不能为负数")
+			}
+			return nil
+		},
+		query: func(s *querySession) (any, func(), error) {
+			list, err := s.r.Unread(*maxMessages, *noBots)
+			if err != nil {
+				return nil, nil, err
+			}
+			result := struct {
+				Total         int                         `json:"total"`
+				Conversations []reader.UnreadConversation `json:"conversations"`
+			}{len(list), list}
+			return result, func() {
+				for _, u := range list {
+					fmt.Println(unreadLine(u))
+					for _, m := range u.Messages {
+						fmt.Println("    " + messageLine(m, false, false))
+					}
+				}
+			}, nil
+		},
+	})
 }
 
 func unreadLine(u reader.UnreadConversation) string {
@@ -816,43 +777,34 @@ func commandContacts(args []string) int {
 	noBots := fs.Bool("no-bots", false, "")
 	limit := fs.Int("limit", 50, "")
 	refresh := fs.Bool("sync", false, "")
-	positionals, err := parseFlags(fs, args)
-	if err != nil {
-		return usageError(contactsUsage, err)
-	}
-	if err := validateFormat(g); err != nil {
-		return usageError(contactsUsage, err)
-	}
-	if len(positionals) > 1 {
-		return usageError(contactsUsage, fmt.Errorf("contacts 最多接受一个查询词"))
-	}
-	if *limit < 0 {
-		return usageError(contactsUsage, fmt.Errorf("--limit 不能为负数"))
-	}
 	query := ""
-	if len(positionals) == 1 {
-		query = positionals[0]
-	}
-	v, err := openVault(g)
-	if err != nil {
-		return fail(err)
-	}
-	r, code := openReader(g, v, *refresh)
-	if r == nil {
-		return code
-	}
-	defer r.Close()
-	list := r.Contacts(query, *noBots, *limit)
-	if g.format == "text" {
-		for _, c := range list {
-			fmt.Println(contactLine(c))
-		}
-		return exitOK
-	}
-	return outputJSON(struct {
-		Total    int                  `json:"total"`
-		Contacts []reader.ContactItem `json:"contacts"`
-	}{len(list), list})
+	return runQuery(queryRun{
+		g: g, usage: contactsUsage, fs: fs, args: args, refresh: refresh,
+		validate: func(positionals []string) error {
+			if len(positionals) > 1 {
+				return fmt.Errorf("contacts 最多接受一个查询词")
+			}
+			if *limit < 0 {
+				return fmt.Errorf("--limit 不能为负数")
+			}
+			if len(positionals) == 1 {
+				query = positionals[0]
+			}
+			return nil
+		},
+		query: func(s *querySession) (any, func(), error) {
+			list := s.r.Contacts(query, *noBots, *limit)
+			result := struct {
+				Total    int                  `json:"total"`
+				Contacts []reader.ContactItem `json:"contacts"`
+			}{len(list), list}
+			return result, func() {
+				for _, c := range list {
+					fmt.Println(contactLine(c))
+				}
+			}, nil
+		},
+	})
 }
 
 func contactLine(c reader.ContactItem) string {
@@ -881,45 +833,37 @@ func commandMembers(args []string) int {
 	keyword := fs.String("keyword", "", "")
 	limit := fs.Int("limit", 100, "")
 	refresh := fs.Bool("sync", false, "")
-	positionals, err := parseFlags(fs, args)
-	if err != nil {
-		return usageError(membersUsage, err)
-	}
-	if err := validateFormat(g); err != nil {
-		return usageError(membersUsage, err)
-	}
-	if len(positionals) != 1 {
-		return usageError(membersUsage, fmt.Errorf("members 需要一个群 cid"))
-	}
-	if *limit < 0 {
-		return usageError(membersUsage, fmt.Errorf("--limit 不能为负数"))
-	}
-	v, err := openVault(g)
-	if err != nil {
-		return fail(err)
-	}
-	r, code := openReader(g, v, *refresh)
-	if r == nil {
-		return code
-	}
-	defer r.Close()
-	cid := positionals[0]
-	list, err := r.Members(cid, *keyword, *limit)
-	if err != nil {
-		return queryError(err)
-	}
-	if g.format == "text" {
-		for _, m := range list {
-			fmt.Println(memberLine(m))
-		}
-		return exitOK
-	}
-	return outputJSON(struct {
-		Total   int             `json:"total"`
-		CID     string          `json:"cid"`
-		Title   string          `json:"title"`
-		Members []reader.Member `json:"members"`
-	}{len(list), cid, r.ConvTitle(cid), list})
+	cid := ""
+	return runQuery(queryRun{
+		g: g, usage: membersUsage, fs: fs, args: args, refresh: refresh,
+		validate: func(positionals []string) error {
+			if len(positionals) != 1 {
+				return fmt.Errorf("members 需要一个群 cid")
+			}
+			if *limit < 0 {
+				return fmt.Errorf("--limit 不能为负数")
+			}
+			cid = positionals[0]
+			return nil
+		},
+		query: func(s *querySession) (any, func(), error) {
+			list, err := s.r.Members(cid, *keyword, *limit)
+			if err != nil {
+				return nil, nil, err
+			}
+			result := struct {
+				Total   int             `json:"total"`
+				CID     string          `json:"cid"`
+				Title   string          `json:"title"`
+				Members []reader.Member `json:"members"`
+			}{len(list), cid, s.r.ConvTitle(cid), list}
+			return result, func() {
+				for _, m := range list {
+					fmt.Println(memberLine(m))
+				}
+			}, nil
+		},
+	})
 }
 
 func memberLine(m reader.Member) string {
@@ -971,104 +915,93 @@ func commandMessages(args []string) int {
 	limit := fs.Int("limit", 50, "")
 	offset := fs.Int("offset", 0, "")
 	refresh := fs.Bool("sync", false, "")
-	positionals, err := parseFlags(fs, args)
-	if err != nil {
-		return usageError(messagesUsage, err)
-	}
-	if err := validateFormat(g); err != nil {
-		return usageError(messagesUsage, err)
-	}
-	if len(positionals) > 1 {
-		return usageError(messagesUsage, fmt.Errorf("messages 最多接受一个会话 cid"))
-	}
 	cid := ""
-	if len(positionals) == 1 {
-		cid = positionals[0]
-	}
-	if *date != "" && (*from != "" || *to != "") {
-		return usageError(messagesUsage, fmt.Errorf("--date 与 --from/--to 不能同时使用"))
-	}
-	if *limit < 0 || *offset < 0 {
-		return usageError(messagesUsage, fmt.Errorf("--limit 和 --offset 不能为负数"))
-	}
-	if *context < 0 {
-		return usageError(messagesUsage, fmt.Errorf("--context 不能为负数"))
-	}
-	if *around < 0 {
-		return usageError(messagesUsage, fmt.Errorf("--around 需要正整数 mid"))
-	}
-	if *around != 0 {
-		if cid == "" {
-			return usageError(messagesUsage, fmt.Errorf("--around 需要同时给出会话 cid"))
-		}
-		if *date != "" || *from != "" || *to != "" || *sender != "" || *mentionsMe || *mentionsAll || *groupByConv {
-			return usageError(messagesUsage, fmt.Errorf("--around 不能与 --date/--from/--to/--sender/--mentions-me/--mentions-all/--group-by-conv 同时使用"))
-		}
-	}
-	v, err := openVault(g)
-	if err != nil {
-		return fail(err)
-	}
-	r, code := openReader(g, v, *refresh)
-	if r == nil {
-		return code
-	}
-	defer r.Close()
-	if *around != 0 {
-		total, msgs, err := r.Around(cid, *around, *context, *noBots)
-		if err != nil {
-			return fail(err)
-		}
-		if g.format == "text" {
-			for _, m := range msgs {
-				line := messageLine(m, false, true)
-				if m.ID == *around {
-					line = "▶ " + line
-				}
-				fmt.Println(line)
+	return runQuery(queryRun{
+		g: g, usage: messagesUsage, fs: fs, args: args, refresh: refresh,
+		validate: func(positionals []string) error {
+			if len(positionals) > 1 {
+				return fmt.Errorf("messages 最多接受一个会话 cid")
 			}
-			return exitOK
-		}
-		return outputJSON(struct {
-			Total    int              `json:"total"`
-			Around   int64            `json:"around"`
-			Messages []reader.Message `json:"messages"`
-		}{total, *around, msgs})
-	}
-	total, msgs, err := r.Messages(cid, reader.Query{
-		Date: *date, From: *from, To: *to, Sender: *sender,
-		MentionsMe: *mentionsMe, MentionsAll: *mentionsAll, NoBots: *noBots,
-		Limit: *limit, Offset: *offset,
+			if len(positionals) == 1 {
+				cid = positionals[0]
+			}
+			if *date != "" && (*from != "" || *to != "") {
+				return fmt.Errorf("--date 与 --from/--to 不能同时使用")
+			}
+			if *limit < 0 || *offset < 0 {
+				return fmt.Errorf("--limit 和 --offset 不能为负数")
+			}
+			if *context < 0 {
+				return fmt.Errorf("--context 不能为负数")
+			}
+			if *around < 0 {
+				return fmt.Errorf("--around 需要正整数 mid")
+			}
+			if *around != 0 {
+				if cid == "" {
+					return fmt.Errorf("--around 需要同时给出会话 cid")
+				}
+				if *date != "" || *from != "" || *to != "" || *sender != "" || *mentionsMe || *mentionsAll || *groupByConv {
+					return fmt.Errorf("--around 不能与 --date/--from/--to/--sender/--mentions-me/--mentions-all/--group-by-conv 同时使用")
+				}
+			}
+			return nil
+		},
+		query: func(s *querySession) (any, func(), error) {
+			if *around != 0 {
+				total, msgs, err := s.r.Around(cid, *around, *context, *noBots)
+				if err != nil {
+					return nil, nil, err
+				}
+				result := struct {
+					Total    int              `json:"total"`
+					Around   int64            `json:"around"`
+					Messages []reader.Message `json:"messages"`
+				}{total, *around, msgs}
+				return result, func() {
+					for _, m := range msgs {
+						line := messageLine(m, false, true)
+						if m.ID == *around {
+							line = "▶ " + line
+						}
+						fmt.Println(line)
+					}
+				}, nil
+			}
+			total, msgs, err := s.r.Messages(cid, reader.Query{
+				Date: *date, From: *from, To: *to, Sender: *sender,
+				MentionsMe: *mentionsMe, MentionsAll: *mentionsAll, NoBots: *noBots,
+				Limit: *limit, Offset: *offset,
+			})
+			if err != nil {
+				return nil, nil, err
+			}
+			if *groupByConv {
+				groups := groupMessages(s.r, msgs)
+				result := struct {
+					Total  int            `json:"total"`
+					Groups []messageGroup `json:"groups"`
+				}{total, groups}
+				return result, func() {
+					for _, grp := range groups {
+						fmt.Printf("[%s] %s %d条 cid=%s\n", groupKind(grp), grp.Title, len(grp.Messages), grp.CID)
+						for _, m := range grp.Messages {
+							fmt.Println("    " + messageLine(m, false, false))
+						}
+					}
+				}, nil
+			}
+			result := struct {
+				Total    int              `json:"total"`
+				Messages []reader.Message `json:"messages"`
+			}{total, msgs}
+			return result, func() {
+				for _, m := range msgs {
+					fmt.Println(messageLine(m, cid == "", false))
+				}
+			}, nil
+		},
 	})
-	if err != nil {
-		return queryError(err)
-	}
-	if g.format == "text" {
-		if *groupByConv {
-			for _, grp := range groupMessages(r, msgs) {
-				fmt.Printf("[%s] %s %d条 cid=%s\n", groupKind(grp), grp.Title, len(grp.Messages), grp.CID)
-				for _, m := range grp.Messages {
-					fmt.Println("    " + messageLine(m, false, false))
-				}
-			}
-			return exitOK
-		}
-		for _, m := range msgs {
-			fmt.Println(messageLine(m, cid == "", false))
-		}
-		return exitOK
-	}
-	if *groupByConv {
-		groups := groupMessages(r, msgs)
-		return outputJSON(struct {
-			Total  int            `json:"total"`
-			Groups []messageGroup `json:"groups"`
-		}{total, groups})
-	}
-	return outputJSON(struct {
-		Total    int              `json:"total"`
-		Messages []reader.Message `json:"messages"`
-	}{total, msgs})
 }
 
 func groupKind(g messageGroup) string {
@@ -1159,81 +1092,129 @@ func commandSearch(args []string) int {
 	limit := fs.Int("limit", 50, "")
 	offset := fs.Int("offset", 0, "")
 	refresh := fs.Bool("sync", false, "")
-	positionals, err := parseFlags(fs, args)
+	var terms []string
+	return runQuery(queryRun{
+		g: g, usage: searchUsage, fs: fs, args: args, refresh: refresh,
+		validate: func(positionals []string) error {
+			if len(positionals) == 0 {
+				return fmt.Errorf("search 需要一个搜索词")
+			}
+			terms = searchTerms(positionals)
+			if len(terms) == 0 {
+				return fmt.Errorf("搜索词不能为空")
+			}
+			if *typ != "" && *typ != "single" && *typ != "group" {
+				return fmt.Errorf("--type 只能是 single 或 group")
+			}
+			if *limit < 0 || *offset < 0 {
+				return fmt.Errorf("--limit 和 --offset 不能为负数")
+			}
+			return nil
+		},
+		query: func(s *querySession) (any, func(), error) {
+			total, msgs, err := s.r.SearchTerms(terms, reader.Query{
+				CID: *cid, Type: *typ, NoBots: *noBots, From: *from, To: *to,
+				Sender: *sender, MentionsMe: *mentionsMe, Limit: *limit, Offset: *offset,
+			})
+			if err != nil {
+				return nil, nil, err
+			}
+			result := struct {
+				Total    int              `json:"total"`
+				Messages []reader.Message `json:"messages"`
+			}{total, msgs}
+			return result, func() {
+				for _, m := range msgs {
+					fmt.Println(messageLine(m, true, true))
+				}
+			}, nil
+		},
+	})
+}
+
+type querySession struct {
+	v    *vault.Vault
+	r    *reader.Reader
+	path string
+	uid  string
+}
+
+type queryRun struct {
+	g        *globals
+	usage    string
+	fs       *flag.FlagSet
+	args     []string
+	refresh  *bool
+	readOnly bool
+	validate func([]string) error
+	query    func(*querySession) (any, func(), error)
+}
+
+func runQuery(run queryRun) int {
+	positionals, err := parseFlags(run.fs, run.args)
 	if err != nil {
-		return usageError(searchUsage, err)
+		return usageError(run.usage, err)
 	}
-	if err := validateFormat(g); err != nil {
-		return usageError(searchUsage, err)
+	if err := validateFormat(run.g); err != nil {
+		return usageError(run.usage, err)
 	}
-	if len(positionals) == 0 {
-		return usageError(searchUsage, fmt.Errorf("search 需要一个搜索词"))
+	if run.validate != nil {
+		if err := run.validate(positionals); err != nil {
+			return usageError(run.usage, err)
+		}
 	}
-	terms := searchTerms(positionals)
-	if len(terms) == 0 {
-		return usageError(searchUsage, fmt.Errorf("搜索词不能为空"))
+	var v *vault.Vault
+	if run.readOnly {
+		v, err = openVaultReadOnly(run.g)
+	} else {
+		v, err = openVault(run.g)
 	}
-	if *typ != "" && *typ != "single" && *typ != "group" {
-		return usageError(searchUsage, fmt.Errorf("--type 只能是 single 或 group"))
-	}
-	if *limit < 0 || *offset < 0 {
-		return usageError(searchUsage, fmt.Errorf("--limit 和 --offset 不能为负数"))
-	}
-	v, err := openVault(g)
 	if err != nil {
 		return fail(err)
 	}
-	r, code := openReader(g, v, *refresh)
+	if run.refresh != nil && *run.refresh {
+		if _, err := v.Sync(false); err != nil {
+			return fail(err)
+		}
+	}
+	r, path, uid, code := openSnapshot(v)
 	if r == nil {
 		return code
 	}
 	defer r.Close()
-	total, msgs, err := r.SearchTerms(terms, reader.Query{
-		CID: *cid, Type: *typ, NoBots: *noBots, From: *from, To: *to,
-		Sender: *sender, MentionsMe: *mentionsMe, Limit: *limit, Offset: *offset,
-	})
+	result, renderText, err := run.query(&querySession{v: v, r: r, path: path, uid: uid})
 	if err != nil {
 		return queryError(err)
 	}
-	if g.format == "text" {
-		for _, m := range msgs {
-			fmt.Println(messageLine(m, true, true))
-		}
+	if run.g.format == "text" {
+		renderText()
 		return exitOK
 	}
-	return outputJSON(struct {
-		Total    int              `json:"total"`
-		Messages []reader.Message `json:"messages"`
-	}{total, msgs})
+	return outputJSON(result)
 }
 
-func openReader(g *globals, v *vault.Vault, refresh bool) (*reader.Reader, int) {
-	if refresh {
-		if _, err := v.Sync(false); err != nil {
-			return nil, fail(err)
-		}
-	}
+func openSnapshot(v *vault.Vault) (*reader.Reader, string, string, int) {
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
 		path, uid, err := v.Current()
 		if err != nil {
 			if os.IsNotExist(err) && attempt == 0 {
 				fmt.Fprintln(os.Stderr, "错误:", errNoSnapshot)
-				return nil, exitNoSnapshot
+				return nil, "", "", exitNoSnapshot
 			}
 			lastErr = err
 			continue
 		}
 		if explicit := v.ExplicitUID(); explicit != "" && explicit != uid {
-			return nil, fail(errors.New("指定的 UID 与现有快照不一致，请先运行 sync"))
+			return nil, "", "", fail(errors.New("指定的 UID 与现有快照不一致，请先运行 sync"))
 		}
 		r, err := reader.Open(path, uid)
 		if err == nil {
-			return r, exitOK
+			return r, path, uid, exitOK
 		}
 		lastErr = err
 	}
-	return nil, fail(lastErr)
+	return nil, "", "", fail(lastErr)
 }
 
 func messageLine(m reader.Message, withConv, showMid bool) string {
