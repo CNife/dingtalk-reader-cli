@@ -136,6 +136,9 @@ const conversationsUsage = `用法:
   --awaiting-reply     只列等待我回复的会话：
                          单聊：最后一条可见消息来自对方
                          群聊：最近一次单独 @我 之后我尚未发言
+                         默认跳过机器人、卡片/系统消息、我已表情回应的消息，
+                         且只看 --awaiting-since 之后的消息
+  --awaiting-since T   待回复的时间下限，默认 -7（最近 7 天）；all 表示不限
   --no-top             忽略置顶排序，全部按最后活跃时间倒序
   --active-since T     只列 T 之后有活动的会话
   --include-archived   包含已归档会话（默认排除）
@@ -232,6 +235,7 @@ const messagesUsage = `用法:
   --group-by-conv     按会话分组（跨会话时尤其有用）：
                          单聊 > 有 @我 的群 > 我参与发言的群 > 项目群 > 普通群，
                          同级按组内最新消息时间倒序
+  --include-recalled  包含已撤回消息（默认过滤）
   --limit N           默认 50，0 表示不限制
   --offset N          默认 0
   --sync              先同步再读
@@ -268,6 +272,7 @@ search "部署 失败" 只匹配连续出现「部署 失败」的消息。
   --to T              结束时间（不含）
   --sender S          发送者姓名、别名、昵称、拼音或 UID
   --mentions-me       只看 @我 的消息
+  --include-recalled  包含已撤回消息（默认过滤）
   --limit N           默认 50，0 表示不限制
   --offset N          默认 0
   --sync              先同步再读
@@ -385,7 +390,7 @@ var valueFlags = map[string]bool{
 	"data": true, "dingtalk-dir": true, "uid": true, "format": true,
 	"keyword": true, "type": true, "limit": true, "offset": true,
 	"date": true, "from": true, "to": true, "cid": true, "sender": true,
-	"around": true, "context": true, "max-messages": true, "active-since": true,
+	"around": true, "context": true, "max-messages": true, "active-since": true, "awaiting-since": true,
 }
 
 func leadingSpecial(args []string) (string, bool) {
@@ -624,6 +629,7 @@ func commandConversations(args []string) int {
 	noBots := fs.Bool("no-bots", false, "")
 	unreadOnly := fs.Bool("unread-only", false, "")
 	awaiting := fs.Bool("awaiting-reply", false, "")
+	awaitingSince := fs.String("awaiting-since", "", "")
 	noTop := fs.Bool("no-top", false, "")
 	activeSince := fs.String("active-since", "", "")
 	includeArchived := fs.Bool("include-archived", false, "")
@@ -647,7 +653,8 @@ func commandConversations(args []string) int {
 		query: func(s *querySession) (any, func(), error) {
 			total, convs, err := s.r.Conversations(reader.ConvQuery{
 				Keyword: *keyword, Type: *typ, UnreadOnly: *unreadOnly, AwaitingReply: *awaiting,
-				NoTop: *noTop, NoBots: *noBots, ProjectOnly: *projectOnly, ActiveSince: *activeSince,
+				AwaitingSince: *awaitingSince,
+				NoTop:         *noTop, NoBots: *noBots, ProjectOnly: *projectOnly, ActiveSince: *activeSince,
 				IncludeArchived: *includeArchived, Limit: *limit, Offset: *offset,
 			})
 			if err != nil {
@@ -912,6 +919,7 @@ func commandMessages(args []string) int {
 	context := fs.Int("context", 5, "")
 	noBots := fs.Bool("no-bots", false, "")
 	groupByConv := fs.Bool("group-by-conv", false, "")
+	includeRecalled := fs.Bool("include-recalled", false, "")
 	limit := fs.Int("limit", 50, "")
 	offset := fs.Int("offset", 0, "")
 	refresh := fs.Bool("sync", false, "")
@@ -949,7 +957,7 @@ func commandMessages(args []string) int {
 		},
 		query: func(s *querySession) (any, func(), error) {
 			if *around != 0 {
-				total, msgs, err := s.r.Around(cid, *around, *context, *noBots)
+				total, msgs, err := s.r.AroundRecalled(cid, *around, *context, *noBots, *includeRecalled)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -971,7 +979,8 @@ func commandMessages(args []string) int {
 			total, msgs, err := s.r.Messages(cid, reader.Query{
 				Date: *date, From: *from, To: *to, Sender: *sender,
 				MentionsMe: *mentionsMe, MentionsAll: *mentionsAll, NoBots: *noBots,
-				Limit: *limit, Offset: *offset,
+				IncludeRecalled: *includeRecalled,
+				Limit:           *limit, Offset: *offset,
 			})
 			if err != nil {
 				return nil, nil, err
@@ -1089,6 +1098,7 @@ func commandSearch(args []string) int {
 	to := fs.String("to", "", "")
 	sender := fs.String("sender", "", "")
 	mentionsMe := fs.Bool("mentions-me", false, "")
+	includeRecalled := fs.Bool("include-recalled", false, "")
 	limit := fs.Int("limit", 50, "")
 	offset := fs.Int("offset", 0, "")
 	refresh := fs.Bool("sync", false, "")
@@ -1114,7 +1124,8 @@ func commandSearch(args []string) int {
 		query: func(s *querySession) (any, func(), error) {
 			total, msgs, err := s.r.SearchTerms(terms, reader.Query{
 				CID: *cid, Type: *typ, NoBots: *noBots, From: *from, To: *to,
-				Sender: *sender, MentionsMe: *mentionsMe, Limit: *limit, Offset: *offset,
+				Sender: *sender, MentionsMe: *mentionsMe, IncludeRecalled: *includeRecalled,
+				Limit: *limit, Offset: *offset,
 			})
 			if err != nil {
 				return nil, nil, err
@@ -1182,6 +1193,9 @@ func runQuery(run queryRun) int {
 		return code
 	}
 	defer r.Close()
+	if run.refresh != nil && !*run.refresh && v.SourceChanged() {
+		fmt.Fprintln(os.Stderr, "提示：钉钉源库在快照同步后有更新，当前快照可能过期；加 --sync 可刷新快照")
+	}
 	result, renderText, err := run.query(&querySession{v: v, r: r, path: path, uid: uid})
 	if err != nil {
 		return queryError(err)
@@ -1233,6 +1247,9 @@ func messageLine(m reader.Message, withConv, showMid bool) string {
 		b.WriteString("[" + m.ConversationTitle + "] ")
 	}
 	b.WriteString(m.CreatedAtStr)
+	if m.RecallStatus != 0 {
+		b.WriteString(" [已撤回]")
+	}
 	if m.IsSystem {
 		b.WriteString(" [系统]")
 	}

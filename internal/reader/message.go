@@ -171,6 +171,7 @@ type Message struct {
 	quoteCid    string
 	quoteMid    int64
 	actionURL   string
+	myReaction  bool
 }
 
 const msgCols = `mid, cid, senderId, createdAt, contentType, content, recallStatus, atIds, attachments, creatorType, extension`
@@ -216,6 +217,9 @@ func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, 
 	rowExt := jsonObject(extRaw)
 
 	text, card := contentText(ct, content, rowExt, attRaw)
+	if withQuote && ct == CTRichText {
+		text = r.richTextText(cid, content, text)
+	}
 	ownText := text
 	var quote *Quote
 	if withQuote {
@@ -243,7 +247,7 @@ func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, 
 		RecallStatus: recall, AtIDs: map[string]string{}, Card: card,
 		Quote: quote, Reactions: reactions, ownText: cleanText(ownText),
 		Media: parseMedia(ct, content, attRaw), Contact: parseContact(ct, content), Ding: parseDing(ct, content),
-		actionURL: actionURL,
+		actionURL: actionURL, myReaction: reactedByMe(rowExt, r.myUID),
 	}
 	m.ContentTypeName = typeName(ct, content, rowExt, attRaw)
 	if ct == CTWorkCard && card == nil {
@@ -420,6 +424,61 @@ func richText(content map[string]any) string {
 		return t
 	}
 	return sqlitex.Str(ext["desc"])
+}
+
+func (r *Reader) richTextText(cid string, content map[string]any, fallback string) string {
+	ext := firstAttachmentExt(content)
+	md := sqlitex.Str(ext["markdown"])
+	origMid := sqlitex.Int(ext["md_original_mid"])
+	if md == "" || origMid == 0 {
+		return fallback
+	}
+	origCID := sqlitex.Str(ext["md_original_cid"])
+	if origCID == "" {
+		origCID = cid
+	}
+	table := r.cidTable[origCID]
+	if table == "" {
+		table = r.cidTable[cid]
+	}
+	if table == "" {
+		return fallback
+	}
+	full := r.lookupOriginalCached(table, origCID, origMid)
+	if strings.TrimSpace(full) == "" {
+		return fallback
+	}
+	if replaced := richTextWithOriginal(md, full); replaced != "" {
+		return replaced
+	}
+	return fallback
+}
+
+func richTextWithOriginal(md, full string) string {
+	lines := strings.Split(md, "\n")
+	sep := -1
+	for i, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "---") {
+			sep = i
+			break
+		}
+	}
+	if sep < 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, line := range strings.Split(strings.ReplaceAll(full, "\r\n", "\n"), "\n") {
+		if strings.TrimSpace(line) == "" {
+			b.WriteString("> \n")
+			continue
+		}
+		b.WriteString("> " + line + "\n")
+	}
+	b.WriteString("\n")
+	for _, line := range lines[sep+1:] {
+		b.WriteString(line + "\n")
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func interactiveActionURL(content map[string]any) string {
@@ -666,6 +725,32 @@ func parseReactions(rowExt map[string]any) *Reactions {
 	return &Reactions{EmotionCount: count, SampleEmotions: list}
 }
 
+func reactedByMe(rowExt map[string]any, myUID int64) bool {
+	if myUID == 0 {
+		return false
+	}
+	inter := asMap(rowExt["interaction"])
+	for _, raw := range asSlice(inter["sampleEmotions"]) {
+		for _, uid := range asSlice(asMap(raw)["uids"]) {
+			if sqlitex.Int(uid) == myUID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isNoReplyContent(m *Message) bool {
+	if m == nil || m.IsSystem {
+		return true
+	}
+	switch m.ContentType {
+	case CTSchedule, CTInteractiveCard, CTMiniAppCard:
+		return true
+	}
+	return false
+}
+
 func reactionsLine(r *Reactions) string {
 	if r == nil {
 		return ""
@@ -721,13 +806,30 @@ func (r *Reader) resolveQuote(ct int64, cid string, rowExt map[string]any) *Quot
 }
 
 func (r *Reader) lookupQuoteCached(table, sourceCID string, sourceMid int64) *Quote {
+	hit := r.quoteHit(table, sourceCID, sourceMid)
+	if hit == nil {
+		return nil
+	}
+	return hit.quote
+}
+
+func (r *Reader) lookupOriginalCached(table, sourceCID string, sourceMid int64) string {
+	hit := r.quoteHit(table, sourceCID, sourceMid)
+	if hit == nil {
+		return ""
+	}
+	return hit.full
+}
+
+func (r *Reader) quoteHit(table, sourceCID string, sourceMid int64) *quoteHit {
 	key := table + "/" + sourceCID + "/" + strconv.FormatInt(sourceMid, 10)
 	if hit, ok := r.quoteCache[key]; ok {
-		return hit.quote
+		return hit
 	}
-	quote := r.lookupQuote(table, sourceMid, sourceCID)
-	r.quoteCache[key] = &quoteHit{quote: quote}
-	return quote
+	quote, full := r.lookupQuote(table, sourceMid, sourceCID)
+	hit := &quoteHit{quote: quote, full: full}
+	r.quoteCache[key] = hit
+	return hit
 }
 
 func (r *Reader) resolveMessageQuote(m *Message) {
@@ -742,7 +844,7 @@ func (r *Reader) resolveMessageQuote(m *Message) {
 	m.Text = cleanText(quoteLine(quote) + "\n" + m.Text)
 }
 
-func (r *Reader) lookupQuote(table string, mid int64, sourceCID string) *Quote {
+func (r *Reader) lookupQuote(table string, mid int64, sourceCID string) (*Quote, string) {
 	r.quoteLookups++
 	var cid, sender, created, ct, content, atts, ext any
 	extCol := `extension`
@@ -752,7 +854,7 @@ func (r *Reader) lookupQuote(table string, mid int64, sourceCID string) *Quote {
 	query := `SELECT cid, senderId, createdAt, contentType, content, attachments, ` + extCol + ` FROM "` + table + `" WHERE mid = ? AND cid = ? AND recallStatus = 0 LIMIT 1`
 	row := r.db.QueryRow(query, mid, sourceCID)
 	if err := row.Scan(&cid, &sender, &created, &ct, &content, &atts, &ext); err != nil {
-		return nil
+		return nil, ""
 	}
 	contentMap := jsonObject(sqlitex.Str(content))
 	rowExt := jsonObject(sqlitex.Str(ext))
@@ -761,6 +863,7 @@ func (r *Reader) lookupQuote(table string, mid int64, sourceCID string) *Quote {
 	if text == "" {
 		text = "[" + typeName(sqlitex.Int(ct), contentMap, rowExt, sqlitex.Str(atts)) + "]"
 	}
+	full := text
 	if truncated := truncRunes(text, 100); truncated != text {
 		text = truncated + "…"
 	}
@@ -772,7 +875,7 @@ func (r *Reader) lookupQuote(table string, mid int64, sourceCID string) *Quote {
 		Mid: mid, CID: resultCID, SenderID: sqlitex.Int(sender),
 		SenderName:   cleanText(r.UserName(resultCID, sqlitex.Int(sender))),
 		CreatedAtStr: formatMS(sqlitex.Int(created)), Text: text,
-	}
+	}, full
 }
 
 func typeName(ct int64, content, rowExt map[string]any, attRaw string) string {

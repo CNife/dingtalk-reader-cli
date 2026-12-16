@@ -1141,7 +1141,7 @@ func TestAwaitingIncludesArchivedAndBots(t *testing.T) {
 		t.Fatalf("archived awaiting missing: %+v", list)
 	}
 	total, convs, err := r.Conversations(ConvQuery{AwaitingReply: true, IncludeArchived: true, Limit: 50})
-	if err != nil || total != 3 {
+	if err != nil || total != 2 {
 		t.Fatalf("awaiting include-archived total=%d convs=%+v err=%v", total, convs, err)
 	}
 	total, convs, err = r.Conversations(ConvQuery{AwaitingReply: true, IncludeArchived: true, NoBots: true, Limit: 50})
@@ -1150,7 +1150,7 @@ func TestAwaitingIncludesArchivedAndBots(t *testing.T) {
 	}
 	for _, c := range convs {
 		if c.CID == f.cids["bot"] {
-			t.Fatalf("bot awaiting leaked with --no-bots: %+v", convs)
+			t.Fatalf("bot awaiting leaked by default: %+v", convs)
 		}
 	}
 }
@@ -1162,7 +1162,7 @@ func TestAwaitingReplies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(list) != 2 || list[0].CID != f.cids["bot"] {
+	if len(list) != 1 || list[0].CID != f.cids["single"] {
 		t.Fatalf("awaiting = %+v", list)
 	}
 	byCID := map[string]Awaiting{}
@@ -1172,11 +1172,11 @@ func TestAwaitingReplies(t *testing.T) {
 	if a := byCID[f.cids["single"]]; a.LastMID != 5 || a.Reason != "单聊未回复" {
 		t.Fatalf("single awaiting = %+v", list)
 	}
-	if _, ok := byCID[f.cids["bot"]]; !ok {
-		t.Fatalf("bot awaiting missing: %+v", list)
+	if _, ok := byCID[f.cids["bot"]]; ok {
+		t.Fatalf("bot awaiting leaked: %+v", list)
 	}
 	total, convs, err := r.Conversations(ConvQuery{AwaitingReply: true, Limit: 50})
-	if err != nil || total != 2 {
+	if err != nil || total != 1 {
 		t.Fatalf("awaiting conversations total=%d convs=%+v err=%v", total, convs, err)
 	}
 	foundSingle := false
@@ -1209,7 +1209,7 @@ func TestAwaitingReplies(t *testing.T) {
 		t.Fatal(err)
 	}
 	list, err = r.AwaitingReplies()
-	if err != nil || len(list) != 3 {
+	if err != nil || len(list) != 2 {
 		t.Fatalf("group awaiting = %+v err=%v", list, err)
 	}
 	foundGroup := false
@@ -1238,7 +1238,7 @@ func TestAwaitingReplies(t *testing.T) {
 	}
 	defer r.Close()
 	list, err = r.AwaitingReplies()
-	if err != nil || len(list) != 2 {
+	if err != nil || len(list) != 1 {
 		t.Fatalf("after reply awaiting = %+v err=%v", list, err)
 	}
 	foundSingle = false
@@ -1798,5 +1798,174 @@ func TestSameTimestampOrdersByMidAcrossPages(t *testing.T) {
 	}
 	if total, msgs, err := r.Messages("", Query{MentionsMe: true, Limit: 1}); err != nil || total != 2 || len(msgs) != 1 || msgs[0].ID != 3 {
 		t.Fatalf("cross mention total=%d msgs=%+v err=%v", total, msgs, err)
+	}
+}
+
+func TestRichTextQuoteResolvesFullOriginal(t *testing.T) {
+	f := buildFixture(t)
+	db, err := sqlitex.Open(f.path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig := "要上线的数据集：\nAlphaGenomeAtlas：/mnt/download/AlphaGenomeAtlas\nVarisk：/mnt/genos100-new/integrated_expansion_20261109_v1/dataset.parquet"
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+		110, f.cids["group"], "77777777", f.base.UnixMilli()+110000,
+		`{"text":`+strconv.Quote(orig)+`}`)
+	md := "> ###### 张三\n> 要上线的数据集：\n> AlphaGenomeAtlas：/mnt/download/AlphaGenomeAtlas\n> Varisk：...\n\n---------------\n#### 请核对列表"
+	ext := `{"markdown":` + strconv.Quote(md) + `,"md_original_mid":"110","md_original_cid":"` + f.cids["group"] + `"}`
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1200, ?, 0, '', '', 0, '')`,
+		111, f.cids["group"], "77777777", f.base.UnixMilli()+111000,
+		`{"attachments":[{"type":1200,"extension":`+strconv.Quote(ext)+`}]}`)
+	missing := `{"markdown":"> ###### 张三\n> 回退片段\n\n---------------\n#### 回退","md_original_mid":"999999","md_original_cid":"` + f.cids["group"] + `"}`
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1200, ?, 0, '', '', 0, '')`,
+		112, f.cids["group"], "77777777", f.base.UnixMilli()+112000,
+		`{"attachments":[{"type":1200,"extension":`+strconv.Quote(missing)+`}]}`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := openFixture(t, f)
+	defer r.Close()
+	_, msgs, err := r.Messages(f.cids["group"], Query{Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[int64]Message{}
+	for _, m := range msgs {
+		byID[m.ID] = m
+	}
+	wantFull := "> 要上线的数据集：\n> AlphaGenomeAtlas：/mnt/download/AlphaGenomeAtlas\n> Varisk：/mnt/genos100-new/integrated_expansion_20261109_v1/dataset.parquet\n\n#### 请核对列表"
+	if got := byID[111].Text; got != wantFull {
+		t.Fatalf("rich text quote = %q, want %q", got, wantFull)
+	}
+	if got, want := byID[112].Text, "> 回退片段\n\n#### 回退"; got != want {
+		t.Fatalf("missing original fallback = %q, want %q", got, want)
+	}
+	total, hits, err := r.Search("integrated_expansion_20261109_v1", Query{Limit: 50})
+	if err != nil || total != 2 || len(hits) != 2 {
+		t.Fatalf("search full rich quote total=%d hits=%+v err=%v", total, hits, err)
+	}
+}
+
+func TestAwaitingReplyFiltersNoise(t *testing.T) {
+	f := buildFixture(t)
+	db, err := sqlitex.Open(f.path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv := func(cid, title string, last int64) {
+		insert(t, db, `INSERT INTO tbconversation VALUES (?, 2, ?, 2, ?, ?, 0, 0, 0, 0, '', 1)`,
+			cid, title, f.base.UnixMilli(), last)
+	}
+	ms := func(offset int64) int64 { return f.base.UnixMilli() + offset*1000 }
+	at := `{"42424242":"我"}`
+	conv("reacted-me", "我回应过", ms(120000))
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, ?, '', 0, ?)`,
+		201, "reacted-me", "77777777", ms(120000), `{"text":"@你 请确认"}`, at,
+		`{"interaction":{"emotionCount":1,"sampleEmotions":[{"name":"OK","count":1,"uids":[42424242]}]}}`)
+	conv("reacted-other", "别人回应过", ms(120000))
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, ?, '', 0, ?)`,
+		202, "reacted-other", "77777777", ms(120000), `{"text":"@你 请确认"}`, at,
+		`{"interaction":{"emotionCount":1,"sampleEmotions":[{"name":"OK","count":1,"uids":[99999999]}]}}`)
+	conv("card-mention", "卡片提醒", ms(120000))
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 2950, ?, 0, ?, '', 0, ?)`,
+		203, "card-mention", "77777777", ms(120000),
+		`{"attachments":[{"type":2950,"extension":{"LastMessageI18n":{"zh_CN":"日程提醒"}}}]}`, at,
+		`{"biz_custom_title":"日程提醒"}`)
+	conv("bot-sender", "机器人@我", ms(120000))
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, ?, '', 0, '')`,
+		204, "bot-sender", "88888888", ms(120000), `{"text":"@你 自动通知"}`, at)
+	old := f.base.UnixMilli() - 8*24*3600*1000
+	conv("old-mention", "旧@我", old)
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, ?, '', 0, '')`,
+		205, "old-mention", "77777777", old, `{"text":"@你 旧消息"}`, at)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := openFixture(t, f)
+	defer r.Close()
+	list, err := r.AwaitingReplies()
+	if err != nil {
+		t.Fatal(err)
+	}
+	byCID := map[string]Awaiting{}
+	for _, a := range list {
+		byCID[a.CID] = a
+	}
+	if _, ok := byCID["reacted-other"]; !ok {
+		t.Fatalf("awaiting filtered by another user's reaction: %+v", list)
+	}
+	for _, cid := range []string{"reacted-me", "card-mention", "bot-sender", "old-mention"} {
+		if _, ok := byCID[cid]; ok {
+			t.Fatalf("awaiting leaked %s: %+v", cid, list)
+		}
+	}
+	total, convs, err := r.Conversations(ConvQuery{AwaitingReply: true, AwaitingSince: "all", IncludeArchived: true, Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundOld := false
+	for _, c := range convs {
+		if c.CID == "old-mention" {
+			foundOld = true
+		}
+		if c.CID == "reacted-me" || c.CID == "card-mention" || c.CID == "bot-sender" {
+			t.Fatalf("awaiting all leaked noise %s: %+v", c.CID, convs)
+		}
+	}
+	if !foundOld || total == 0 {
+		t.Fatalf("awaiting all missing old mention total=%d convs=%+v", total, convs)
+	}
+	if _, _, err := r.Conversations(ConvQuery{AwaitingReply: true, AwaitingSince: "nonsense"}); err == nil {
+		t.Fatal("invalid awaiting-since accepted")
+	}
+}
+
+func TestIncludeRecalledMessagesSearchAndAround(t *testing.T) {
+	f := buildFixture(t)
+	r := openFixture(t, f)
+	defer r.Close()
+	_, msgs, err := r.Messages(f.cids["single"], Query{Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range msgs {
+		if m.ID == 3 || m.RecallStatus != 0 {
+			t.Fatalf("default messages exposed recalled: %+v", msgs)
+		}
+	}
+	_, msgs, err = r.Messages(f.cids["single"], Query{Limit: 50, IncludeRecalled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, m := range msgs {
+		if m.ID == 3 {
+			found = m.RecallStatus == 1 && m.Text == "这条已撤回"
+		}
+	}
+	if !found {
+		t.Fatalf("include-recalled messages missing recalled row: %+v", msgs)
+	}
+	if total, hits, err := r.Search("这条已撤回", Query{Limit: 50}); err != nil || total != 0 || len(hits) != 0 {
+		t.Fatalf("default search exposed recalled total=%d hits=%+v err=%v", total, hits, err)
+	}
+	if total, hits, err := r.Search("这条已撤回", Query{Limit: 50, IncludeRecalled: true}); err != nil || total != 1 || len(hits) != 1 || hits[0].ID != 3 {
+		t.Fatalf("include-recalled search total=%d hits=%+v err=%v", total, hits, err)
+	}
+	if _, _, err := r.Around(f.cids["single"], 3, 1, false); err == nil {
+		t.Fatal("default around exposed recalled message")
+	}
+	total, around, err := r.AroundRecalled(f.cids["single"], 3, 1, false, true)
+	if err != nil || len(around) != 3 {
+		t.Fatalf("include-recalled around total=%d msgs=%+v err=%v", total, around, err)
+	}
+	found = false
+	for _, m := range around {
+		if m.ID == 3 && m.RecallStatus == 1 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("include-recalled around missing recalled anchor: %+v", around)
 	}
 }

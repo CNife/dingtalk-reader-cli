@@ -215,6 +215,33 @@ func (v *Vault) SyncedAt() int64 {
 	return v.state.SyncedAt
 }
 
+func (v *Vault) SourceChanged() bool {
+	if v.state.Fingerprint == "" {
+		return false
+	}
+	p, err := v.readPointer()
+	if err != nil {
+		return false
+	}
+	var dirs []string
+	if v.dingtalkDir != "" {
+		dirs = append(dirs, v.dingtalkDir)
+	} else {
+		for _, a := range discoverAccounts() {
+			dirs = append(dirs, a.dir)
+		}
+	}
+	if len(dirs) == 0 {
+		return false
+	}
+	for _, dir := range dirs {
+		if fp := fingerprint(dir, p.UID); fp != "" && fp == v.state.Fingerprint {
+			return false
+		}
+	}
+	return true
+}
+
 func (v *Vault) Current() (string, string, error) {
 	p, err := v.readPointer()
 	if err != nil {

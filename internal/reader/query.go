@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/CNife/dingtalk-reader-cli/internal/sqlitex"
 )
@@ -19,6 +20,7 @@ type ConvQuery struct {
 	NoBots          bool
 	ProjectOnly     bool
 	ActiveSince     string
+	AwaitingSince   string
 	IncludeArchived bool
 	Limit           int
 	Offset          int
@@ -27,17 +29,18 @@ type ConvQuery struct {
 var ErrInvalidQuery = errors.New("参数错误")
 
 type Query struct {
-	Date        string
-	From        string
-	To          string
-	CID         string
-	Sender      string
-	MentionsMe  bool
-	MentionsAll bool
-	NoBots      bool
-	Type        string
-	Limit       int
-	Offset      int
+	Date            string
+	From            string
+	To              string
+	CID             string
+	Sender          string
+	MentionsMe      bool
+	MentionsAll     bool
+	NoBots          bool
+	Type            string
+	IncludeRecalled bool
+	Limit           int
+	Offset          int
 }
 
 type Awaiting struct {
@@ -73,7 +76,22 @@ func (r *Reader) Conversations(q ConvQuery) (int, []Conversation, error) {
 	kw := strings.ToLower(strings.TrimSpace(q.Keyword))
 	var awaiting map[string]*Awaiting
 	if q.AwaitingReply {
-		list, err := r.AwaitingReplies()
+		since := strings.TrimSpace(q.AwaitingSince)
+		hasSince := true
+		var sinceMS int64
+		switch {
+		case strings.EqualFold(since, "all"):
+			hasSince = false
+		case since == "":
+			sinceMS = defaultAwaitingSince()
+		default:
+			v, err := parseInstant(since)
+			if err != nil {
+				return 0, nil, fmt.Errorf("%w：%v", ErrInvalidQuery, err)
+			}
+			sinceMS = v
+		}
+		list, err := r.awaitingRepliesSince(sinceMS, hasSince)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -174,8 +192,11 @@ func mentionsMatch(m Message, q Query) bool {
 }
 
 func (r *Reader) messageConds(cid string, from, to int64, hasFrom, hasTo bool, q Query, senders []int64) (string, []any) {
-	conds := []string{"recallStatus = 0"}
+	conds := []string{"1 = 1"}
 	var args []any
+	if !q.IncludeRecalled {
+		conds = append(conds, "recallStatus = 0")
+	}
 	if cid != "" {
 		conds = append(conds, "cid = ?")
 		args = append(args, cid)
@@ -492,6 +513,10 @@ func (r *Reader) SearchTerms(terms []string, q Query) (int, []Message, error) {
 }
 
 func (r *Reader) Around(cid string, mid int64, context int, noBots bool) (int, []Message, error) {
+	return r.AroundRecalled(cid, mid, context, noBots, false)
+}
+
+func (r *Reader) AroundRecalled(cid string, mid int64, context int, noBots bool, includeRecalled bool) (int, []Message, error) {
 	if context < 0 {
 		context = 0
 	}
@@ -505,9 +530,13 @@ func (r *Reader) Around(cid string, mid int64, context int, noBots bool) (int, [
 		}
 	}
 	cols := r.columns(table)
+	recallCond := "recallStatus = 0"
+	if includeRecalled {
+		recallCond = "1 = 1"
+	}
 	var target Message
 	found := false
-	rows, err := r.db.Query(`SELECT `+cols+` FROM "`+table+`" WHERE cid = ? AND mid = ? AND recallStatus = 0`, cid, mid)
+	rows, err := r.db.Query(`SELECT `+cols+` FROM "`+table+`" WHERE cid = ? AND mid = ? AND `+recallCond, cid, mid)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -535,7 +564,7 @@ func (r *Reader) Around(cid string, mid int64, context int, noBots bool) (int, [
 			botCond = " AND " + botCond
 		}
 	}
-	beforeQuery := `SELECT ` + cols + ` FROM "` + table + `" WHERE cid = ? AND recallStatus = 0
+	beforeQuery := `SELECT ` + cols + ` FROM "` + table + `" WHERE cid = ? AND ` + recallCond + `
 		AND (createdAt < ? OR (createdAt = ? AND mid < ?))` + botCond + ` ORDER BY createdAt DESC, mid DESC LIMIT ?`
 	beforeArgs := append([]any{cid, target.CreatedAt, target.CreatedAt, mid}, botArgs...)
 	beforeArgs = append(beforeArgs, context)
@@ -546,7 +575,7 @@ func (r *Reader) Around(cid string, mid int64, context int, noBots bool) (int, [
 	for i, j := 0, len(before)-1; i < j; i, j = i+1, j-1 {
 		before[i], before[j] = before[j], before[i]
 	}
-	afterQuery := `SELECT ` + cols + ` FROM "` + table + `" WHERE cid = ? AND recallStatus = 0
+	afterQuery := `SELECT ` + cols + ` FROM "` + table + `" WHERE cid = ? AND ` + recallCond + `
 		AND (createdAt > ? OR (createdAt = ? AND mid > ?))` + botCond + ` ORDER BY createdAt ASC, mid ASC LIMIT ?`
 	afterArgs := append([]any{cid, target.CreatedAt, target.CreatedAt, mid}, botArgs...)
 	afterArgs = append(afterArgs, context)
@@ -573,37 +602,53 @@ func (r *Reader) collect(query string, args ...any) ([]Message, error) {
 }
 
 func (r *Reader) AwaitingReplies() ([]Awaiting, error) {
+	return r.awaitingRepliesSince(defaultAwaitingSince(), true)
+}
+
+func defaultAwaitingSince() int64 {
+	return dayStart(time.Now()).AddDate(0, 0, -7).UnixMilli()
+}
+
+func (r *Reader) awaitingRepliesSince(sinceMS int64, hasSince bool) ([]Awaiting, error) {
 	out := []Awaiting{}
 	for i := range r.convs {
 		c := &r.convs[i]
+		if c.IsBot {
+			continue
+		}
 		table := r.cidTable[c.CID]
 		if table == "" {
 			continue
 		}
+		var m *Message
+		var err error
+		reason := ""
 		switch c.Type {
 		case "single":
-			m, err := r.newestVisible(table, c.CID)
-			if err != nil {
-				return nil, err
-			}
-			if m == nil || m.IsMine {
-				continue
-			}
-			out = append(out, awaitingOf(c, m, "单聊未回复"))
+			m, err = r.newestVisible(table, c.CID)
+			reason = "单聊未回复"
 		case "group":
-			m, err := r.newestMention(table, c.CID)
-			if err != nil {
-				return nil, err
-			}
-			if m == nil {
-				continue
-			}
+			m, err = r.newestMention(table, c.CID)
+			reason = "群里@我未回复"
+		default:
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if m == nil || m.IsMine || isNoReplyContent(m) || r.isBotSender(m.SenderID) || m.myReaction {
+			continue
+		}
+		if hasSince && m.CreatedAt < sinceMS {
+			continue
+		}
+		if c.Type == "group" {
 			lastMineAt, lastMineMID := r.latestMine(table, c.CID)
 			if lastMineAt > m.CreatedAt || (lastMineAt == m.CreatedAt && lastMineMID > m.ID) {
 				continue
 			}
-			out = append(out, awaitingOf(c, m, "群里@我未回复"))
 		}
+		out = append(out, awaitingOf(c, m, reason))
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].LastTime != out[j].LastTime {
