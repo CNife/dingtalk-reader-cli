@@ -16,8 +16,6 @@ import (
 	"github.com/CNife/dingtalk-reader-cli/internal/vault"
 )
 
-const version = "0.1.0"
-
 const (
 	exitOK         = 0
 	exitError      = 1
@@ -111,12 +109,18 @@ const statusUsage = `用法:
 `
 
 const versionUsage = `用法:
-  dingtalk-reader version
+  dingtalk-reader version [参数]
 
-输出版本号。
+输出版本号，默认输出单行版本号。
+
+参数:
+  -v                   输出详细版本信息（版本、commit、构建时间与 Go 版本）
+  --format json        输出 JSON 对象（version、commit、date、go_version、dirty）
 
 示例:
   dingtalk-reader version
+  dingtalk-reader version -v
+  dingtalk-reader version --format json
   dingtalk-reader version --help
 
 ` + globalHelp + `
@@ -307,7 +311,7 @@ func run(args []string) int {
 			fmt.Print(rootUsage)
 			return exitOK
 		case "version":
-			fmt.Println(version)
+			fmt.Println(currentVersion().Version)
 			return exitOK
 		}
 	}
@@ -376,13 +380,29 @@ func commandVersion(args []string) int {
 	if err != nil {
 		return usageError(versionUsage, err)
 	}
+	formatSet := false
+	formatValue := ""
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "format" {
+			formatSet = true
+			formatValue = g.format
+		}
+	})
 	if err := validateFormat(g); err != nil {
 		return usageError(versionUsage, err)
 	}
 	if len(positionals) > 0 {
 		return usageError(versionUsage, fmt.Errorf("version 不接受参数: %s", strings.Join(positionals, " ")))
 	}
-	fmt.Println(version)
+	info := currentVersion()
+	if formatSet && formatValue == "json" {
+		return outputJSON(info)
+	}
+	if g.verbose {
+		fmt.Println(formatVersion(info))
+		return exitOK
+	}
+	fmt.Println(info.Version)
 	return exitOK
 }
 
@@ -1429,7 +1449,7 @@ func usageError(usage string, err error) int {
 		return exitOK
 	}
 	if errors.Is(err, errVersion) {
-		fmt.Println(version)
+		fmt.Println(currentVersion().Version)
 		return exitOK
 	}
 	fmt.Fprintln(os.Stderr, "错误:", err)
