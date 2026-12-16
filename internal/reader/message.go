@@ -220,6 +220,7 @@ func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, 
 	rowExt := jsonObject(extRaw)
 
 	text, card := contentText(ct, content, rowExt, attRaw)
+	rawText := text
 	richFallback := text
 	richPending := false
 	if ct == CTRichText {
@@ -286,7 +287,7 @@ func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, 
 			}
 		}
 	}
-	if strings.Contains(ownText, "@所有人") {
+	if strings.Contains(rawText, "@所有人") {
 		m.MentionsAll = true
 	}
 

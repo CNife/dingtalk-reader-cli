@@ -2076,3 +2076,96 @@ func TestAwaitingSkipsCardsAndKeepsVoice(t *testing.T) {
 		t.Fatalf("awaiting-since all rejected without awaiting-reply: %v", err)
 	}
 }
+
+func TestRichTextQuoteDoesNotLeakMentions(t *testing.T) {
+	f := buildFixture(t)
+	db, err := sqlitex.Open(f.path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const cid = "g-quote-mention"
+	now := f.base.UnixMilli() + 60000*1000
+	insert(t, db, `INSERT INTO tbconversation VALUES (?, 2, ?, 2, ?, ?, 0, 0, 0, 0, '', 1)`,
+		cid, "引用提及群", now, now)
+	originalKeyword := "QUOTE_ORIG_ONLY_9527"
+	ownTail := "OWN_TAIL_888"
+	orig := "引用原文" + originalKeyword + strings.Repeat("甲", 120) + " @所有人"
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+		145, cid, "77777777", now-2000, `{"text":`+strconv.Quote(orig)+`}`)
+	md := "> ###### 张三\n> 引用原文\n\n---------------\n#### " + ownTail
+	ext := `{"markdown":` + strconv.Quote(md) + `,"md_original_mid":"145","md_original_cid":"` + cid + `"}`
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1200, ?, 0, ?, '', 0, '')`,
+		146, cid, "77777777", now-1000,
+		`{"attachments":[{"type":1200,"extension":`+strconv.Quote(ext)+`}]}`,
+		`{"`+f.myUID+`":"我"}`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := openFixture(t, f)
+	_, msgs, err := r.Messages(cid, Query{Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var target *Message
+	for i := range msgs {
+		if msgs[i].ID == 146 {
+			target = &msgs[i]
+		}
+	}
+	if target == nil {
+		t.Fatalf("missing rich quote message: %+v", msgs)
+	}
+	if !target.MentionsMe || target.MentionsAll {
+		t.Fatalf("rich quote mentions = me:%v all:%v text:%q", target.MentionsMe, target.MentionsAll, target.Text)
+	}
+	if !strings.Contains(target.Text, originalKeyword) || !strings.Contains(target.Text, ownTail) {
+		t.Fatalf("rich quote text not expanded: %q", target.Text)
+	}
+	_, allMentions, err := r.Messages("", Query{MentionsAll: true, Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range allMentions {
+		if m.ID == 146 {
+			t.Fatalf("rich quote leaked mentions-all: %+v", m)
+		}
+	}
+	_, meMentions, err := r.Messages("", Query{MentionsMe: true, Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundMe := false
+	for _, m := range meMentions {
+		if m.ID == 146 {
+			foundMe = strings.Contains(m.Text, originalKeyword) && strings.Contains(m.Text, ownTail)
+		}
+	}
+	if !foundMe {
+		t.Fatalf("mentions-me rich quote missing or unexpanded: %+v", meMentions)
+	}
+	total, hits, err := r.Search(originalKeyword, Query{MentionsMe: true, Limit: 50})
+	if err != nil || total != 1 || len(hits) != 1 || hits[0].ID != 146 {
+		t.Fatalf("search mentions-me rich quote total=%d hits=%+v err=%v", total, hits, err)
+	}
+	total, hits, err = r.Search(ownTail, Query{MentionsAll: true, Limit: 50})
+	if err != nil || total != 0 || len(hits) != 0 {
+		t.Fatalf("search mentions-all leaked rich quote total=%d hits=%+v err=%v", total, hits, err)
+	}
+	total, hits, err = r.Search(ownTail, Query{MentionsMe: true, Limit: 50})
+	if err != nil || total != 1 || len(hits) != 1 || hits[0].ID != 146 {
+		t.Fatalf("search mentions-me own tail total=%d hits=%+v err=%v", total, hits, err)
+	}
+	list, err := r.AwaitingReplies()
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundAwaiting := false
+	for _, a := range list {
+		if a.CID == cid && a.LastMID == 146 {
+			foundAwaiting = true
+		}
+	}
+	if !foundAwaiting {
+		t.Fatalf("awaiting dropped rich quote mention: %+v", list)
+	}
+}

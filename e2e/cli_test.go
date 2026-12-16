@@ -2075,6 +2075,94 @@ func TestCLIRichTextQuoteFullOriginal(t *testing.T) {
 	}
 }
 
+func TestCLISnapshotStaleWarningWithDingTalkDir(t *testing.T) {
+	home := t.TempDir()
+	acct := filepath.Join(t.TempDir(), testUID+"_v2")
+	plain := filepath.Join(t.TempDir(), "plain.db")
+	rawDB, _, _ := buildPlain(t, plain, false, testUID)
+	mustWrite(t, filepath.Join(acct, "DBFiles", "dingtalk.db"), encryptPages([]byte(testV2Key), rawDB))
+	dataDir := filepath.Join(t.TempDir(), "data")
+	stdout, stderr, code := runCLI(t, home, "sync", "--data", dataDir, "--dingtalk-dir", acct)
+	if code != 0 {
+		t.Fatalf("sync exit=%d stderr=%s", code, stderr)
+	}
+	if strings.Contains(stdout, acct) || strings.Contains(stderr, acct) {
+		t.Fatalf("sync leaked source path out=%s stderr=%s", stdout, stderr)
+	}
+	statePath := filepath.Join(dataDir, "sync_state.json")
+	b, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var legacy map[string]any
+	if err := json.Unmarshal(b, &legacy); err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range legacy {
+		if s, ok := v.(string); ok && filepath.Clean(s) == filepath.Clean(acct) {
+			delete(legacy, k)
+		}
+	}
+	if legacy["fingerprint"] == nil {
+		t.Fatalf("legacy state lost fingerprint: %s", b)
+	}
+	b, err = json.MarshalIndent(legacy, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, code = runCLI(t, home, "sync", "--data", dataDir, "--dingtalk-dir", acct)
+	if code != 0 {
+		t.Fatalf("second sync exit=%d stderr=%s", code, stderr)
+	}
+	var res struct {
+		Skipped bool `json:"skipped"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &res); err != nil || !res.Skipped {
+		t.Fatalf("second sync not skipped: out=%s err=%v", stdout, err)
+	}
+	if strings.Contains(stdout, acct) || strings.Contains(stderr, acct) {
+		t.Fatalf("skipped sync leaked source path out=%s stderr=%s", stdout, stderr)
+	}
+	if _, stderr, code = runCLI(t, home, "conversations", "--data", dataDir); code != 0 || strings.Contains(stderr, "提示") {
+		t.Fatalf("fresh conversations exit=%d stderr=%s", code, stderr)
+	}
+	source := filepath.Join(acct, "DBFiles", "dingtalk.db")
+	future := time.Now().Add(time.Hour)
+	if err := os.Chtimes(source, future, future); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, code = runCLI(t, home, "conversations", "--data", dataDir)
+	if code != 0 || !strings.Contains(stderr, "提示") {
+		t.Fatalf("stale conversations exit=%d out=%s stderr=%s", code, stdout, stderr)
+	}
+	if strings.Contains(stdout, acct) || strings.Contains(stderr, acct) {
+		t.Fatalf("stale conversations leaked source path out=%s stderr=%s", stdout, stderr)
+	}
+	var tmp struct {
+		Conversations []json.RawMessage `json:"conversations"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &tmp); err != nil {
+		t.Fatalf("stale stdout is not pure JSON: %v: %s", err, stdout)
+	}
+	stdout, stderr, code = runCLI(t, home, "status", "--data", dataDir)
+	if code != 0 || strings.Contains(stderr, "提示") || strings.Contains(stdout, acct) || strings.Contains(stderr, acct) {
+		t.Fatalf("status exit=%d out=%s stderr=%s", code, stdout, stderr)
+	}
+	stdout, stderr, code = runCLI(t, home, "sync", "--data", dataDir, "--dingtalk-dir", acct)
+	if code != 0 {
+		t.Fatalf("refresh sync exit=%d stderr=%s", code, stderr)
+	}
+	if strings.Contains(stdout, acct) || strings.Contains(stderr, acct) {
+		t.Fatalf("refresh sync leaked source path out=%s stderr=%s", stdout, stderr)
+	}
+	if _, stderr, code = runCLI(t, home, "conversations", "--data", dataDir); code != 0 || strings.Contains(stderr, "提示") {
+		t.Fatalf("refreshed conversations exit=%d stderr=%s", code, stderr)
+	}
+}
+
 func TestCLISnapshotStaleWarning(t *testing.T) {
 	home, dataDir := setupFeature(t)
 	if _, stderr, code := runCLI(t, home, "conversations", "--data", dataDir); code != 0 || strings.Contains(stderr, "提示") {
