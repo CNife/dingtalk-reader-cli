@@ -380,20 +380,22 @@ func commandVersion(args []string) int {
 	if err != nil {
 		return usageError(versionUsage, err)
 	}
+	formatSet := false
+	formatValue := ""
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "format" {
+			formatSet = true
+			formatValue = g.format
+		}
+	})
 	if err := validateFormat(g); err != nil {
 		return usageError(versionUsage, err)
 	}
 	if len(positionals) > 0 {
 		return usageError(versionUsage, fmt.Errorf("version 不接受参数: %s", strings.Join(positionals, " ")))
 	}
-	formatSet := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "format" {
-			formatSet = true
-		}
-	})
 	info := currentVersion()
-	if formatSet && g.format == "json" {
+	if formatSet && formatValue == "json" {
 		return outputJSON(info)
 	}
 	if g.verbose {

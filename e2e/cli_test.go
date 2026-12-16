@@ -1030,17 +1030,156 @@ func TestCLIOptionParsing(t *testing.T) {
 	}
 }
 
+func gitOutput(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func copyWorkingTree(t *testing.T, dst string) {
+	t.Helper()
+	src := moduleRoot()
+	err := filepath.WalkDir(src, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		if rel == ".git" || strings.HasPrefix(rel, ".git"+string(filepath.Separator)) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(target, data, 0o644)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func buildCLI(t *testing.T, dir, bin string) {
+	t.Helper()
+	cmd := exec.Command("go", "build", "-trimpath", "-o", bin, "./cmd/dingtalk-reader")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v\n%s", err, out)
+	}
+}
+
+func decodeVersionJSON(t *testing.T, out string) struct {
+	Version   string `json:"version"`
+	Commit    string `json:"commit"`
+	Date      string `json:"date"`
+	GoVersion string `json:"go_version"`
+	Dirty     bool   `json:"dirty"`
+} {
+	t.Helper()
+	var info struct {
+		Version   string `json:"version"`
+		Commit    string `json:"commit"`
+		Date      string `json:"date"`
+		GoVersion string `json:"go_version"`
+		Dirty     bool   `json:"dirty"`
+	}
+	if err := json.Unmarshal([]byte(out), &info); err != nil {
+		t.Fatalf("version json invalid: %v\n%s", err, out)
+	}
+	return info
+}
+
+func versionFromBuildInfo(t *testing.T, bin string) struct {
+	Version   string `json:"version"`
+	Commit    string `json:"commit"`
+	Date      string `json:"date"`
+	GoVersion string `json:"go_version"`
+	Dirty     bool   `json:"dirty"`
+} {
+	t.Helper()
+	cmd := exec.Command("go", "version", "-m", bin)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go version -m %s: %v\n%s", bin, err, out)
+	}
+	var modVersion, revision, vcsTime, modified string
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		switch {
+		case fields[0] == "mod" && len(fields) >= 3:
+			modVersion = fields[2]
+		case fields[0] == "build":
+			for _, f := range fields[1:] {
+				switch {
+				case strings.HasPrefix(f, "vcs.revision="):
+					revision = strings.TrimPrefix(f, "vcs.revision=")
+				case strings.HasPrefix(f, "vcs.time="):
+					vcsTime = strings.TrimPrefix(f, "vcs.time=")
+				case strings.HasPrefix(f, "vcs.modified="):
+					modified = strings.TrimPrefix(f, "vcs.modified=")
+				}
+			}
+		}
+	}
+	want := struct {
+		Version   string `json:"version"`
+		Commit    string `json:"commit"`
+		Date      string `json:"date"`
+		GoVersion string `json:"go_version"`
+		Dirty     bool   `json:"dirty"`
+	}{Version: "dev", GoVersion: runtime.Version()}
+	short := revision
+	if len(short) > 7 {
+		short = short[:7]
+	}
+	if short != "" {
+		want.Commit = short
+		want.Date = vcsTime
+		want.Dirty = modified == "true"
+	}
+	if modVersion != "" && modVersion != "(devel)" {
+		want.Version = strings.TrimPrefix(modVersion, "v")
+		if strings.HasSuffix(want.Version, "+dirty") || strings.HasSuffix(want.Version, "-dirty") {
+			want.Dirty = true
+		}
+		return want
+	}
+	if short != "" {
+		want.Version = "dev+" + short
+		if want.Dirty {
+			want.Version += "-dirty"
+		}
+	}
+	return want
+}
+
 func TestCLIVersion(t *testing.T) {
 	home := t.TempDir()
+	want := versionFromBuildInfo(t, binPath)
+	wantVersion := want.Version
 
 	plain, stderr, code := runCLI(t, home, "version")
-	if code != 0 || strings.Count(plain, "\n") != 1 {
-		t.Fatalf("version exit=%d out=%q stderr=%s", code, plain, stderr)
+	if code != 0 || strings.Count(plain, "\n") != 1 || strings.TrimSpace(plain) != wantVersion {
+		t.Fatalf("version exit=%d out=%q want=%q stderr=%s", code, plain, wantVersion, stderr)
 	}
 	v := strings.TrimSpace(plain)
-	if !regexp.MustCompile(`^(dev(\+[0-9a-f]{7}(-dirty)?)?|\d+\.\d+\.\d+([-+][-+0-9A-Za-z.]+)?)$`).MatchString(v) {
-		t.Fatalf("version = %q", v)
-	}
 
 	for _, args := range [][]string{{"--version"}, {"-version"}} {
 		out, stderr, code := runCLI(t, home, args...)
@@ -1049,9 +1188,9 @@ func TestCLIVersion(t *testing.T) {
 		}
 	}
 
+	wantVerbose := regexp.MustCompile("^" + regexp.QuoteMeta(v) + ` \(commit ` + regexp.QuoteMeta(want.Commit) + `, built ` + regexp.QuoteMeta(want.Date) + `, ` + regexp.QuoteMeta(runtime.Version()) + `\)\n$`)
 	verbose, stderr, code := runCLI(t, home, "version", "-v")
-	if code != 0 || strings.Count(verbose, "\n") != 1 || !strings.HasPrefix(verbose, v+" (commit ") ||
-		!strings.Contains(verbose, ", built ") || !strings.Contains(verbose, ", "+runtime.Version()+")") {
+	if code != 0 || !wantVerbose.MatchString(verbose) {
 		t.Fatalf("version -v exit=%d out=%q stderr=%s", code, verbose, stderr)
 	}
 
@@ -1071,33 +1210,75 @@ func TestCLIVersion(t *testing.T) {
 	if len(fields) != 5 {
 		t.Fatalf("version json keys = %v", fields)
 	}
-	if fields["version"] != v {
-		t.Fatalf("version json version = %v, want %q", fields["version"], v)
+	info := decodeVersionJSON(t, jsonOut)
+	if info.Version != want.Version || info.Commit != want.Commit || info.Dirty != want.Dirty || info.Date != want.Date || info.GoVersion != runtime.Version() {
+		t.Fatalf("version json = %+v, want %+v", info, want)
 	}
-	dirtyWant := strings.HasSuffix(v, "-dirty") || strings.HasSuffix(v, "+dirty")
-	if dirty, ok := fields["dirty"].(bool); !ok || dirty != dirtyWant {
-		t.Fatalf("version json dirty = %v (version %q)", fields["dirty"], v)
-	}
-	if goVersion, _ := fields["go_version"].(string); goVersion != runtime.Version() {
-		t.Fatalf("version json go_version = %v", fields["go_version"])
-	}
-	if strings.HasPrefix(v, "dev+") {
-		sha := strings.TrimSuffix(strings.TrimPrefix(v, "dev+"), "-dirty")
-		if fields["commit"] != sha || fields["date"] == "" {
-			t.Fatalf("version json commit/date = %v/%v", fields["commit"], fields["date"])
-		}
-	} else if v != "dev" {
-		if commit, _ := fields["commit"].(string); len(commit) != 7 {
-			t.Fatalf("version json commit = %v", fields["commit"])
-		}
-		if date, _ := fields["date"].(string); date == "" {
-			t.Fatalf("version json date empty: %s", jsonOut)
+
+	for _, args := range [][]string{
+		{"version", "--format", "text"},
+		{"version", "--format="},
+		{"version", "--format", ""},
+		{"--format=", "version"},
+	} {
+		textOut, stderr, code := runCLI(t, home, args...)
+		if code != 0 || strings.TrimSpace(textOut) != v {
+			t.Fatalf("%v exit=%d out=%q stderr=%s", args, code, textOut, stderr)
 		}
 	}
 
-	textOut, stderr, code := runCLI(t, home, "version", "--format", "text")
-	if code != 0 || strings.TrimSpace(textOut) != v {
-		t.Fatalf("version --format text exit=%d out=%q stderr=%s", code, textOut, stderr)
+	repo := t.TempDir()
+	copyWorkingTree(t, repo)
+	gitOutput(t, repo, "init", "-q")
+	gitOutput(t, repo, "add", "-A")
+	gitOutput(t, repo, "-c", "user.name=e2e", "-c", "user.email=e2e@example.com", "commit", "-qm", "init")
+	repoHead := gitOutput(t, repo, "rev-parse", "HEAD")
+	repoCommit := repoHead[:7]
+
+	cleanBin := filepath.Join(t.TempDir(), "clean")
+	buildCLI(t, repo, cleanBin)
+	cleanWant := versionFromBuildInfo(t, cleanBin)
+	if cleanWant.Commit != repoCommit || cleanWant.Dirty || cleanWant.Version == "dev" || strings.HasSuffix(cleanWant.Version, "-dirty") || strings.HasSuffix(cleanWant.Version, "+dirty") || cleanWant.Date == "" {
+		t.Fatalf("clean build info = %+v", cleanWant)
+	}
+	cleanOut, stderr, code := runBinary(t, cleanBin, home, "version")
+	if code != 0 || strings.TrimSpace(cleanOut) != cleanWant.Version {
+		t.Fatalf("clean version exit=%d out=%q want=%q stderr=%s", code, cleanOut, cleanWant.Version, stderr)
+	}
+	cleanJSON, stderr, code := runBinary(t, cleanBin, home, "version", "--format", "json")
+	if code != 0 {
+		t.Fatalf("clean version json exit=%d stderr=%s", code, stderr)
+	}
+	cleanInfo := decodeVersionJSON(t, cleanJSON)
+	if cleanInfo != cleanWant {
+		t.Fatalf("clean version json = %+v, want %+v", cleanInfo, cleanWant)
+	}
+
+	versionGo := filepath.Join(repo, "cmd", "dingtalk-reader", "version.go")
+	data, err := os.ReadFile(versionGo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(versionGo, append(data, []byte("\nvar dirtyProbe = true\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dirtyBin := filepath.Join(t.TempDir(), "dirty")
+	buildCLI(t, repo, dirtyBin)
+	dirtyWant := versionFromBuildInfo(t, dirtyBin)
+	if dirtyWant.Commit != repoCommit || !dirtyWant.Dirty || (!strings.HasSuffix(dirtyWant.Version, "-dirty") && !strings.HasSuffix(dirtyWant.Version, "+dirty")) || dirtyWant.Date == "" {
+		t.Fatalf("dirty build info = %+v", dirtyWant)
+	}
+	dirtyOut, stderr, code := runBinary(t, dirtyBin, home, "version")
+	if code != 0 || strings.TrimSpace(dirtyOut) != dirtyWant.Version {
+		t.Fatalf("dirty version exit=%d out=%q want=%q stderr=%s", code, dirtyOut, dirtyWant.Version, stderr)
+	}
+	dirtyJSON, stderr, code := runBinary(t, dirtyBin, home, "version", "--format", "json")
+	if code != 0 {
+		t.Fatalf("dirty version json exit=%d stderr=%s", code, stderr)
+	}
+	dirtyInfo := decodeVersionJSON(t, dirtyJSON)
+	if dirtyInfo != dirtyWant {
+		t.Fatalf("dirty version json = %+v, want %+v", dirtyInfo, dirtyWant)
 	}
 
 	injected := filepath.Join(t.TempDir(), "dingtalk-reader-injected")
@@ -1116,25 +1297,20 @@ func TestCLIVersion(t *testing.T) {
 	if code != 0 || strings.TrimSpace(out) != "0.2.0" {
 		t.Fatalf("injected --version exit=%d out=%q stderr=%s", code, out, stderr)
 	}
+	out, stderr, code = runBinary(t, injected, home, "version", "--format=")
+	if code != 0 || strings.TrimSpace(out) != "0.2.0" {
+		t.Fatalf("injected version --format= exit=%d out=%q stderr=%s", code, out, stderr)
+	}
 	out, stderr, code = runBinary(t, injected, home, "version", "-v")
-	wantVerbose := "0.2.0 (commit abc1234, built 2026-01-02T03:04:05Z, " + runtime.Version() + ")\n"
-	if code != 0 || out != wantVerbose {
+	wantVerboseInjected := "0.2.0 (commit abc1234, built 2026-01-02T03:04:05Z, " + runtime.Version() + ")\n"
+	if code != 0 || out != wantVerboseInjected {
 		t.Fatalf("injected version -v exit=%d out=%q stderr=%s", code, out, stderr)
 	}
 	out, stderr, code = runBinary(t, injected, home, "version", "--format", "json")
 	if code != 0 {
 		t.Fatalf("injected version json exit=%d stderr=%s", code, stderr)
 	}
-	var injectedInfo struct {
-		Version   string `json:"version"`
-		Commit    string `json:"commit"`
-		Date      string `json:"date"`
-		GoVersion string `json:"go_version"`
-		Dirty     bool   `json:"dirty"`
-	}
-	if err := json.Unmarshal([]byte(out), &injectedInfo); err != nil {
-		t.Fatalf("injected version json invalid: %v\n%s", err, out)
-	}
+	injectedInfo := decodeVersionJSON(t, out)
 	if injectedInfo.Version != "0.2.0" || injectedInfo.Commit != "abc1234" ||
 		injectedInfo.Date != "2026-01-02T03:04:05Z" || injectedInfo.GoVersion != runtime.Version() || injectedInfo.Dirty {
 		t.Fatalf("injected version json = %+v", injectedInfo)

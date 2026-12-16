@@ -51,8 +51,3 @@ changelog:
       order: 1
     - title: Others
       order: 999
-  filters:
-    exclude:
-      - '^docs:'
-      - '^test:'
-      - '^chore:'
