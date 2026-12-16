@@ -1969,3 +1969,110 @@ func TestIncludeRecalledMessagesSearchAndAround(t *testing.T) {
 		t.Fatalf("include-recalled around missing recalled anchor: %+v", around)
 	}
 }
+
+func TestRichTextNestedQuoteAndMentionExpansion(t *testing.T) {
+	f := buildFixture(t)
+	db, err := sqlitex.Open(f.path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := f.base.UnixMilli() + 130000
+	tail := "尾部标记NESTED"
+	orig := "完整原文：" + strings.Repeat("甲", 110) + tail
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+		120, f.cids["group"], "77777777", base, `{"text":`+strconv.Quote(orig)+`}`)
+	mdB := "> ###### 张三\n> 完整原文：甲甲\n\n---------------\n#### B正文"
+	extB := `{"markdown":` + strconv.Quote(mdB) + `,"md_original_mid":"120","md_original_cid":"` + f.cids["group"] + `"}`
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1200, ?, 0, ?, '', 0, '')`,
+		121, f.cids["group"], "77777777", base+1000,
+		`{"attachments":[{"type":1200,"extension":`+strconv.Quote(extB)+`}]}`, `{"`+f.myUID+`":"我"}`)
+	mdC := "> ###### 张三\n> 完整原文：甲甲\n\n---------------\n#### C正文"
+	extC := `{"markdown":` + strconv.Quote(mdC) + `,"md_original_mid":"121","md_original_cid":"` + f.cids["group"] + `"}`
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1200, ?, 0, '', '', 0, '')`,
+		122, f.cids["group"], "77777777", base+2000,
+		`{"attachments":[{"type":1200,"extension":`+strconv.Quote(extC)+`}]}`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := openFixture(t, f)
+	defer r.Close()
+	_, msgs, err := r.Messages(f.cids["group"], Query{Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[int64]Message{}
+	for _, m := range msgs {
+		byID[m.ID] = m
+	}
+	if !strings.Contains(byID[122].Text, tail) || !strings.Contains(byID[122].Text, "#### B正文") || !strings.Contains(byID[122].Text, "#### C正文") {
+		t.Fatalf("nested rich quote text = %q", byID[122].Text)
+	}
+	if total, hits, err := r.Search(tail, Query{Limit: 50}); err != nil || total != 3 || len(hits) != 3 {
+		t.Fatalf("nested rich quote search total=%d hits=%+v err=%v", total, hits, err)
+	}
+	mentionReader := openFixture(t, f)
+	defer mentionReader.Close()
+	_, mentions, err := mentionReader.Messages("", Query{MentionsMe: true, Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundMention := false
+	for _, m := range mentions {
+		if m.ID == 121 && strings.Contains(m.Text, tail) {
+			foundMention = true
+		}
+	}
+	if !foundMention {
+		t.Fatalf("mentions rich quote = %+v", mentions)
+	}
+}
+
+func TestAwaitingSkipsCardsAndKeepsVoice(t *testing.T) {
+	f := buildFixture(t)
+	db, err := sqlitex.Open(f.path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := `{"` + f.myUID + `":"我"}`
+	now := f.base.UnixMilli() + 140000
+	add := func(cid, title string, offset int64, mid int, ct int64, content, ext string) {
+		insert(t, db, `INSERT INTO tbconversation VALUES (?, 2, ?, 2, ?, ?, 0, 0, 0, 0, '', 1)`,
+			cid, title, now, now+offset)
+		insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, ?, ?, 0, ?, '', 0, '')`,
+			mid, cid, "77777777", now+offset, ct, content, at, ext)
+	}
+	add("card1201", "交互卡片", 1000, 300, 1201,
+		`{"attachments":[{"type":1201,"extension":{"markdown":"按钮操作"}}]}`, "")
+	add("workcard", "工作通知", 2000, 301, CTWorkCard,
+		`{"attachments":[{"type":300,"extension":{"h_tl":"日志","b_tl":"张三的日报"}}]}`, "")
+	add("voice", "语音消息", 3000, 302, CTWorkCard,
+		`{"attachments":[{"type":300,"extension":{}}]}`, "")
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := openFixture(t, f)
+	defer r.Close()
+	list, err := r.AwaitingReplies()
+	if err != nil {
+		t.Fatal(err)
+	}
+	byCID := map[string]Awaiting{}
+	for _, a := range list {
+		byCID[a.CID] = a
+	}
+	if _, ok := byCID["card1201"]; ok {
+		t.Fatalf("awaiting leaked card1201: %+v", list)
+	}
+	if _, ok := byCID["workcard"]; ok {
+		t.Fatalf("awaiting leaked workcard: %+v", list)
+	}
+	if _, ok := byCID["voice"]; !ok {
+		t.Fatalf("awaiting dropped voice: %+v", list)
+	}
+	if _, _, err := r.Conversations(ConvQuery{AwaitingSince: "nonsense", Limit: 50}); err == nil {
+		t.Fatal("invalid awaiting-since accepted without awaiting-reply")
+	}
+	if _, _, err := r.Conversations(ConvQuery{AwaitingSince: "all", Limit: 50}); err != nil {
+		t.Fatalf("awaiting-since all rejected without awaiting-reply: %v", err)
+	}
+}

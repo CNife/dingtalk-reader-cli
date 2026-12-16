@@ -164,14 +164,17 @@ type Message struct {
 	MentionsAll       bool              `json:"mentions_all"`
 	IsSystem          bool              `json:"is_system"`
 
-	searchText  string
-	ownText     string
-	blurredPath string
-	quoteTable  string
-	quoteCid    string
-	quoteMid    int64
-	actionURL   string
-	myReaction  bool
+	searchText   string
+	ownText      string
+	blurredPath  string
+	quoteTable   string
+	quoteCid     string
+	quoteMid     int64
+	actionURL    string
+	myReaction   bool
+	richPending  bool
+	richContent  map[string]any
+	richFallback string
 }
 
 const msgCols = `mid, cid, senderId, createdAt, contentType, content, recallStatus, atIds, attachments, creatorType, extension`
@@ -217,8 +220,14 @@ func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, 
 	rowExt := jsonObject(extRaw)
 
 	text, card := contentText(ct, content, rowExt, attRaw)
-	if withQuote && ct == CTRichText {
-		text = r.richTextText(cid, content, text)
+	richFallback := text
+	richPending := false
+	if ct == CTRichText {
+		if withQuote {
+			text = r.richTextText(cid, content, text, nil)
+		} else {
+			richPending = true
+		}
 	}
 	ownText := text
 	var quote *Quote
@@ -248,6 +257,11 @@ func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, 
 		Quote: quote, Reactions: reactions, ownText: cleanText(ownText),
 		Media: parseMedia(ct, content, attRaw), Contact: parseContact(ct, content), Ding: parseDing(ct, content),
 		actionURL: actionURL, myReaction: reactedByMe(rowExt, r.myUID),
+	}
+	if richPending {
+		m.richPending = true
+		m.richContent = content
+		m.richFallback = richFallback
 	}
 	m.ContentTypeName = typeName(ct, content, rowExt, attRaw)
 	if ct == CTWorkCard && card == nil {
@@ -426,7 +440,7 @@ func richText(content map[string]any) string {
 	return sqlitex.Str(ext["desc"])
 }
 
-func (r *Reader) richTextText(cid string, content map[string]any, fallback string) string {
+func (r *Reader) richTextText(cid string, content map[string]any, fallback string, visiting map[string]bool) string {
 	ext := firstAttachmentExt(content)
 	md := sqlitex.Str(ext["markdown"])
 	origMid := sqlitex.Int(ext["md_original_mid"])
@@ -444,7 +458,7 @@ func (r *Reader) richTextText(cid string, content map[string]any, fallback strin
 	if table == "" {
 		return fallback
 	}
-	full := r.lookupOriginalCached(table, origCID, origMid)
+	full := r.lookupOriginalCached(table, origCID, origMid, visiting)
 	if strings.TrimSpace(full) == "" {
 		return fallback
 	}
@@ -745,8 +759,10 @@ func isNoReplyContent(m *Message) bool {
 		return true
 	}
 	switch m.ContentType {
-	case CTSchedule, CTInteractiveCard, CTMiniAppCard:
+	case CTSchedule, CTInteractiveCard, CTMiniAppCard, 1201:
 		return true
+	case CTWorkCard:
+		return m.Card != nil
 	}
 	return false
 }
@@ -806,33 +822,55 @@ func (r *Reader) resolveQuote(ct int64, cid string, rowExt map[string]any) *Quot
 }
 
 func (r *Reader) lookupQuoteCached(table, sourceCID string, sourceMid int64) *Quote {
-	hit := r.quoteHit(table, sourceCID, sourceMid)
+	hit := r.quoteHit(table, sourceCID, sourceMid, nil)
 	if hit == nil {
 		return nil
 	}
 	return hit.quote
 }
 
-func (r *Reader) lookupOriginalCached(table, sourceCID string, sourceMid int64) string {
-	hit := r.quoteHit(table, sourceCID, sourceMid)
+func (r *Reader) lookupOriginalCached(table, sourceCID string, sourceMid int64, visiting map[string]bool) string {
+	hit := r.quoteHit(table, sourceCID, sourceMid, visiting)
 	if hit == nil {
 		return ""
 	}
 	return hit.full
 }
 
-func (r *Reader) quoteHit(table, sourceCID string, sourceMid int64) *quoteHit {
+func (r *Reader) quoteHit(table, sourceCID string, sourceMid int64, visiting map[string]bool) *quoteHit {
 	key := table + "/" + sourceCID + "/" + strconv.FormatInt(sourceMid, 10)
 	if hit, ok := r.quoteCache[key]; ok {
 		return hit
 	}
-	quote, full := r.lookupQuote(table, sourceMid, sourceCID)
+	if visiting == nil {
+		visiting = map[string]bool{}
+	}
+	if visiting[key] {
+		return &quoteHit{}
+	}
+	visiting[key] = true
+	quote, full := r.lookupQuote(table, sourceMid, sourceCID, visiting)
+	delete(visiting, key)
 	hit := &quoteHit{quote: quote, full: full}
 	r.quoteCache[key] = hit
 	return hit
 }
 
 func (r *Reader) resolveMessageQuote(m *Message) {
+	if m.richPending {
+		m.richPending = false
+		expanded := cleanText(r.richTextText(m.CID, m.richContent, m.richFallback, nil))
+		m.ownText = expanded
+		text := expanded
+		if line := reactionsLine(m.Reactions); line != "" {
+			if strings.TrimSpace(text) != "" {
+				text += "\n" + line
+			} else {
+				text = line
+			}
+		}
+		m.Text = cleanText(text)
+	}
 	if m.Quote != nil || m.quoteTable == "" {
 		return
 	}
@@ -844,7 +882,7 @@ func (r *Reader) resolveMessageQuote(m *Message) {
 	m.Text = cleanText(quoteLine(quote) + "\n" + m.Text)
 }
 
-func (r *Reader) lookupQuote(table string, mid int64, sourceCID string) (*Quote, string) {
+func (r *Reader) lookupQuote(table string, mid int64, sourceCID string, visiting map[string]bool) (*Quote, string) {
 	r.quoteLookups++
 	var cid, sender, created, ct, content, atts, ext any
 	extCol := `extension`
@@ -858,18 +896,22 @@ func (r *Reader) lookupQuote(table string, mid int64, sourceCID string) (*Quote,
 	}
 	contentMap := jsonObject(sqlitex.Str(content))
 	rowExt := jsonObject(sqlitex.Str(ext))
-	text, _ := contentText(sqlitex.Int(ct), contentMap, rowExt, sqlitex.Str(atts))
+	resultCID := sqlitex.Str(cid)
+	if resultCID == "" {
+		resultCID = sourceCID
+	}
+	ctInt := sqlitex.Int(ct)
+	text, _ := contentText(ctInt, contentMap, rowExt, sqlitex.Str(atts))
+	if ctInt == CTRichText {
+		text = r.richTextText(resultCID, contentMap, text, visiting)
+	}
 	text = cleanText(text)
 	if text == "" {
-		text = "[" + typeName(sqlitex.Int(ct), contentMap, rowExt, sqlitex.Str(atts)) + "]"
+		text = "[" + typeName(ctInt, contentMap, rowExt, sqlitex.Str(atts)) + "]"
 	}
 	full := text
 	if truncated := truncRunes(text, 100); truncated != text {
 		text = truncated + "…"
-	}
-	resultCID := sqlitex.Str(cid)
-	if resultCID == "" {
-		resultCID = sourceCID
 	}
 	return &Quote{
 		Mid: mid, CID: resultCID, SenderID: sqlitex.Int(sender),
