@@ -226,10 +226,10 @@ func (v *Vault) SourceChanged() bool {
 	}
 	var dirs []string
 	switch {
-	case v.dingtalkDir != "":
-		dirs = append(dirs, v.dingtalkDir)
 	case v.state.SourceDir != "":
 		dirs = append(dirs, v.state.SourceDir)
+	case v.dingtalkDir != "":
+		dirs = append(dirs, v.dingtalkDir)
 	default:
 		for _, a := range discoverAccounts() {
 			dirs = append(dirs, a.dir)

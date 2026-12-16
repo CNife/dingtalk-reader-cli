@@ -1844,6 +1844,10 @@ func TestRichTextQuoteResolvesFullOriginal(t *testing.T) {
 	if err != nil || total != 2 || len(hits) != 2 {
 		t.Fatalf("search full rich quote total=%d hits=%+v err=%v", total, hits, err)
 	}
+	total, hits, err = r.Search("Varisk：...", Query{Limit: 50})
+	if err != nil || total != 0 || len(hits) != 0 {
+		t.Fatalf("search stale rich quote snippet total=%d hits=%+v err=%v", total, hits, err)
+	}
 }
 
 func TestAwaitingReplyFiltersNoise(t *testing.T) {
@@ -2292,6 +2296,66 @@ func TestAwaitingSkipsNoiseAndKeepsOlderCandidate(t *testing.T) {
 	for _, cid := range []string{"g-only-noise", singleMine} {
 		if _, ok := byCID[cid]; ok {
 			t.Fatalf("awaiting leaked %s: %+v", cid, list)
+		}
+	}
+}
+
+func TestNestedNormalQuoteExpandsThroughRichText(t *testing.T) {
+	f := buildFixture(t)
+	db, err := sqlitex.Open(f.path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const cid = "g-nested-normal"
+	now := f.base.UnixMilli() + 170000
+	insert(t, db, `INSERT INTO tbconversation VALUES (?, 2, ?, 2, ?, ?, 0, 0, 0, 0, '', 1)`,
+		cid, "嵌套普通引用群", now, now)
+	orig := "NORMAL_NESTED_A_777 完整原文" + strings.Repeat("甲", 120)
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+		700, cid, "77777777", now-2000, `{"text":`+strconv.Quote(orig)+`}`)
+	quotePayload := `{"attachments":[{"type":3100,"extension":{"payloadV2":{"contents":[{"type":"markdown","text":{"items":[{"type":"text","data":{"text":"B引用回复"}}]}}]}}}]}`
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 3100, ?, 0, '', '', 0, ?)`,
+		701, cid, "77777777", now-1000, quotePayload,
+		`{"topicSourceMsgId":"700","topicSourceCid":"`+cid+`"}`)
+	md := "> ###### 张三\n> 旧片段\n\n---------------\n#### C引用回复"
+	extC := `{"markdown":` + strconv.Quote(md) + `,"md_original_mid":"701","md_original_cid":"` + cid + `"}`
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1200, ?, 0, '', '', 0, '')`,
+		702, cid, "77777777", now,
+		`{"attachments":[{"type":1200,"extension":`+strconv.Quote(extC)+`}]}`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := openFixture(t, f)
+	defer r.Close()
+	_, msgs, err := r.Messages(cid, Query{Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var target *Message
+	for i := range msgs {
+		if msgs[i].ID == 702 {
+			target = &msgs[i]
+		}
+	}
+	if target == nil {
+		t.Fatalf("missing nested rich quote message: %+v", msgs)
+	}
+	for _, want := range []string{"NORMAL_NESTED_A_777", "B引用回复", "C引用回复"} {
+		if !strings.Contains(target.Text, want) {
+			t.Fatalf("nested normal quote missing %q: %q", want, target.Text)
+		}
+	}
+	total, hits, err := r.Search("NORMAL_NESTED_A_777", Query{Limit: 50})
+	if err != nil || total != 3 || len(hits) != 3 {
+		t.Fatalf("nested normal quote search total=%d hits=%+v err=%v", total, hits, err)
+	}
+	seen := map[int64]bool{}
+	for _, h := range hits {
+		seen[h.ID] = true
+	}
+	for _, id := range []int64{700, 701, 702} {
+		if !seen[id] {
+			t.Fatalf("nested normal quote search missing %d: %+v", id, hits)
 		}
 	}
 }

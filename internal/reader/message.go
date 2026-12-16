@@ -293,7 +293,8 @@ func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, 
 	}
 
 	m.Attachments = parseAttachments(attRaw, content, rowExt)
-	m.searchText = buildSearchText(content, rowExt, attRaw, m.Text, card)
+	skipMarkdownSearch := ct == CTRichText && sqlitex.Int(firstAttachmentExt(content)["md_original_mid"]) != 0
+	m.searchText = buildSearchText(content, rowExt, attRaw, m.Text, card, skipMarkdownSearch)
 	m.blurredPath = sqlitex.Str(content["blurredPath"])
 	if ct == CTQuote {
 		m.quoteTable, m.quoteCid, m.quoteMid = r.quoteSource(cid, rowExt)
@@ -940,6 +941,12 @@ func (r *Reader) lookupQuote(table string, mid int64, sourceCID string, visiting
 	text, _ := contentText(ctInt, contentMap, rowExt, sqlitex.Str(atts))
 	if ctInt == CTRichText {
 		text = r.richTextText(resultCID, contentMap, text, visiting)
+	} else if ctInt == CTQuote {
+		if qTable, qCID, qMid := r.quoteSource(resultCID, rowExt); qTable != "" {
+			if inner := r.quoteHit(qTable, qCID, qMid, visiting); inner != nil && inner.quote != nil {
+				text = quoteLine(inner.quote) + "\n" + text
+			}
+		}
 	}
 	text = cleanText(text)
 	if text == "" {
@@ -1120,8 +1127,11 @@ func writeSearchValue(b *strings.Builder, s string) {
 	}
 }
 
-func writeSearchExtension(b *strings.Builder, ext map[string]any) {
+func writeSearchExtension(b *strings.Builder, ext map[string]any, skipMarkdown bool) {
 	for _, k := range searchTextKeys {
+		if skipMarkdown && k == "markdown" {
+			continue
+		}
 		writeSearchValue(b, sqlitex.Str(ext[k]))
 	}
 	if i18n := asMap(ext["LastMessageI18n"]); len(i18n) > 0 {
@@ -1141,16 +1151,16 @@ func writeSearchExtension(b *strings.Builder, ext map[string]any) {
 	}
 }
 
-func buildSearchText(content, rowExt map[string]any, attRaw, text string, card *WorkCard) string {
+func buildSearchText(content, rowExt map[string]any, attRaw, text string, card *WorkCard, skipMarkdown bool) string {
 	var b strings.Builder
 	writeSearchValue(&b, text)
 	writeSearchValue(&b, sqlitex.Str(content["text"]))
-	writeSearchExtension(&b, rowExt)
+	writeSearchExtension(&b, rowExt, skipMarkdown)
 	if atts, ok := content["attachments"].([]any); ok {
 		for _, ca := range atts {
 			cam := asMap(ca)
 			writeSearchValue(&b, sqlitex.Str(cam["filename"]))
-			writeSearchExtension(&b, asMap(cam["extension"]))
+			writeSearchExtension(&b, asMap(cam["extension"]), skipMarkdown)
 		}
 	}
 	if attRaw != "" {
@@ -1159,7 +1169,7 @@ func buildSearchText(content, rowExt map[string]any, attRaw, text string, card *
 			for _, item := range list {
 				att := asMap(item)
 				writeSearchValue(&b, sqlitex.Str(att["filename"]))
-				writeSearchExtension(&b, asMap(att["extension"]))
+				writeSearchExtension(&b, asMap(att["extension"]), skipMarkdown)
 			}
 		}
 	}

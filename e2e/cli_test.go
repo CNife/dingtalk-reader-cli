@@ -1948,6 +1948,24 @@ func TestCLINewFlagsHelpAndValidation(t *testing.T) {
 	}
 }
 
+func TestCLIAwaitingSinceValidationBeforeSnapshot(t *testing.T) {
+	home := t.TempDir()
+	dataDir := filepath.Join(t.TempDir(), "data")
+	for _, args := range [][]string{
+		{"conversations", "--data", dataDir, "--awaiting-since", "nonsense"},
+		{"conversations", "--data", dataDir, "--awaiting-since", ""},
+		{"conversations", "--data", dataDir, "--awaiting-since", "nonsense", "--sync"},
+	} {
+		_, stderr, code := runCLI(t, home, args...)
+		if code != 2 {
+			t.Fatalf("%v exit=%d stderr=%s", args, code, stderr)
+		}
+	}
+	if _, err := os.Stat(dataDir); !os.IsNotExist(err) {
+		t.Fatalf("validation created data dir: %v", err)
+	}
+}
+
 func TestCLIRecalledFlag(t *testing.T) {
 	home := t.TempDir()
 	createV3(t, home)

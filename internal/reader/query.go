@@ -73,20 +73,9 @@ func (r *Reader) Conversations(q ConvQuery) (int, []Conversation, error) {
 		}
 		since, hasSince = v, true
 	}
-	awaitingSince := strings.TrimSpace(q.AwaitingSince)
-	awaitingHasSince := true
-	var awaitingSinceMS int64
-	switch {
-	case strings.EqualFold(awaitingSince, "all"):
-		awaitingHasSince = false
-	case awaitingSince == "":
-		awaitingSinceMS = defaultAwaitingSince()
-	default:
-		v, err := parseInstant(awaitingSince)
-		if err != nil {
-			return 0, nil, fmt.Errorf("%w：%v", ErrInvalidQuery, err)
-		}
-		awaitingSinceMS = v
+	awaitingSinceMS, awaitingHasSince, err := awaitingSinceCutoff(q.AwaitingSince)
+	if err != nil {
+		return 0, nil, fmt.Errorf("%w：%v", ErrInvalidQuery, err)
 	}
 	kw := strings.ToLower(strings.TrimSpace(q.Keyword))
 	var awaiting map[string]*Awaiting

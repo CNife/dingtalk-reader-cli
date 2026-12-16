@@ -642,6 +642,17 @@ func commandConversations(args []string) int {
 			if len(positionals) > 0 {
 				return fmt.Errorf("conversations 不接受位置参数: %s", strings.Join(positionals, " "))
 			}
+			awaitingSinceSet := false
+			fs.Visit(func(f *flag.Flag) {
+				if f.Name == "awaiting-since" {
+					awaitingSinceSet = true
+				}
+			})
+			if awaitingSinceSet {
+				if err := reader.ValidateAwaitingSince(*awaitingSince); err != nil {
+					return err
+				}
+			}
 			if *typ != "" && *typ != "single" && *typ != "group" {
 				return fmt.Errorf("--type 只能是 single 或 group")
 			}
