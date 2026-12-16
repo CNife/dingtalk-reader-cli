@@ -116,3 +116,30 @@ func parseInstant(s string) (int64, error) {
 	}
 	return t.UnixMilli(), nil
 }
+
+func ValidateAwaitingSince(s string) error {
+	trimmed := strings.TrimSpace(s)
+	if strings.EqualFold(trimmed, "all") {
+		return nil
+	}
+	if trimmed == "" {
+		return fmt.Errorf("--awaiting-since 不能为空")
+	}
+	_, err := parseInstant(trimmed)
+	return err
+}
+
+func awaitingSinceCutoff(s string) (int64, bool, error) {
+	trimmed := strings.TrimSpace(s)
+	if strings.EqualFold(trimmed, "all") {
+		return 0, false, nil
+	}
+	if trimmed == "" {
+		return defaultAwaitingSince(), true, nil
+	}
+	v, err := parseInstant(trimmed)
+	if err != nil {
+		return 0, false, err
+	}
+	return v, true, nil
+}

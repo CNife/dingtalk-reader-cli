@@ -42,6 +42,7 @@ type Vault struct {
 type state struct {
 	Fingerprint   string `json:"fingerprint,omitempty"`
 	Snapshot      string `json:"snapshot,omitempty"`
+	SourceDir     string `json:"source_dir,omitempty"`
 	LatestMS      int64  `json:"latest_message_ms,omitempty"`
 	Conversations int    `json:"conversations,omitempty"`
 	Users         int    `json:"users,omitempty"`
@@ -215,6 +216,42 @@ func (v *Vault) SyncedAt() int64 {
 	return v.state.SyncedAt
 }
 
+func (v *Vault) SourceChanged() bool {
+	if v.state.Fingerprint == "" {
+		return false
+	}
+	p, err := v.readPointer()
+	if err != nil {
+		return false
+	}
+	var dirs []string
+	switch {
+	case v.state.SourceDir != "":
+		dirs = append(dirs, v.state.SourceDir)
+	case v.dingtalkDir != "":
+		dirs = append(dirs, v.dingtalkDir)
+	default:
+		for _, a := range discoverAccounts() {
+			dirs = append(dirs, a.dir)
+		}
+	}
+	if len(dirs) == 0 {
+		return false
+	}
+	observed := false
+	for _, dir := range dirs {
+		fp := fingerprint(dir, p.UID)
+		if fp == "" {
+			continue
+		}
+		observed = true
+		if fp == v.state.Fingerprint {
+			return false
+		}
+	}
+	return observed
+}
+
 func (v *Vault) Current() (string, string, error) {
 	p, err := v.readPointer()
 	if err != nil {
@@ -356,6 +393,7 @@ func (v *Vault) Sync(force bool) (*SyncResult, error) {
 	curPath, curUID, curErr := v.Current()
 	if !force && curErr == nil && v.state.Fingerprint == fp && curUID == uid && filepath.Base(curPath) == v.state.Snapshot {
 		v.uid = uid
+		v.state.SourceDir = filepath.Clean(dir)
 		v.state.SyncedAt = time.Now().UnixMilli()
 		if err := v.saveState(); err != nil {
 			return nil, err
@@ -387,6 +425,7 @@ func (v *Vault) Sync(force bool) (*SyncResult, error) {
 	v.state = state{
 		Fingerprint:   res.fingerprint,
 		Snapshot:      filepath.Base(res.path),
+		SourceDir:     filepath.Clean(dir),
 		LatestMS:      stats.latestMS,
 		Conversations: stats.conversations,
 		Users:         stats.users,

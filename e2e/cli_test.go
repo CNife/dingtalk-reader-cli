@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1261,7 +1262,7 @@ func TestCLIQueryOverview(t *testing.T) {
 		t.Fatalf("active-since conversations = %+v", c)
 	}
 	awaiting := list("--awaiting-reply")
-	if awaiting.Total != 3 {
+	if awaiting.Total != 2 {
 		t.Fatalf("awaiting conversations = %+v", awaiting)
 	}
 	reasons := map[string]string{}
@@ -1455,6 +1456,22 @@ func TestCLIAwaitingFilters(t *testing.T) {
 		81, "g2", "66666666", ms(1100), `{"text":"项目二群 @你 请回复"}`, at)
 	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 102, ?, 0, '', '', 2, '')`,
 		82, "g2", testUID, ms(1200), `{"text":"系统记录"}`)
+	old := ms(-8 * 24 * 3600)
+	execSQL(t, db, `INSERT INTO tbconversation VALUES (?, 2, ?, 2, ?, ?, 0, 0, 0, 0, '', 1)`,
+		"g5", "旧群", ms(0), old)
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, ?, '', 0, '')`,
+		83, "g5", "66666666", old, `{"text":"旧群 @你"}`, at)
+	execSQL(t, db, `INSERT INTO tbconversation VALUES (?, 2, ?, 2, ?, ?, 0, 0, 0, 0, '', 1)`,
+		"g6", "日程群", ms(0), ms(1300))
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 2950, ?, 0, ?, '', 0, ?)`,
+		84, "g6", "66666666", ms(1300),
+		`{"attachments":[{"type":2950,"extension":{"LastMessageI18n":{"zh_CN":"日程提醒"}}}]}`, at,
+		`{"biz_custom_title":"日程提醒"}`)
+	execSQL(t, db, `INSERT INTO tbconversation VALUES (?, 2, ?, 2, ?, ?, 0, 0, 0, 0, '', 1)`,
+		"g7", "已读群", ms(0), ms(1400))
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, ?, '', 0, ?)`,
+		85, "g7", "66666666", ms(1400), `{"text":"@你 请确认"}`, at,
+		`{"interaction":{"emotionCount":1,"sampleEmotions":[{"name":"OK","count":1,"uids":[`+testUID+`]}]}}`)
 	execSQL(t, db, "PRAGMA wal_checkpoint(TRUNCATE)")
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
@@ -1487,7 +1504,7 @@ func TestCLIAwaitingFilters(t *testing.T) {
 	}
 
 	total, byCID := list("--awaiting-reply")
-	if total != 4 {
+	if total != 3 {
 		t.Fatalf("default awaiting total=%d convs=%+v", total, byCID)
 	}
 	if c, ok := byCID["g2"]; !ok || c.Awaiting == nil || c.Awaiting.LastMID != 81 {
@@ -1496,12 +1513,17 @@ func TestCLIAwaitingFilters(t *testing.T) {
 	if _, ok := byCID["g4"]; ok {
 		t.Fatalf("archived awaiting leaked without --include-archived: %+v", byCID)
 	}
-	if _, ok := byCID[testUID+":88888888"]; !ok {
-		t.Fatalf("bot awaiting missing without --no-bots: %+v", byCID)
+	if _, ok := byCID[testUID+":88888888"]; ok {
+		t.Fatalf("bot awaiting leaked by default: %+v", byCID)
+	}
+	for _, cid := range []string{"g5", "g6", "g7"} {
+		if _, ok := byCID[cid]; ok {
+			t.Fatalf("filtered awaiting leaked %s: %+v", cid, byCID)
+		}
 	}
 
 	total, byCID = list("--awaiting-reply", "--include-archived")
-	if total != 5 {
+	if total != 4 {
 		t.Fatalf("awaiting include-archived total=%d convs=%+v", total, byCID)
 	}
 	if c, ok := byCID["g4"]; !ok || c.Awaiting == nil || c.Awaiting.LastMID != 80 {
@@ -1522,6 +1544,28 @@ func TestCLIAwaitingFilters(t *testing.T) {
 	}
 	if _, ok := byCID["g4"]; !ok {
 		t.Fatalf("archived awaiting missing with combined filters: %+v", byCID)
+	}
+
+	total, byCID = list("--awaiting-reply", "--awaiting-since", "all")
+	if total != 4 {
+		t.Fatalf("awaiting-since all total=%d convs=%+v", total, byCID)
+	}
+	if c, ok := byCID["g5"]; !ok || c.Awaiting == nil || c.Awaiting.LastMID != 83 {
+		t.Fatalf("awaiting-since all missing old mention: %+v", byCID)
+	}
+	for _, cid := range []string{"g6", "g7"} {
+		if _, ok := byCID[cid]; ok {
+			t.Fatalf("awaiting-since all leaked noise %s: %+v", cid, byCID)
+		}
+	}
+	for _, since := range []string{"2020-01-01", "-30"} {
+		total, byCID = list("--awaiting-reply", "--awaiting-since", since)
+		if total != 4 {
+			t.Fatalf("awaiting-since %s total=%d convs=%+v", since, total, byCID)
+		}
+		if _, ok := byCID["g5"]; !ok {
+			t.Fatalf("awaiting-since %s missing old mention: %+v", since, byCID)
+		}
 	}
 }
 
@@ -1877,4 +1921,293 @@ func TestCLITextCardAndActionLinks(t *testing.T) {
 
 func todayArg() string {
 	return time.Now().Format("2006-01-02")
+}
+
+func TestCLINewFlagsHelpAndValidation(t *testing.T) {
+	home, dataDir := setupFeature(t)
+	for _, tc := range []struct {
+		args []string
+		want []string
+	}{
+		{[]string{"messages", "--help"}, []string{"--include-recalled"}},
+		{[]string{"search", "--help"}, []string{"--include-recalled"}},
+		{[]string{"conversations", "--help"}, []string{"--awaiting-since"}},
+	} {
+		stdout, stderr, code := runCLI(t, home, tc.args...)
+		if code != 0 {
+			t.Fatalf("%v exit=%d stderr=%s", tc.args, code, stderr)
+		}
+		for _, want := range tc.want {
+			if !strings.Contains(stdout, want) {
+				t.Fatalf("%v help missing %q: %s", tc.args, want, stdout)
+			}
+		}
+	}
+	if _, stderr, code := runCLI(t, home, "conversations", "--data", dataDir, "--awaiting-reply", "--awaiting-since", "nonsense"); code != 2 {
+		t.Fatalf("invalid awaiting-since exit=%d stderr=%s", code, stderr)
+	}
+}
+
+func TestCLIAwaitingSinceValidationBeforeSnapshot(t *testing.T) {
+	home := t.TempDir()
+	dataDir := filepath.Join(t.TempDir(), "data")
+	for _, args := range [][]string{
+		{"conversations", "--data", dataDir, "--awaiting-since", "nonsense"},
+		{"conversations", "--data", dataDir, "--awaiting-since", ""},
+		{"conversations", "--data", dataDir, "--awaiting-since", "nonsense", "--sync"},
+	} {
+		_, stderr, code := runCLI(t, home, args...)
+		if code != 2 {
+			t.Fatalf("%v exit=%d stderr=%s", args, code, stderr)
+		}
+	}
+	if _, err := os.Stat(dataDir); !os.IsNotExist(err) {
+		t.Fatalf("validation created data dir: %v", err)
+	}
+}
+
+func TestCLIRecalledFlag(t *testing.T) {
+	home := t.TempDir()
+	createV3(t, home)
+	dataDir := filepath.Join(t.TempDir(), "data")
+	if _, stderr, code := runCLI(t, home, "sync", "--data", dataDir); code != 0 {
+		t.Fatalf("sync exit=%d stderr=%s", code, stderr)
+	}
+	var msgs struct {
+		Messages []struct {
+			ID           int64  `json:"mid"`
+			RecallStatus int    `json:"recall_status"`
+			Text         string `json:"text"`
+		} `json:"messages"`
+	}
+	stdout, stderr, code := runCLI(t, home, "messages", "g1", "--data", dataDir)
+	if code != 0 {
+		t.Fatalf("messages exit=%d stderr=%s", code, stderr)
+	}
+	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range msgs.Messages {
+		if m.ID == 4 || m.RecallStatus != 0 {
+			t.Fatalf("default messages exposed recalled: %+v", msgs.Messages)
+		}
+	}
+	stdout, stderr, code = runCLI(t, home, "messages", "g1", "--data", dataDir, "--include-recalled")
+	if code != 0 {
+		t.Fatalf("messages --include-recalled exit=%d stderr=%s", code, stderr)
+	}
+	msgs.Messages = nil
+	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, m := range msgs.Messages {
+		if m.ID == 4 && m.RecallStatus == 1 && m.Text == "这条已撤回" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("include-recalled messages missing recalled row: %+v", msgs.Messages)
+	}
+	stdout, stderr, code = runCLI(t, home, "messages", "g1", "--data", dataDir, "--include-recalled", "--format", "text")
+	if code != 0 || !strings.Contains(stdout, "[已撤回]") || !strings.Contains(stdout, "这条已撤回") {
+		t.Fatalf("text recalled message exit=%d out=%s stderr=%s", code, stdout, stderr)
+	}
+	var search struct {
+		Total int `json:"total"`
+	}
+	stdout, stderr, code = runCLI(t, home, "search", "这条已撤回", "--data", dataDir)
+	if code != 0 || json.Unmarshal([]byte(stdout), &search) != nil || search.Total != 0 {
+		t.Fatalf("default search exit=%d out=%s stderr=%s", code, stdout, stderr)
+	}
+	stdout, stderr, code = runCLI(t, home, "search", "这条已撤回", "--data", dataDir, "--include-recalled")
+	if code != 0 || json.Unmarshal([]byte(stdout), &search) != nil || search.Total != 1 {
+		t.Fatalf("include-recalled search exit=%d out=%s stderr=%s", code, stdout, stderr)
+	}
+	if _, stderr, code = runCLI(t, home, "messages", "g1", "--data", dataDir, "--around", "4", "--context", "1"); code != 1 || !strings.Contains(stderr, "未找到") {
+		t.Fatalf("default around recalled exit=%d stderr=%s", code, stderr)
+	}
+	stdout, stderr, code = runCLI(t, home, "messages", "g1", "--data", dataDir, "--around", "4", "--context", "1", "--include-recalled")
+	if code != 0 || !strings.Contains(stdout, "这条已撤回") {
+		t.Fatalf("include-recalled around exit=%d out=%s stderr=%s", code, stdout, stderr)
+	}
+}
+
+func TestCLIRichTextQuoteFullOriginal(t *testing.T) {
+	home, dataDir := setupFeature(t)
+	stdout, stderr, code := runCLI(t, home, "status", "--data", dataDir)
+	if code != 0 {
+		t.Fatalf("status exit=%d stderr=%s", code, stderr)
+	}
+	var snap struct {
+		Snapshot string `json:"snapshot"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &snap); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sqlitex.Open(snap.Snapshot, "mode=rw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig := "要上线的数据集：\nVarisk：/mnt/genos100-new/integrated_expansion_20261109_v1/dataset.parquet"
+	now := time.Now().UnixMilli()
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+		40, "g1", "77777777", now, `{"text":`+strconv.Quote(orig)+`}`)
+	md := "> ###### 张三\n> 要上线的数据集：\n> Varisk：...\n\n---------------\n#### 请核对列表"
+	ext := `{"markdown":` + strconv.Quote(md) + `,"md_original_mid":"40","md_original_cid":"g1"}`
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1200, ?, 0, '', '', 0, '')`,
+		41, "g1", "77777777", now+1000, `{"attachments":[{"type":1200,"extension":`+strconv.Quote(ext)+`}]}`)
+	execSQL(t, db, "PRAGMA wal_checkpoint(TRUNCATE)")
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, code = runCLI(t, home, "messages", "g1", "--data", dataDir)
+	if code != 0 {
+		t.Fatalf("messages exit=%d stderr=%s", code, stderr)
+	}
+	var msgs struct {
+		Messages []struct {
+			ID   int64  `json:"mid"`
+			Text string `json:"text"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil {
+		t.Fatal(err)
+	}
+	want := "> 要上线的数据集：\n> Varisk：/mnt/genos100-new/integrated_expansion_20261109_v1/dataset.parquet\n\n#### 请核对列表"
+	found := false
+	for _, m := range msgs.Messages {
+		if m.ID == 41 {
+			found = m.Text == want
+		}
+	}
+	if !found {
+		t.Fatalf("rich text quote full original missing: %+v", msgs.Messages)
+	}
+	var search struct {
+		Total int `json:"total"`
+	}
+	stdout, stderr, code = runCLI(t, home, "search", "integrated_expansion_20261109_v1", "--data", dataDir)
+	if code != 0 || json.Unmarshal([]byte(stdout), &search) != nil || search.Total != 2 {
+		t.Fatalf("search full rich quote exit=%d out=%s stderr=%s", code, stdout, stderr)
+	}
+}
+
+func TestCLISnapshotStaleWarningWithDingTalkDir(t *testing.T) {
+	home := t.TempDir()
+	acct := filepath.Join(t.TempDir(), testUID+"_v2")
+	plain := filepath.Join(t.TempDir(), "plain.db")
+	rawDB, _, _ := buildPlain(t, plain, false, testUID)
+	mustWrite(t, filepath.Join(acct, "DBFiles", "dingtalk.db"), encryptPages([]byte(testV2Key), rawDB))
+	dataDir := filepath.Join(t.TempDir(), "data")
+	stdout, stderr, code := runCLI(t, home, "sync", "--data", dataDir, "--dingtalk-dir", acct)
+	if code != 0 {
+		t.Fatalf("sync exit=%d stderr=%s", code, stderr)
+	}
+	if strings.Contains(stdout, acct) || strings.Contains(stderr, acct) {
+		t.Fatalf("sync leaked source path out=%s stderr=%s", stdout, stderr)
+	}
+	statePath := filepath.Join(dataDir, "sync_state.json")
+	b, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var legacy map[string]any
+	if err := json.Unmarshal(b, &legacy); err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range legacy {
+		if s, ok := v.(string); ok && filepath.Clean(s) == filepath.Clean(acct) {
+			delete(legacy, k)
+		}
+	}
+	if legacy["fingerprint"] == nil {
+		t.Fatalf("legacy state lost fingerprint: %s", b)
+	}
+	b, err = json.MarshalIndent(legacy, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, code = runCLI(t, home, "sync", "--data", dataDir, "--dingtalk-dir", acct)
+	if code != 0 {
+		t.Fatalf("second sync exit=%d stderr=%s", code, stderr)
+	}
+	var res struct {
+		Skipped bool `json:"skipped"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &res); err != nil || !res.Skipped {
+		t.Fatalf("second sync not skipped: out=%s err=%v", stdout, err)
+	}
+	if strings.Contains(stdout, acct) || strings.Contains(stderr, acct) {
+		t.Fatalf("skipped sync leaked source path out=%s stderr=%s", stdout, stderr)
+	}
+	if _, stderr, code = runCLI(t, home, "conversations", "--data", dataDir); code != 0 || strings.Contains(stderr, "提示") {
+		t.Fatalf("fresh conversations exit=%d stderr=%s", code, stderr)
+	}
+	source := filepath.Join(acct, "DBFiles", "dingtalk.db")
+	future := time.Now().Add(time.Hour)
+	if err := os.Chtimes(source, future, future); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, code = runCLI(t, home, "conversations", "--data", dataDir)
+	if code != 0 || !strings.Contains(stderr, "提示") {
+		t.Fatalf("stale conversations exit=%d out=%s stderr=%s", code, stdout, stderr)
+	}
+	if strings.Contains(stdout, acct) || strings.Contains(stderr, acct) {
+		t.Fatalf("stale conversations leaked source path out=%s stderr=%s", stdout, stderr)
+	}
+	var tmp struct {
+		Conversations []json.RawMessage `json:"conversations"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &tmp); err != nil {
+		t.Fatalf("stale stdout is not pure JSON: %v: %s", err, stdout)
+	}
+	stdout, stderr, code = runCLI(t, home, "status", "--data", dataDir)
+	if code != 0 || strings.Contains(stderr, "提示") || strings.Contains(stdout, acct) || strings.Contains(stderr, acct) {
+		t.Fatalf("status exit=%d out=%s stderr=%s", code, stdout, stderr)
+	}
+	stdout, stderr, code = runCLI(t, home, "sync", "--data", dataDir, "--dingtalk-dir", acct)
+	if code != 0 {
+		t.Fatalf("refresh sync exit=%d stderr=%s", code, stderr)
+	}
+	if strings.Contains(stdout, acct) || strings.Contains(stderr, acct) {
+		t.Fatalf("refresh sync leaked source path out=%s stderr=%s", stdout, stderr)
+	}
+	if _, stderr, code = runCLI(t, home, "conversations", "--data", dataDir); code != 0 || strings.Contains(stderr, "提示") {
+		t.Fatalf("refreshed conversations exit=%d stderr=%s", code, stderr)
+	}
+}
+
+func TestCLISnapshotStaleWarning(t *testing.T) {
+	home, dataDir := setupFeature(t)
+	if _, stderr, code := runCLI(t, home, "conversations", "--data", dataDir); code != 0 || strings.Contains(stderr, "提示") {
+		t.Fatalf("fresh conversations exit=%d stderr=%s", code, stderr)
+	}
+	source := filepath.Join(home, ".config", "DingTalk", testUID+"_v2", "DBFiles", "dingtalk.db")
+	future := time.Now().Add(time.Hour)
+	if err := os.Chtimes(source, future, future); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, code := runCLI(t, home, "conversations", "--data", dataDir)
+	if code != 0 || !strings.Contains(stderr, "提示") {
+		t.Fatalf("stale conversations exit=%d out=%s stderr=%s", code, stdout, stderr)
+	}
+	var tmp struct {
+		Conversations []json.RawMessage `json:"conversations"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &tmp); err != nil {
+		t.Fatalf("stale stdout is not pure JSON: %v: %s", err, stdout)
+	}
+	if _, stderr, code = runCLI(t, home, "status", "--data", dataDir); code != 0 || strings.Contains(stderr, "提示") {
+		t.Fatalf("status warned exit=%d stderr=%s", code, stderr)
+	}
+	if _, stderr, code = runCLI(t, home, "conversations", "--data", dataDir, "--sync"); code != 0 || strings.Contains(stderr, "提示") {
+		t.Fatalf("sync conversations exit=%d stderr=%s", code, stderr)
+	}
+	if _, stderr, code = runCLI(t, home, "conversations", "--data", dataDir); code != 0 || strings.Contains(stderr, "提示") {
+		t.Fatalf("refreshed conversations exit=%d stderr=%s", code, stderr)
+	}
 }

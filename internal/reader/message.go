@@ -164,13 +164,17 @@ type Message struct {
 	MentionsAll       bool              `json:"mentions_all"`
 	IsSystem          bool              `json:"is_system"`
 
-	searchText  string
-	ownText     string
-	blurredPath string
-	quoteTable  string
-	quoteCid    string
-	quoteMid    int64
-	actionURL   string
+	searchText   string
+	ownText      string
+	blurredPath  string
+	quoteTable   string
+	quoteCid     string
+	quoteMid     int64
+	actionURL    string
+	myReaction   bool
+	richPending  bool
+	richContent  map[string]any
+	richFallback string
 }
 
 const msgCols = `mid, cid, senderId, createdAt, contentType, content, recallStatus, atIds, attachments, creatorType, extension`
@@ -216,6 +220,17 @@ func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, 
 	rowExt := jsonObject(extRaw)
 
 	text, card := contentText(ct, content, rowExt, attRaw)
+	mentionText := text
+	richFallback := text
+	richPending := false
+	if ct == CTRichText {
+		mentionText = richTextMentionText(content)
+		if withQuote {
+			text = r.richTextText(cid, content, text, nil)
+		} else {
+			richPending = true
+		}
+	}
 	ownText := text
 	var quote *Quote
 	if withQuote {
@@ -243,7 +258,12 @@ func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, 
 		RecallStatus: recall, AtIDs: map[string]string{}, Card: card,
 		Quote: quote, Reactions: reactions, ownText: cleanText(ownText),
 		Media: parseMedia(ct, content, attRaw), Contact: parseContact(ct, content), Ding: parseDing(ct, content),
-		actionURL: actionURL,
+		actionURL: actionURL, myReaction: reactedByMe(rowExt, r.myUID),
+	}
+	if richPending {
+		m.richPending = true
+		m.richContent = content
+		m.richFallback = richFallback
 	}
 	m.ContentTypeName = typeName(ct, content, rowExt, attRaw)
 	if ct == CTWorkCard && card == nil {
@@ -268,12 +288,13 @@ func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, 
 			}
 		}
 	}
-	if strings.Contains(ownText, "@所有人") {
+	if strings.Contains(mentionText, "@所有人") {
 		m.MentionsAll = true
 	}
 
 	m.Attachments = parseAttachments(attRaw, content, rowExt)
-	m.searchText = buildSearchText(content, rowExt, attRaw, m.Text, card)
+	skipMarkdownSearch := ct == CTRichText && sqlitex.Int(firstAttachmentExt(content)["md_original_mid"]) != 0
+	m.searchText = buildSearchText(content, rowExt, attRaw, m.Text, card, skipMarkdownSearch)
 	m.blurredPath = sqlitex.Str(content["blurredPath"])
 	if ct == CTQuote {
 		m.quoteTable, m.quoteCid, m.quoteMid = r.quoteSource(cid, rowExt)
@@ -420,6 +441,95 @@ func richText(content map[string]any) string {
 		return t
 	}
 	return sqlitex.Str(ext["desc"])
+}
+
+func richTextMentionText(content map[string]any) string {
+	ext := firstAttachmentExt(content)
+	md := sqlitex.Str(ext["markdown"])
+	if md == "" || sqlitex.Int(ext["md_original_mid"]) == 0 {
+		return richText(content)
+	}
+	lines := strings.Split(md, "\n")
+	sep := -1
+	for i, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "---") {
+			sep = i
+			break
+		}
+	}
+	if sep < 0 {
+		var own []string
+		for _, line := range lines {
+			if strings.HasPrefix(line, ">") {
+				continue
+			}
+			own = append(own, line)
+		}
+		return strings.TrimSpace(strings.Join(own, "\n"))
+	}
+	var own []string
+	for _, line := range lines[sep+1:] {
+		if strings.HasPrefix(line, "> ###### ") {
+			continue
+		}
+		own = append(own, line)
+	}
+	return strings.TrimSpace(strings.Join(own, "\n"))
+}
+
+func (r *Reader) richTextText(cid string, content map[string]any, fallback string, visiting map[string]bool) string {
+	ext := firstAttachmentExt(content)
+	md := sqlitex.Str(ext["markdown"])
+	origMid := sqlitex.Int(ext["md_original_mid"])
+	if md == "" || origMid == 0 {
+		return fallback
+	}
+	origCID := sqlitex.Str(ext["md_original_cid"])
+	if origCID == "" {
+		origCID = cid
+	}
+	table := r.cidTable[origCID]
+	if table == "" {
+		table = r.cidTable[cid]
+	}
+	if table == "" {
+		return fallback
+	}
+	full := r.lookupOriginalCached(table, origCID, origMid, visiting)
+	if strings.TrimSpace(full) == "" {
+		return fallback
+	}
+	if replaced := richTextWithOriginal(md, full); replaced != "" {
+		return replaced
+	}
+	return fallback
+}
+
+func richTextWithOriginal(md, full string) string {
+	lines := strings.Split(md, "\n")
+	sep := -1
+	for i, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "---") {
+			sep = i
+			break
+		}
+	}
+	if sep < 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, line := range strings.Split(strings.ReplaceAll(full, "\r\n", "\n"), "\n") {
+		if strings.TrimSpace(line) == "" {
+			b.WriteString("> \n")
+			continue
+		}
+		b.WriteString("> " + line + "\n")
+	}
+	b.WriteString("\n")
+	for _, line := range lines[sep+1:] {
+		b.WriteString(line + "\n")
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func interactiveActionURL(content map[string]any) string {
@@ -666,6 +776,34 @@ func parseReactions(rowExt map[string]any) *Reactions {
 	return &Reactions{EmotionCount: count, SampleEmotions: list}
 }
 
+func reactedByMe(rowExt map[string]any, myUID int64) bool {
+	if myUID == 0 {
+		return false
+	}
+	inter := asMap(rowExt["interaction"])
+	for _, raw := range asSlice(inter["sampleEmotions"]) {
+		for _, uid := range asSlice(asMap(raw)["uids"]) {
+			if sqlitex.Int(uid) == myUID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isNoReplyContent(m *Message) bool {
+	if m == nil || m.IsSystem {
+		return true
+	}
+	switch m.ContentType {
+	case CTSchedule, CTInteractiveCard, CTMiniAppCard, 1201:
+		return true
+	case CTWorkCard:
+		return m.Card != nil
+	}
+	return false
+}
+
 func reactionsLine(r *Reactions) string {
 	if r == nil {
 		return ""
@@ -721,16 +859,55 @@ func (r *Reader) resolveQuote(ct int64, cid string, rowExt map[string]any) *Quot
 }
 
 func (r *Reader) lookupQuoteCached(table, sourceCID string, sourceMid int64) *Quote {
+	hit := r.quoteHit(table, sourceCID, sourceMid, nil)
+	if hit == nil {
+		return nil
+	}
+	return hit.quote
+}
+
+func (r *Reader) lookupOriginalCached(table, sourceCID string, sourceMid int64, visiting map[string]bool) string {
+	hit := r.quoteHit(table, sourceCID, sourceMid, visiting)
+	if hit == nil {
+		return ""
+	}
+	return hit.full
+}
+
+func (r *Reader) quoteHit(table, sourceCID string, sourceMid int64, visiting map[string]bool) *quoteHit {
 	key := table + "/" + sourceCID + "/" + strconv.FormatInt(sourceMid, 10)
 	if hit, ok := r.quoteCache[key]; ok {
-		return hit.quote
+		return hit
 	}
-	quote := r.lookupQuote(table, sourceMid, sourceCID)
-	r.quoteCache[key] = &quoteHit{quote: quote}
-	return quote
+	if visiting == nil {
+		visiting = map[string]bool{}
+	}
+	if visiting[key] {
+		return &quoteHit{}
+	}
+	visiting[key] = true
+	quote, full := r.lookupQuote(table, sourceMid, sourceCID, visiting)
+	delete(visiting, key)
+	hit := &quoteHit{quote: quote, full: full}
+	r.quoteCache[key] = hit
+	return hit
 }
 
 func (r *Reader) resolveMessageQuote(m *Message) {
+	if m.richPending {
+		m.richPending = false
+		expanded := cleanText(r.richTextText(m.CID, m.richContent, m.richFallback, nil))
+		m.ownText = expanded
+		text := expanded
+		if line := reactionsLine(m.Reactions); line != "" {
+			if strings.TrimSpace(text) != "" {
+				text += "\n" + line
+			} else {
+				text = line
+			}
+		}
+		m.Text = cleanText(text)
+	}
 	if m.Quote != nil || m.quoteTable == "" {
 		return
 	}
@@ -742,7 +919,7 @@ func (r *Reader) resolveMessageQuote(m *Message) {
 	m.Text = cleanText(quoteLine(quote) + "\n" + m.Text)
 }
 
-func (r *Reader) lookupQuote(table string, mid int64, sourceCID string) *Quote {
+func (r *Reader) lookupQuote(table string, mid int64, sourceCID string, visiting map[string]bool) (*Quote, string) {
 	r.quoteLookups++
 	var cid, sender, created, ct, content, atts, ext any
 	extCol := `extension`
@@ -752,27 +929,44 @@ func (r *Reader) lookupQuote(table string, mid int64, sourceCID string) *Quote {
 	query := `SELECT cid, senderId, createdAt, contentType, content, attachments, ` + extCol + ` FROM "` + table + `" WHERE mid = ? AND cid = ? AND recallStatus = 0 LIMIT 1`
 	row := r.db.QueryRow(query, mid, sourceCID)
 	if err := row.Scan(&cid, &sender, &created, &ct, &content, &atts, &ext); err != nil {
-		return nil
+		return nil, ""
 	}
 	contentMap := jsonObject(sqlitex.Str(content))
 	rowExt := jsonObject(sqlitex.Str(ext))
-	text, _ := contentText(sqlitex.Int(ct), contentMap, rowExt, sqlitex.Str(atts))
-	text = cleanText(text)
-	if text == "" {
-		text = "[" + typeName(sqlitex.Int(ct), contentMap, rowExt, sqlitex.Str(atts)) + "]"
-	}
-	if truncated := truncRunes(text, 100); truncated != text {
-		text = truncated + "…"
-	}
 	resultCID := sqlitex.Str(cid)
 	if resultCID == "" {
 		resultCID = sourceCID
+	}
+	ctInt := sqlitex.Int(ct)
+	text, _ := contentText(ctInt, contentMap, rowExt, sqlitex.Str(atts))
+	full := text
+	if ctInt == CTRichText {
+		text = r.richTextText(resultCID, contentMap, text, visiting)
+		full = text
+	} else if ctInt == CTQuote {
+		if qTable, qCID, qMid := r.quoteSource(resultCID, rowExt); qTable != "" {
+			if inner := r.quoteHit(qTable, qCID, qMid, visiting); inner != nil && inner.quote != nil {
+				text = quoteLine(inner.quote) + "\n" + text
+				full = quoteLine(&Quote{SenderName: inner.quote.SenderName, Text: inner.full}) + "\n" + full
+			}
+		}
+	}
+	text = cleanText(text)
+	full = cleanText(full)
+	if text == "" {
+		text = "[" + typeName(ctInt, contentMap, rowExt, sqlitex.Str(atts)) + "]"
+		full = text
+	} else if full == "" {
+		full = text
+	}
+	if truncated := truncRunes(text, 100); truncated != text {
+		text = truncated + "…"
 	}
 	return &Quote{
 		Mid: mid, CID: resultCID, SenderID: sqlitex.Int(sender),
 		SenderName:   cleanText(r.UserName(resultCID, sqlitex.Int(sender))),
 		CreatedAtStr: formatMS(sqlitex.Int(created)), Text: text,
-	}
+	}, full
 }
 
 func typeName(ct int64, content, rowExt map[string]any, attRaw string) string {
@@ -939,8 +1133,11 @@ func writeSearchValue(b *strings.Builder, s string) {
 	}
 }
 
-func writeSearchExtension(b *strings.Builder, ext map[string]any) {
+func writeSearchExtension(b *strings.Builder, ext map[string]any, skipMarkdown bool) {
 	for _, k := range searchTextKeys {
+		if skipMarkdown && k == "markdown" {
+			continue
+		}
 		writeSearchValue(b, sqlitex.Str(ext[k]))
 	}
 	if i18n := asMap(ext["LastMessageI18n"]); len(i18n) > 0 {
@@ -960,16 +1157,16 @@ func writeSearchExtension(b *strings.Builder, ext map[string]any) {
 	}
 }
 
-func buildSearchText(content, rowExt map[string]any, attRaw, text string, card *WorkCard) string {
+func buildSearchText(content, rowExt map[string]any, attRaw, text string, card *WorkCard, skipMarkdown bool) string {
 	var b strings.Builder
 	writeSearchValue(&b, text)
 	writeSearchValue(&b, sqlitex.Str(content["text"]))
-	writeSearchExtension(&b, rowExt)
+	writeSearchExtension(&b, rowExt, skipMarkdown)
 	if atts, ok := content["attachments"].([]any); ok {
 		for _, ca := range atts {
 			cam := asMap(ca)
 			writeSearchValue(&b, sqlitex.Str(cam["filename"]))
-			writeSearchExtension(&b, asMap(cam["extension"]))
+			writeSearchExtension(&b, asMap(cam["extension"]), skipMarkdown)
 		}
 	}
 	if attRaw != "" {
@@ -978,7 +1175,7 @@ func buildSearchText(content, rowExt map[string]any, attRaw, text string, card *
 			for _, item := range list {
 				att := asMap(item)
 				writeSearchValue(&b, sqlitex.Str(att["filename"]))
-				writeSearchExtension(&b, asMap(att["extension"]))
+				writeSearchExtension(&b, asMap(att["extension"]), skipMarkdown)
 			}
 		}
 	}

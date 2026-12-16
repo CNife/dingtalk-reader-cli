@@ -36,6 +36,7 @@ type Reader struct {
 
 type quoteHit struct {
 	quote *Quote
+	full  string
 }
 
 type User struct {
