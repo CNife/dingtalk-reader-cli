@@ -939,20 +939,26 @@ func (r *Reader) lookupQuote(table string, mid int64, sourceCID string, visiting
 	}
 	ctInt := sqlitex.Int(ct)
 	text, _ := contentText(ctInt, contentMap, rowExt, sqlitex.Str(atts))
+	full := text
 	if ctInt == CTRichText {
 		text = r.richTextText(resultCID, contentMap, text, visiting)
+		full = text
 	} else if ctInt == CTQuote {
 		if qTable, qCID, qMid := r.quoteSource(resultCID, rowExt); qTable != "" {
 			if inner := r.quoteHit(qTable, qCID, qMid, visiting); inner != nil && inner.quote != nil {
 				text = quoteLine(inner.quote) + "\n" + text
+				full = quoteLine(&Quote{SenderName: inner.quote.SenderName, Text: inner.full}) + "\n" + full
 			}
 		}
 	}
 	text = cleanText(text)
+	full = cleanText(full)
 	if text == "" {
 		text = "[" + typeName(ctInt, contentMap, rowExt, sqlitex.Str(atts)) + "]"
+		full = text
+	} else if full == "" {
+		full = text
 	}
-	full := text
 	if truncated := truncRunes(text, 100); truncated != text {
 		text = truncated + "…"
 	}

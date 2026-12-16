@@ -2310,7 +2310,8 @@ func TestNestedNormalQuoteExpandsThroughRichText(t *testing.T) {
 	now := f.base.UnixMilli() + 170000
 	insert(t, db, `INSERT INTO tbconversation VALUES (?, 2, ?, 2, ?, ?, 0, 0, 0, 0, '', 1)`,
 		cid, "嵌套普通引用群", now, now)
-	orig := "NORMAL_NESTED_A_777 完整原文" + strings.Repeat("甲", 120)
+	const tail = "NESTED_TAIL_999"
+	orig := "NORMAL_NESTED_A_777 完整原文" + strings.Repeat("甲", 120) + " " + tail
 	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
 		700, cid, "77777777", now-2000, `{"text":`+strconv.Quote(orig)+`}`)
 	quotePayload := `{"attachments":[{"type":3100,"extension":{"payloadV2":{"contents":[{"type":"markdown","text":{"items":[{"type":"text","data":{"text":"B引用回复"}}]}}]}}}]}`
@@ -2331,29 +2332,38 @@ func TestNestedNormalQuoteExpandsThroughRichText(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var target *Message
+	var target, normal *Message
 	for i := range msgs {
-		if msgs[i].ID == 702 {
+		switch msgs[i].ID {
+		case 702:
 			target = &msgs[i]
+		case 701:
+			normal = &msgs[i]
 		}
 	}
-	if target == nil {
-		t.Fatalf("missing nested rich quote message: %+v", msgs)
+	if target == nil || normal == nil {
+		t.Fatalf("missing nested quote messages: %+v", msgs)
 	}
-	for _, want := range []string{"NORMAL_NESTED_A_777", "B引用回复", "C引用回复"} {
+	for _, want := range []string{"NORMAL_NESTED_A_777", tail, "B引用回复", "C引用回复"} {
 		if !strings.Contains(target.Text, want) {
 			t.Fatalf("nested normal quote missing %q: %q", want, target.Text)
 		}
 	}
-	total, hits, err := r.Search("NORMAL_NESTED_A_777", Query{Limit: 50})
-	if err != nil || total != 3 || len(hits) != 3 {
+	if normal.Quote == nil || !strings.HasSuffix(normal.Quote.Text, "…") || strings.Contains(normal.Quote.Text, tail) {
+		t.Fatalf("normal quote preview should stay truncated: %+v", normal.Quote)
+	}
+	if strings.Contains(normal.Text, tail) {
+		t.Fatalf("normal quote display leaked full tail: %q", normal.Text)
+	}
+	total, hits, err := r.Search(tail, Query{Limit: 50})
+	if err != nil || total != 2 || len(hits) != 2 {
 		t.Fatalf("nested normal quote search total=%d hits=%+v err=%v", total, hits, err)
 	}
 	seen := map[int64]bool{}
 	for _, h := range hits {
 		seen[h.ID] = true
 	}
-	for _, id := range []int64{700, 701, 702} {
+	for _, id := range []int64{700, 702} {
 		if !seen[id] {
 			t.Fatalf("nested normal quote search missing %d: %+v", id, hits)
 		}
