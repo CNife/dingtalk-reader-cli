@@ -16,14 +16,28 @@
 
 ## 安装
 
-```sh
-go build -o dingtalk-reader ./cmd/dingtalk-reader
-```
+### 下载预编译二进制
 
-或：
+从 [GitHub Releases](https://github.com/CNife/dingtalk-reader-cli/releases) 下载对应平台的压缩包（支持 `linux` / `darwin` / `windows` × `amd64` / `arm64`，格式为 `.tar.gz` 或 `.zip`），解压后把 `dingtalk-reader` 放入 `PATH`。校验和见同页的 `checksums.txt`，发布产物附有 GitHub build provenance 证明。
+
+### 使用 go install
 
 ```sh
 go install github.com/CNife/dingtalk-reader-cli/cmd/dingtalk-reader@latest
+```
+
+`go install` 会从模块版本自动填充版本号。
+
+### 从源码构建
+
+```sh
+make install
+```
+
+`make install` 注入 `git describe --tags --always --dirty`、短 commit 与 UTC 构建时间，安装到 `$(go env GOPATH)/bin/dingtalk-reader`。也可以直接构建二进制：
+
+```sh
+go build -o dingtalk-reader ./cmd/dingtalk-reader
 ```
 
 需要 Go 1.27+。唯一三方依赖是纯 Go 的 `modernc.org/sqlite`，不需要 CGO。
@@ -50,7 +64,7 @@ dingtalk-reader <命令> [参数]
 | `members` | 列出群成员、群昵称与发言次数 |
 | `messages` | 读取消息：单会话或跨会话消息流，可跳转上下文 |
 | `search` | 全库搜索（多词 AND、引号短语） |
-| `version` | 输出版本号 |
+| `version` | 输出版本号（支持 `-v` 与 `--format json`） |
 | `help [命令]` | 查看帮助 |
 
 每个子命令都支持 `--help`。参数名、默认值、互斥关系与时间格式以 `dingtalk-reader --help` 及对应子命令的 `--help` 为准，本 README 只做概览。
@@ -185,12 +199,15 @@ dingtalk-reader search <词...> [参数]
 
 ```sh
 dingtalk-reader version
+dingtalk-reader --version
+dingtalk-reader version -v
+dingtalk-reader version --format json
 dingtalk-reader help
 dingtalk-reader help messages
 dingtalk-reader messages --help
 ```
 
-`version` 输出版本号；`help [命令]` 与对应命令的 `--help` 等价。
+`version` 与 `--version` 默认输出单行纯文本版本号：正式发版如 `0.2.0`，本地开发构建如 `dev+<7 位短 SHA>`（工作区有未提交改动时追加 `-dirty`），`go install ...@latest` 输出模块版本去掉前缀 `v` 后的结果。`version -v` 输出详细单行信息：`<version> (commit <sha>, built <date>, <goVersion>)`。仅当显式传入 `--format json` 时输出 JSON 对象，字段为 `version`、`commit`、`date`、`go_version` 与 `dirty`；无参 `dingtalk-reader version` 即使全局默认格式是 JSON，仍输出单行版本号。`help [命令]` 与对应命令的 `--help` 等价。
 
 ### 时间参数
 

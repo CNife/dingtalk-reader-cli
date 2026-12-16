@@ -12,6 +12,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -67,7 +69,12 @@ func moduleRoot() string {
 
 func runCLI(t *testing.T, home string, args ...string) (string, string, int) {
 	t.Helper()
-	cmd := exec.Command(binPath, args...)
+	return runBinary(t, binPath, home, args...)
+}
+
+func runBinary(t *testing.T, bin, home string, args ...string) (string, string, int) {
+	t.Helper()
+	cmd := exec.Command(bin, args...)
 	cmd.Env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "TMPDIR=" + os.TempDir(), "LANG=C.UTF-8"}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -984,6 +991,12 @@ func TestCLIOptionParsing(t *testing.T) {
 		t.Fatalf("option --help exit=%d out=%s", code, stdout)
 	}
 
+	plainOut, _, plainCode := runCLI(t, home, "version")
+	if plainCode != 0 {
+		t.Fatalf("version exit=%d out=%q", plainCode, plainOut)
+	}
+	plain := strings.TrimSpace(plainOut)
+
 	for _, args := range [][]string{
 		{"conversations", "--data", dataDir, "--version"},
 		{"sync", "--data", dataDir, "--version"},
@@ -991,7 +1004,7 @@ func TestCLIOptionParsing(t *testing.T) {
 		{"search", "q", "--data", dataDir, "--version"},
 	} {
 		stdout, stderr, code := runCLI(t, home, args...)
-		if code != 0 || strings.TrimSpace(stdout) != "0.1.0" {
+		if code != 0 || strings.TrimSpace(stdout) != plain {
 			t.Fatalf("%v exit=%d out=%q stderr=%s", args, code, stdout, stderr)
 		}
 	}
@@ -1000,10 +1013,9 @@ func TestCLIOptionParsing(t *testing.T) {
 		{"version", "--format", "text"},
 		{"--format", "text", "version"},
 		{"--data", dataDir, "version"},
-		{"--data", dataDir, "version", "--format", "json"},
 	} {
 		stdout, stderr, code := runCLI(t, home, args...)
-		if code != 0 || strings.TrimSpace(stdout) != "0.1.0" {
+		if code != 0 || strings.TrimSpace(stdout) != plain {
 			t.Fatalf("%v exit=%d out=%q stderr=%s", args, code, stdout, stderr)
 		}
 	}
@@ -1015,6 +1027,117 @@ func TestCLIOptionParsing(t *testing.T) {
 	_, stderr, code = runCLI(t, home, "messages", "g1", "--data", dataDir, "--uid", "11111111")
 	if code != 1 || !strings.Contains(stderr, "UID") {
 		t.Fatalf("mismatched uid exit=%d stderr=%s", code, stderr)
+	}
+}
+
+func TestCLIVersion(t *testing.T) {
+	home := t.TempDir()
+
+	plain, stderr, code := runCLI(t, home, "version")
+	if code != 0 || strings.Count(plain, "\n") != 1 {
+		t.Fatalf("version exit=%d out=%q stderr=%s", code, plain, stderr)
+	}
+	v := strings.TrimSpace(plain)
+	if !regexp.MustCompile(`^(dev(\+[0-9a-f]{7}(-dirty)?)?|\d+\.\d+\.\d+([-+][-+0-9A-Za-z.]+)?)$`).MatchString(v) {
+		t.Fatalf("version = %q", v)
+	}
+
+	for _, args := range [][]string{{"--version"}, {"-version"}} {
+		out, stderr, code := runCLI(t, home, args...)
+		if code != 0 || strings.TrimSpace(out) != v {
+			t.Fatalf("%v exit=%d out=%q stderr=%s", args, code, out, stderr)
+		}
+	}
+
+	verbose, stderr, code := runCLI(t, home, "version", "-v")
+	if code != 0 || strings.Count(verbose, "\n") != 1 || !strings.HasPrefix(verbose, v+" (commit ") ||
+		!strings.Contains(verbose, ", built ") || !strings.Contains(verbose, ", "+runtime.Version()+")") {
+		t.Fatalf("version -v exit=%d out=%q stderr=%s", code, verbose, stderr)
+	}
+
+	jsonOut, stderr, code := runCLI(t, home, "version", "--format", "json")
+	if code != 0 {
+		t.Fatalf("version json exit=%d stderr=%s", code, stderr)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal([]byte(jsonOut), &fields); err != nil {
+		t.Fatalf("version json invalid: %v\n%s", err, jsonOut)
+	}
+	for _, key := range []string{"version", "commit", "date", "go_version", "dirty"} {
+		if _, ok := fields[key]; !ok {
+			t.Fatalf("version json missing %q: %s", key, jsonOut)
+		}
+	}
+	if len(fields) != 5 {
+		t.Fatalf("version json keys = %v", fields)
+	}
+	if fields["version"] != v {
+		t.Fatalf("version json version = %v, want %q", fields["version"], v)
+	}
+	dirtyWant := strings.HasSuffix(v, "-dirty") || strings.HasSuffix(v, "+dirty")
+	if dirty, ok := fields["dirty"].(bool); !ok || dirty != dirtyWant {
+		t.Fatalf("version json dirty = %v (version %q)", fields["dirty"], v)
+	}
+	if goVersion, _ := fields["go_version"].(string); goVersion != runtime.Version() {
+		t.Fatalf("version json go_version = %v", fields["go_version"])
+	}
+	if strings.HasPrefix(v, "dev+") {
+		sha := strings.TrimSuffix(strings.TrimPrefix(v, "dev+"), "-dirty")
+		if fields["commit"] != sha || fields["date"] == "" {
+			t.Fatalf("version json commit/date = %v/%v", fields["commit"], fields["date"])
+		}
+	} else if v != "dev" {
+		if commit, _ := fields["commit"].(string); len(commit) != 7 {
+			t.Fatalf("version json commit = %v", fields["commit"])
+		}
+		if date, _ := fields["date"].(string); date == "" {
+			t.Fatalf("version json date empty: %s", jsonOut)
+		}
+	}
+
+	textOut, stderr, code := runCLI(t, home, "version", "--format", "text")
+	if code != 0 || strings.TrimSpace(textOut) != v {
+		t.Fatalf("version --format text exit=%d out=%q stderr=%s", code, textOut, stderr)
+	}
+
+	injected := filepath.Join(t.TempDir(), "dingtalk-reader-injected")
+	build := exec.Command("go", "build", "-trimpath", "-ldflags",
+		"-s -w -X main.version=0.2.0 -X main.commit=abc1234 -X main.date=2026-01-02T03:04:05Z",
+		"-o", injected, "./cmd/dingtalk-reader")
+	build.Dir = moduleRoot()
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("injected build failed: %v\n%s", err, out)
+	}
+	out, stderr, code := runBinary(t, injected, home, "version")
+	if code != 0 || strings.TrimSpace(out) != "0.2.0" {
+		t.Fatalf("injected version exit=%d out=%q stderr=%s", code, out, stderr)
+	}
+	out, stderr, code = runBinary(t, injected, home, "--version")
+	if code != 0 || strings.TrimSpace(out) != "0.2.0" {
+		t.Fatalf("injected --version exit=%d out=%q stderr=%s", code, out, stderr)
+	}
+	out, stderr, code = runBinary(t, injected, home, "version", "-v")
+	wantVerbose := "0.2.0 (commit abc1234, built 2026-01-02T03:04:05Z, " + runtime.Version() + ")\n"
+	if code != 0 || out != wantVerbose {
+		t.Fatalf("injected version -v exit=%d out=%q stderr=%s", code, out, stderr)
+	}
+	out, stderr, code = runBinary(t, injected, home, "version", "--format", "json")
+	if code != 0 {
+		t.Fatalf("injected version json exit=%d stderr=%s", code, stderr)
+	}
+	var injectedInfo struct {
+		Version   string `json:"version"`
+		Commit    string `json:"commit"`
+		Date      string `json:"date"`
+		GoVersion string `json:"go_version"`
+		Dirty     bool   `json:"dirty"`
+	}
+	if err := json.Unmarshal([]byte(out), &injectedInfo); err != nil {
+		t.Fatalf("injected version json invalid: %v\n%s", err, out)
+	}
+	if injectedInfo.Version != "0.2.0" || injectedInfo.Commit != "abc1234" ||
+		injectedInfo.Date != "2026-01-02T03:04:05Z" || injectedInfo.GoVersion != runtime.Version() || injectedInfo.Dirty {
+		t.Fatalf("injected version json = %+v", injectedInfo)
 	}
 }
 
