@@ -683,6 +683,9 @@ func (r *Reader) newestVisible(table, cid string) (*Message, error) {
 		if m.IsSystem {
 			continue
 		}
+		if !m.IsMine && (isNoReplyContent(&m) || r.isBotSender(m.SenderID) || m.myReaction) {
+			continue
+		}
 		return &m, nil
 	}
 	return nil, rows.Err()
@@ -703,6 +706,9 @@ func (r *Reader) newestMention(table, cid string) (*Message, error) {
 			return nil, err
 		}
 		if m.IsMine || m.IsSystem || !m.MentionsMe || m.MentionsAll {
+			continue
+		}
+		if isNoReplyContent(&m) || r.isBotSender(m.SenderID) || m.myReaction {
 			continue
 		}
 		return &m, nil

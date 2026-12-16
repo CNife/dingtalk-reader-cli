@@ -2169,3 +2169,129 @@ func TestRichTextQuoteDoesNotLeakMentions(t *testing.T) {
 		t.Fatalf("awaiting dropped rich quote mention: %+v", list)
 	}
 }
+
+func TestRichTextQuoteMentionDetectionExcludesQuotedSnippet(t *testing.T) {
+	f := buildFixture(t)
+	db, err := sqlitex.Open(f.path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const cid = "g-quote-snippet"
+	now := f.base.UnixMilli() + 150000
+	insert(t, db, `INSERT INTO tbconversation VALUES (?, 2, ?, 2, ?, ?, 0, 0, 0, 0, '', 1)`,
+		cid, "引用片段群", now, now)
+	md := "> ###### 张三\n> 大家注意 @所有人\n\n---------------\n#### 请确认"
+	ext := `{"markdown":` + strconv.Quote(md) + `,"md_original_mid":"999999","md_original_cid":"` + cid + `"}`
+	insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1200, ?, 0, ?, '', 0, '')`,
+		600, cid, "77777777", now,
+		`{"attachments":[{"type":1200,"extension":`+strconv.Quote(ext)+`}]}`,
+		`{"`+f.myUID+`":"我"}`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := openFixture(t, f)
+	defer r.Close()
+	_, msgs, err := r.Messages(cid, Query{Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 1 {
+		t.Fatalf("messages = %+v", msgs)
+	}
+	m := msgs[0]
+	if !m.MentionsMe || m.MentionsAll {
+		t.Fatalf("quoted snippet mention leaked: me:%v all:%v text:%q", m.MentionsMe, m.MentionsAll, m.Text)
+	}
+	if !strings.Contains(m.Text, "@所有人") || !strings.Contains(m.Text, "请确认") {
+		t.Fatalf("rich text body = %q", m.Text)
+	}
+	if _, all, err := r.Messages("", Query{MentionsAll: true, Limit: 100}); err != nil {
+		t.Fatal(err)
+	} else {
+		for _, item := range all {
+			if item.ID == 600 {
+				t.Fatalf("mentions-all leaked quoted snippet: %+v", all)
+			}
+		}
+	}
+	if total, hits, err := r.Search("请确认", Query{MentionsAll: true, Limit: 50}); err != nil || total != 0 || len(hits) != 0 {
+		t.Fatalf("search mentions-all leaked quoted snippet total=%d hits=%+v err=%v", total, hits, err)
+	}
+	if total, hits, err := r.Search("请确认", Query{MentionsMe: true, Limit: 50}); err != nil || total != 1 || len(hits) != 1 || hits[0].ID != 600 {
+		t.Fatalf("search mentions-me rich quote total=%d hits=%+v err=%v", total, hits, err)
+	}
+	list, err := r.AwaitingReplies()
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, a := range list {
+		if a.CID == cid && a.LastMID == 600 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("awaiting missing quoted-snippet mention: %+v", list)
+	}
+}
+
+func TestAwaitingSkipsNoiseAndKeepsOlderCandidate(t *testing.T) {
+	f := buildFixture(t)
+	db, err := sqlitex.Open(f.path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := `{"` + f.myUID + `":"我"}`
+	now := f.base.UnixMilli() + 160000
+	reaction := `{"interaction":{"emotionCount":1,"sampleEmotions":[{"name":"OK","count":1,"uids":[` + f.myUID + `]}]}}`
+	cardContent := `{"attachments":[{"type":2950,"extension":{"LastMessageI18n":{"zh_CN":"日程提醒"}}}]}`
+	conv := func(cid string, typ int, last int64) {
+		insert(t, db, `INSERT INTO tbconversation VALUES (?, ?, ?, 2, ?, ?, 0, 0, 0, 0, '', 1)`,
+			cid, typ, "", now-10000, last)
+	}
+	msg := func(mid int, cid, sender string, created int64, ct int, content, ats, ext string) {
+		insert(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, ?, ?, 0, ?, '', 0, ?)`,
+			mid, cid, sender, created, ct, content, ats, ext)
+	}
+	conv("g-mask", 2, now-500)
+	msg(610, "g-mask", "77777777", now-3000, 1, `{"text":"@你 旧问题请回复"}`, at, "")
+	msg(611, "g-mask", "77777777", now-2000, 2950, cardContent, at, `{"biz_custom_title":"日程提醒"}`)
+	msg(612, "g-mask", "88888888", now-1000, 1, `{"text":"@你 机器人通知"}`, at, "")
+	msg(613, "g-mask", "77777777", now-500, 1, `{"text":"@你 已看"}`, at, reaction)
+	conv("g-only-noise", 2, now-500)
+	msg(620, "g-only-noise", "77777777", now-500, 2950, cardContent, at, `{"biz_custom_title":"日程提醒"}`)
+	singleMask := f.myUID + ":99999999"
+	conv(singleMask, 1, now-500)
+	msg(630, singleMask, "99999999", now-3000, 1, `{"text":"旧单聊请回复"}`, "", "")
+	msg(631, singleMask, "99999999", now-2000, 2950, cardContent, "", "")
+	msg(632, singleMask, "88888888", now-1000, 1, `{"text":"机器人插话"}`, "", "")
+	msg(633, singleMask, "99999999", now-500, 1, `{"text":"已看"}`, "", reaction)
+	singleMine := f.myUID + ":55555555"
+	conv(singleMine, 1, now-500)
+	msg(640, singleMine, "55555555", now-2000, 1, `{"text":"需要处理"}`, "", "")
+	msg(641, singleMine, f.myUID, now-1000, 1201, `{"attachments":[{"type":1201,"extension":{"markdown":"已处理"}}]}`, "", "")
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := openFixture(t, f)
+	defer r.Close()
+	list, err := r.AwaitingReplies()
+	if err != nil {
+		t.Fatal(err)
+	}
+	byCID := map[string]Awaiting{}
+	for _, a := range list {
+		byCID[a.CID] = a
+	}
+	if a, ok := byCID["g-mask"]; !ok || a.LastMID != 610 || a.Reason != "群里@我未回复" {
+		t.Fatalf("group awaiting noise masking: %+v", list)
+	}
+	if a, ok := byCID[singleMask]; !ok || a.LastMID != 630 || a.Reason != "单聊未回复" {
+		t.Fatalf("single awaiting noise masking: %+v", list)
+	}
+	for _, cid := range []string{"g-only-noise", singleMine} {
+		if _, ok := byCID[cid]; ok {
+			t.Fatalf("awaiting leaked %s: %+v", cid, list)
+		}
+	}
+}

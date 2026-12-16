@@ -238,12 +238,18 @@ func (v *Vault) SourceChanged() bool {
 	if len(dirs) == 0 {
 		return false
 	}
+	observed := false
 	for _, dir := range dirs {
-		if fp := fingerprint(dir, p.UID); fp != "" && fp == v.state.Fingerprint {
+		fp := fingerprint(dir, p.UID)
+		if fp == "" {
+			continue
+		}
+		observed = true
+		if fp == v.state.Fingerprint {
 			return false
 		}
 	}
-	return true
+	return observed
 }
 
 func (v *Vault) Current() (string, string, error) {

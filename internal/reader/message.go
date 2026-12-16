@@ -220,10 +220,11 @@ func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, 
 	rowExt := jsonObject(extRaw)
 
 	text, card := contentText(ct, content, rowExt, attRaw)
-	rawText := text
+	mentionText := text
 	richFallback := text
 	richPending := false
 	if ct == CTRichText {
+		mentionText = richTextMentionText(content)
 		if withQuote {
 			text = r.richTextText(cid, content, text, nil)
 		} else {
@@ -287,7 +288,7 @@ func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, 
 			}
 		}
 	}
-	if strings.Contains(rawText, "@所有人") {
+	if strings.Contains(mentionText, "@所有人") {
 		m.MentionsAll = true
 	}
 
@@ -439,6 +440,40 @@ func richText(content map[string]any) string {
 		return t
 	}
 	return sqlitex.Str(ext["desc"])
+}
+
+func richTextMentionText(content map[string]any) string {
+	ext := firstAttachmentExt(content)
+	md := sqlitex.Str(ext["markdown"])
+	if md == "" || sqlitex.Int(ext["md_original_mid"]) == 0 {
+		return richText(content)
+	}
+	lines := strings.Split(md, "\n")
+	sep := -1
+	for i, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "---") {
+			sep = i
+			break
+		}
+	}
+	if sep < 0 {
+		var own []string
+		for _, line := range lines {
+			if strings.HasPrefix(line, ">") {
+				continue
+			}
+			own = append(own, line)
+		}
+		return strings.TrimSpace(strings.Join(own, "\n"))
+	}
+	var own []string
+	for _, line := range lines[sep+1:] {
+		if strings.HasPrefix(line, "> ###### ") {
+			continue
+		}
+		own = append(own, line)
+	}
+	return strings.TrimSpace(strings.Join(own, "\n"))
 }
 
 func (r *Reader) richTextText(cid string, content map[string]any, fallback string, visiting map[string]bool) string {
