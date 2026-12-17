@@ -151,3 +151,41 @@ func TestCleanupKeepsCurrentSnapshotOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestSyncRollbackRestoresLockedDiskState(t *testing.T) {
+	accountDir, uid, _ := encryptedAccount(t, 4096)
+	dataDir := t.TempDir()
+	opts := Options{DataDir: dataDir, DingTalkDir: accountDir, UID: uid}
+	initial, err := Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := initial.Sync(true); err != nil {
+		t.Fatal(err)
+	}
+	stale, err := Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fresh.Sync(true); err != nil {
+		t.Fatal(err)
+	}
+	want := fresh.loadState()
+	if want.Snapshot == stale.state.Snapshot {
+		t.Fatalf("test setup did not advance disk state: stale=%+v want=%+v", stale.state, want)
+	}
+	if err := os.Mkdir(filepath.Join(dataDir, "decrypted", "current.tmp"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stale.Sync(true); err == nil {
+		t.Fatal("sync succeeded despite publish failure")
+	}
+	got := stale.loadState()
+	if got != want {
+		t.Fatalf("rolled back sync state = %+v, want %+v", got, want)
+	}
+}

@@ -230,6 +230,81 @@ func TestCLICandidateSelectionRefreshesAtRead(t *testing.T) {
 	}
 }
 
+func TestCLIAttachmentCandidateMergesColumnAndContent(t *testing.T) {
+	home, dataDir := setupFeature(t)
+	mediaDir := t.TempDir()
+	local := filepath.Join(mediaDir, "dual.pdf")
+	now := time.Now().UnixMilli() + 1000000
+	mutateSource(t, home, dataDir, func(db *sql.DB) {
+		content := `{"attachments":[{"type":501,"url":"https://example.com/dual.pdf","extension":{"f_name":"双表示.pdf","f_size":2048,"f_type":"pdf","path":` +
+			quoteJSON(local) + `}}]}`
+		raw := `[{"type":501,"url":"https://example.com/dual.pdf","size":2048,"extension":{"f_name":"双表示.pdf","f_size":2048,"f_type":"pdf","markdown":"双表示附件关键词"}}]`
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 501, ?, 0, '', ?, 0, '')`,
+			422, "g1", "77777777", now+422000, content, raw)
+	})
+
+	messageText := func() string {
+		t.Helper()
+		m := runCLIObject(t, home, "message", "g1", "422", "--data", dataDir)
+		return strField(t, m, "text")
+	}
+	messagesText := func() string {
+		t.Helper()
+		m := runCLIObject(t, home, "messages", "g1", "--data", dataDir, "--limit", "100", "--fields", "text")
+		return strField(t, findMessageRow(t, m, 422), "text")
+	}
+	searchAttachment := func() string {
+		t.Helper()
+		m := runCLIObject(t, home, "search", "双表示附件关键词", "--data", dataDir, "--fields", "attachments")
+		rows := asObjects(t, fieldOf(t, m, "messages"))
+		if len(rows) != 1 {
+			t.Fatalf("search rows = %v", rows)
+		}
+		return strField(t, rows[0], "attachments")
+	}
+	unreadText := func() string {
+		t.Helper()
+		m := runCLIObject(t, home, "unread", "--data", dataDir, "--max-messages", "10")
+		for _, row := range asObjects(t, fieldOf(t, m, "conversations")) {
+			if strField(t, row, "cid") != "g1" {
+				continue
+			}
+			for _, msg := range asObjects(t, fieldOf(t, row, "messages")) {
+				if numField(t, msg, "mid") == 422 {
+					return strField(t, msg, "text")
+				}
+			}
+		}
+		t.Fatalf("unread missing message 422: %v", m)
+		return ""
+	}
+
+	if got := messageText(); !strings.Contains(got, "(未下载)") || strings.Contains(got, local) {
+		t.Fatalf("initial dual attachment text = %q", got)
+	}
+	if err := os.WriteFile(local, []byte(strings.Repeat("d", 64)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := messageText(); !strings.Contains(got, local) {
+		t.Fatalf("message dual attachment text = %q", got)
+	}
+	if got := messagesText(); !strings.Contains(got, local) {
+		t.Fatalf("messages dual attachment text = %q", got)
+	}
+	if got := searchAttachment(); !strings.Contains(got, local) {
+		t.Fatalf("search dual attachment = %q", got)
+	}
+	if got := unreadText(); !strings.Contains(got, local) {
+		t.Fatalf("unread dual attachment text = %q", got)
+	}
+	if err := os.Remove(local); err != nil {
+		t.Fatal(err)
+	}
+	if got := messageText(); !strings.Contains(got, "(未下载)") || strings.Contains(got, local) {
+		t.Fatalf("cleared dual attachment text = %q", got)
+	}
+}
+
 func TestCLIContactsExcludeHistoricalSenders(t *testing.T) {
 	home, dataDir := setupFeature(t)
 	m := runCLIObject(t, home, "contacts", "王五", "--data", dataDir, "--fields", "groups")

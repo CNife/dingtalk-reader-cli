@@ -437,6 +437,7 @@ func (v *Vault) Sync(force bool) (*SyncResult, error) {
 		return nil, err
 	}
 	defer unlock()
+	v.state = v.loadState()
 	v.cleanup()
 	dir, uid, err := v.resolve()
 	if err != nil {
