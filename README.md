@@ -109,7 +109,7 @@ dingtalk-reader --data /path/to/data
 - **结构化错误**：错误输出到 stdout，字段为 `error`、`code`、`help[]`。错误码全英文：`VALIDATION_ERROR`、`NO_SNAPSHOT`、`UID_MISMATCH`、`NOT_FOUND`、`SYNC_BUSY`、`DECRYPT_ERROR`、`RUNTIME_ERROR`；说明与 `help[]` 为简明中文。
 - **退出码**：`0` 成功；`1` 运行错误；`2` 参数错误；`3` 尚无快照。`NO_SNAPSHOT` 返回退出码 3 并在 `help[]` 给出 `dingtalk-reader sync`。
 - **stderr**：默认不输出任何内容；仅 `--verbose` 时输出调试日志到 stderr，且日志与错误不泄露 UID、盐值、联系人姓名、会话名、消息正文或源目录路径。
-- **截断**：按 Unicode rune 计数。列表视图（`messages`、`search`、`unread`、`conversations --awaiting-reply`）默认 300 字；单条/上下文视图（`message`、`messages --around`）默认 1000 字。`search` 未传 `--full` 时按 `--snippet-chars`（默认 300，范围 1–2000）围绕首个命中位置居中截取窗口，前后按需补 `...`，并保留总字数提示，保证关键词在截断结果中可见。其余列表超长时追加 `... (已截断，共 N 字)`，且仅实际截断时在 `help[]` 给出保留原查询条件的 `--full` 重跑命令；`--full` 输出完整原文与完整结构化元数据，保留原始空白与 @ 提及原文，不按 at_ids 改写。
+- **截断**：按 Unicode rune 计数。列表视图（`messages`、`search`、`unread`、`conversations --awaiting-reply`）默认 300 字；单条/上下文视图（`message`、`messages --around`、`search --context` 的 `context[]` 邻近消息）默认 1000 字。`search` 命中行未传 `--full` 时按 `--snippet-chars`（默认 300，范围 1–2000）围绕首个命中位置居中截取窗口，前后按需补 `...`，并保留总字数提示，保证关键词在截断结果中可见。其余列表超长时追加 `... (已截断，共 N 字)`，且仅实际截断时在 `help[]` 给出保留原查询条件的 `--full` 重跑命令；`--full` 输出完整原文与完整结构化元数据，保留原始空白与 @ 提及原文，不按 at_ids 改写。
 - **计数**：列表顶部 `count` 输出全量匹配总数；受 `--limit`/`--offset` 截断时为 `"打印数 of 总数 total"`（如 `"50 of 312 total"`）。`Contacts` 与 `Members` 返回截断前真实匹配总数。
 - **空态**：0 命中输出带生效过滤条件的中文说明（如 `messages: "0 条匹配消息 (cid=g1, from=2026-12-17)"`、`conversations: "0 个匹配会话 (..."`、`contacts: "0 个匹配联系人 (...)"`、`members: "0 个匹配成员 (...)"`）并附上下文 `help[]`。
 - **上下文 `help[]`**：默认命令模板使用 `<cid>`、`<mid>`、`"<关键词>"` 占位，并透传显式 `--data`/`--dingtalk-dir`/`--uid`；完整视图与分页提示保留原查询的具体条件（cid、mid、搜索词、字段选择等）与 `--offset N`。自包含输出（新鲜 `status`、未截断且新鲜的 `message --full`、`version`）省略 `help[]`。
