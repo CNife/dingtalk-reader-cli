@@ -189,3 +189,68 @@ func TestSyncRollbackRestoresLockedDiskState(t *testing.T) {
 		t.Fatalf("rolled back sync state = %+v, want %+v", got, want)
 	}
 }
+
+func TestSyncRefusesPublishWhenStateUnreadable(t *testing.T) {
+	for _, mode := range []string{"corrupt", "directory"} {
+		t.Run(mode, func(t *testing.T) {
+			accountDir, uid, _ := encryptedAccount(t, 4096)
+			dataDir := t.TempDir()
+			opts := Options{DataDir: dataDir, DingTalkDir: accountDir, UID: uid}
+			initial, err := Open(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := initial.Sync(true); err != nil {
+				t.Fatal(err)
+			}
+			currentPath := filepath.Join(dataDir, "decrypted", "current")
+			oldCurrent, err := os.ReadFile(currentPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldSnap := initial.state.Snapshot
+			statePath := filepath.Join(dataDir, "sync_state.json")
+			corrupt := []byte("{not json")
+			if mode == "corrupt" {
+				if err := os.WriteFile(statePath, corrupt, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := os.Remove(statePath); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(statePath, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			v, err := Open(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := v.Sync(true); err == nil {
+				t.Fatal("sync succeeded despite unreadable state")
+			}
+			if mode == "corrupt" {
+				gotState, err := os.ReadFile(statePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(gotState) != string(corrupt) {
+					t.Fatalf("corrupt state was overwritten: %q", gotState)
+				}
+			} else if info, err := os.Stat(statePath); err != nil || !info.IsDir() {
+				t.Fatalf("state directory changed: info=%v err=%v", info, err)
+			}
+			gotCurrent, err := os.ReadFile(currentPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(gotCurrent) != string(oldCurrent) {
+				t.Fatalf("current changed: %s -> %s", oldCurrent, gotCurrent)
+			}
+			if _, err := os.Stat(filepath.Join(dataDir, "decrypted", oldSnap)); err != nil {
+				t.Fatalf("old snapshot missing: %v", err)
+			}
+		})
+	}
+}

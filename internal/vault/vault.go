@@ -335,11 +335,25 @@ func (v *Vault) lockPath() string {
 	return filepath.Join(v.dataDir, "writer.lock.sqlite")
 }
 
-func (v *Vault) loadState() state {
+func (v *Vault) readState() (state, error) {
 	var s state
 	b, err := os.ReadFile(v.statePath())
-	if err == nil {
-		json.Unmarshal(b, &s)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return s, nil
+		}
+		return s, err
+	}
+	if err := json.Unmarshal(b, &s); err != nil {
+		return state{}, err
+	}
+	return s, nil
+}
+
+func (v *Vault) loadState() state {
+	s, err := v.readState()
+	if err != nil {
+		return state{}
 	}
 	return s
 }
@@ -437,7 +451,11 @@ func (v *Vault) Sync(force bool) (*SyncResult, error) {
 		return nil, err
 	}
 	defer unlock()
-	v.state = v.loadState()
+	st, err := v.readState()
+	if err != nil {
+		return nil, fmt.Errorf("读取同步状态失败：%w", err)
+	}
+	v.state = st
 	v.cleanup()
 	dir, uid, err := v.resolve()
 	if err != nil {
