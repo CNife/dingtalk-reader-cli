@@ -2254,6 +2254,108 @@ func TestCLITruncation(t *testing.T) {
 	}
 }
 
+func TestCLIReviewRegressions(t *testing.T) {
+	home, dataDir := setupFeature(t)
+	db, err := sqlitex.Open(snapshotPath(t, dataDir), "mode=rw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UnixMilli()
+	multiline := "第一行\n 第二行  末尾"
+	quoteText := strings.Repeat("原", 1300)
+	attachText := strings.Repeat("附", 1300)
+	descText := strings.Repeat("述", 1300)
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+		300, "g1", "77777777", now+300000, `{"text":`+strconv.Quote(multiline)+`}`)
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+		301, "g1", "77777777", now+301000, `{"text":`+strconv.Quote(quoteText)+`}`)
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 3100, ?, 0, '', '', 0, ?)`,
+		302, "g1", "77777777", now+302000,
+		`{"attachments":[{"type":3100,"extension":{"payloadV2":{"contents":[{"type":"markdown","text":{"items":[{"type":"text","data":{"text":"回复长引用"}}]}}]}}}]}`,
+		`{"topicSourceMsgId":"301","topicSourceCid":"g1"}`)
+	content := `{"text":"附件消息","attachments":[{"type":501,"extension":{"markdown":` + strconv.Quote(attachText) + `,"desc":` + strconv.Quote(descText) + `}}]}`
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+		303, "g1", "77777777", now+303000, content)
+	execSQL(t, db, "PRAGMA wal_checkpoint(TRUNCATE)")
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	m := runCLIObject(t, home, "message", "g1", "300", "--data", dataDir, "--full")
+	if got := strField(t, m, "text"); got != multiline {
+		t.Fatalf("multiline detail text = %q", got)
+	}
+	m = runCLIObject(t, home, "messages", "g1", "--data", dataDir, "--full")
+	foundMultiline := false
+	for _, row := range asObjects(t, fieldOf(t, m, "messages")) {
+		if numField(t, row, "mid") == 300 && strField(t, row, "text") == multiline {
+			foundMultiline = true
+		}
+	}
+	if !foundMultiline {
+		t.Fatalf("multiline list text lost whitespace: %v", m)
+	}
+
+	m = runCLIObject(t, home, "message", "g1", "302", "--data", dataDir, "--full")
+	quote := mapField(t, m, "quote")
+	if strField(t, quote, "text") != quoteText || hasKey(m, "help") {
+		t.Fatalf("full quote metadata truncated: %v", m)
+	}
+	m = runCLIObject(t, home, "message", "g1", "302", "--data", dataDir)
+	quote = mapField(t, m, "quote")
+	if !strings.HasSuffix(strField(t, quote, "text"), "... (已截断，共 1300 字)") {
+		t.Fatalf("quote truncation marker missing: %v", quote)
+	}
+	assertHelpContains(t, m, "message <cid> <mid> --full")
+
+	m = runCLIObject(t, home, "message", "g1", "303", "--data", dataDir, "--full")
+	atts := asObjects(t, fieldOf(t, m, "attachments"))
+	if len(atts) != 1 || strField(t, atts[0], "markdown") != attachText || strField(t, atts[0], "description") != descText {
+		t.Fatalf("full attachment metadata truncated: %v", atts)
+	}
+	m = runCLIObject(t, home, "message", "g1", "303", "--data", dataDir)
+	atts = asObjects(t, fieldOf(t, m, "attachments"))
+	if !strings.HasSuffix(strField(t, atts[0], "markdown"), "... (已截断，共 1300 字)") || !strings.HasSuffix(strField(t, atts[0], "description"), "... (已截断，共 1300 字)") {
+		t.Fatalf("attachment truncation marker missing: %v", atts)
+	}
+	assertHelpContains(t, m, "message <cid> <mid> --full")
+
+	m = runCLIObject(t, home, "messages", "--sender", "张三", "--data", dataDir)
+	foundTruncated := false
+	for _, row := range asObjects(t, fieldOf(t, m, "messages")) {
+		if strings.HasSuffix(strField(t, row, "text"), "... (已截断，共 1300 字)") {
+			foundTruncated = true
+		}
+	}
+	if !foundTruncated {
+		t.Fatalf("long list message not truncated: %v", m)
+	}
+	h := strings.Join(helpList(t, m), " ")
+	if !strings.Contains(h, "--sender") || !strings.Contains(h, "--full") || !strings.Contains(h, "--limit 50") || !strings.Contains(h, "--offset 0") {
+		t.Fatalf("messages full help lost filters/paging: %v", h)
+	}
+
+	m = runCLIObject(t, home, "conversations", "--type", "group", "--limit", "1", "--data", dataDir)
+	assertHelpContains(t, m, "--type group --limit 1 --offset 1")
+
+	m = runCLIObject(t, home, "messages", "g1", "--offset", "100", "--data", dataDir)
+	rows, ok := m["messages"]
+	if !strings.HasPrefix(strField(t, m, "count"), "0 of ") || !ok {
+		t.Fatalf("messages empty page = %v", m)
+	}
+	if arr, ok := rows.([]any); !ok || len(arr) != 0 {
+		t.Fatalf("messages empty page should be empty array: %v", m)
+	}
+
+	badData := filepath.Join(t.TempDir(), "bad")
+	runCLIObject(t, home, "sync", "--data", badData)
+	if err := os.WriteFile(filepath.Join(badData, "decrypted", "current"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	errOut, _ := runCLIError(t, home, 1, "--data", badData)
+	assertError(t, errOut, "RUNTIME_ERROR", "")
+}
+
 func TestCLIAwaitingFilters(t *testing.T) {
 	home, dataDir := setupFeature(t)
 	db, err := sqlitex.Open(snapshotPath(t, dataDir), "mode=rw")
@@ -2441,7 +2543,7 @@ func TestCLIRichTextQuoteFullOriginal(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := runCLIObject(t, home, "messages", "g1", "--data", dataDir)
-	want := "> 要上线的数据集： > Varisk：/mnt/genos100-new/integrated_expansion_20261109_v1/dataset.parquet #### 请核对列表"
+	want := "> 要上线的数据集：\n> Varisk：/mnt/genos100-new/integrated_expansion_20261109_v1/dataset.parquet\n\n#### 请核对列表"
 	found := false
 	for _, row := range asObjects(t, fieldOf(t, m, "messages")) {
 		if numField(t, row, "mid") == 41 {

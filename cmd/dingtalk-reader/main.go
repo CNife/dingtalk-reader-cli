@@ -452,15 +452,18 @@ func commandHome() int {
 	}
 	path, uid, err := v.Current()
 	if err != nil {
-		o := obj(
-			field("bin", bin),
-			field("description", defaultDescription),
-			field("snapshot", "none"),
-			field("help", helpNoSnapshot),
-		)
-		return emitTOON(o)
+		if os.IsNotExist(err) {
+			o := obj(
+				field("bin", bin),
+				field("description", defaultDescription),
+				field("snapshot", "none"),
+				field("help", helpNoSnapshot),
+			)
+			return emitTOON(o)
+		}
+		return a.runtimeError(err, []string{a.cmd("status"), a.cmd("sync")})
 	}
-	if a.g.uid != "" && uid != "" && a.g.uid != uid {
+	if explicit := v.ExplicitUID(); explicit != "" && explicit != uid {
 		return emitError(codeUIDMismatch, "指定的 UID 与现有快照不一致，请先运行 sync", []string{a.cmd("sync")})
 	}
 	r, err := reader.Open(path, uid)

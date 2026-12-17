@@ -659,11 +659,10 @@ func (r *Reader) awaitingRepliesSince(sinceMS int64, hasSince bool) ([]Awaiting,
 }
 
 func awaitingOf(c *Conversation, m *Message, reason string) Awaiting {
-	text := strings.Join(strings.Fields(m.Text), " ")
 	return Awaiting{
 		CID: c.CID, Title: c.Title, Type: c.Type, Reason: reason,
 		LastSender: m.SenderName, LastSenderID: m.SenderID, LastMID: m.ID,
-		LastTime: m.CreatedAt, LastAt: m.CreatedAtStr, LastText: text,
+		LastTime: m.CreatedAt, LastAt: m.CreatedAtStr, LastText: m.Text,
 	}
 }
 
@@ -678,7 +677,7 @@ func (r *Reader) Message(cid string, mid int64) (*Message, error) {
 			return nil, err
 		}
 		if rows.Next() {
-			m, err := r.scanMessage(rows, true, true)
+			m, err := r.scanMessageMode(rows, true, true, true)
 			rows.Close()
 			if err != nil {
 				return nil, err

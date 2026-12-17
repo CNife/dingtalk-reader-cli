@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/CNife/dingtalk-reader-cli/internal/reader"
@@ -235,6 +236,153 @@ func conversationValue(c reader.Conversation, col string, full bool) (any, bool)
 	return "", false
 }
 
+type conversationFilter struct {
+	keyword, typ                    string
+	projectOnly, noBots, unreadOnly bool
+	awaiting                        bool
+	awaitingSince                   string
+	awaitingSinceSet, noTop         bool
+	activeSince                     string
+	includeArchived                 bool
+}
+
+func (a *app) conversationsCommand(f conversationFilter, limit, offset int, full bool) string {
+	parts := []string{"conversations"}
+	if f.keyword != "" {
+		parts = append(parts, "--keyword", shellQuote(f.keyword))
+	}
+	if f.typ != "" {
+		parts = append(parts, "--type", shellQuote(f.typ))
+	}
+	if f.projectOnly {
+		parts = append(parts, "--project-only")
+	}
+	if f.noBots {
+		parts = append(parts, "--no-bots")
+	}
+	if f.unreadOnly {
+		parts = append(parts, "--unread-only")
+	}
+	if f.awaiting {
+		parts = append(parts, "--awaiting-reply")
+	}
+	if f.awaitingSinceSet {
+		parts = append(parts, "--awaiting-since", shellQuote(f.awaitingSince))
+	}
+	if f.noTop {
+		parts = append(parts, "--no-top")
+	}
+	if f.activeSince != "" {
+		parts = append(parts, "--active-since", shellQuote(f.activeSince))
+	}
+	if f.includeArchived {
+		parts = append(parts, "--include-archived")
+	}
+	if full {
+		parts = append(parts, "--full")
+	}
+	parts = append(parts, "--limit", strconv.Itoa(limit), "--offset", strconv.Itoa(offset))
+	return a.cmd(strings.Join(parts, " "))
+}
+
+type messageFilter struct {
+	cid, date, from, to, sender                  string
+	mentionsMe, mentionsAll, noBots, groupByConv bool
+	includeRecalled                              bool
+	around                                       int64
+	context                                      int
+}
+
+func (a *app) messagesCommand(f messageFilter, limit, offset int, full bool) string {
+	parts := []string{"messages"}
+	if f.cid != "" {
+		parts = append(parts, "<cid>")
+	}
+	if f.around != 0 {
+		parts = append(parts, "--around", "<mid>", "--context", strconv.Itoa(f.context))
+	}
+	if f.date != "" {
+		parts = append(parts, "--date", shellQuote(f.date))
+	}
+	if f.from != "" {
+		parts = append(parts, "--from", shellQuote(f.from))
+	}
+	if f.to != "" {
+		parts = append(parts, "--to", shellQuote(f.to))
+	}
+	if f.sender != "" {
+		parts = append(parts, "--sender", shellQuote(f.sender))
+	}
+	if f.mentionsMe {
+		parts = append(parts, "--mentions-me")
+	}
+	if f.mentionsAll {
+		parts = append(parts, "--mentions-all")
+	}
+	if f.noBots {
+		parts = append(parts, "--no-bots")
+	}
+	if f.groupByConv {
+		parts = append(parts, "--group-by-conv")
+	}
+	if f.includeRecalled {
+		parts = append(parts, "--include-recalled")
+	}
+	if full {
+		parts = append(parts, "--full")
+	}
+	if f.around == 0 {
+		parts = append(parts, "--limit", strconv.Itoa(limit), "--offset", strconv.Itoa(offset))
+	}
+	return a.cmd(strings.Join(parts, " "))
+}
+
+type searchFilter struct {
+	cid, typ, from, to, sender          string
+	noBots, mentionsMe, includeRecalled bool
+}
+
+func (a *app) searchCommand(f searchFilter, limit, offset int, full bool) string {
+	parts := []string{"search", `"<关键词>"`}
+	if f.cid != "" {
+		parts = append(parts, "--cid", shellQuote(f.cid))
+	}
+	if f.typ != "" {
+		parts = append(parts, "--type", shellQuote(f.typ))
+	}
+	if f.noBots {
+		parts = append(parts, "--no-bots")
+	}
+	if f.from != "" {
+		parts = append(parts, "--from", shellQuote(f.from))
+	}
+	if f.to != "" {
+		parts = append(parts, "--to", shellQuote(f.to))
+	}
+	if f.sender != "" {
+		parts = append(parts, "--sender", shellQuote(f.sender))
+	}
+	if f.mentionsMe {
+		parts = append(parts, "--mentions-me")
+	}
+	if f.includeRecalled {
+		parts = append(parts, "--include-recalled")
+	}
+	if full {
+		parts = append(parts, "--full")
+	}
+	parts = append(parts, "--limit", strconv.Itoa(limit), "--offset", strconv.Itoa(offset))
+	return a.cmd(strings.Join(parts, " "))
+}
+
+func (a *app) unreadFullCommand(maxMessages int, noBots bool) string {
+	parts := []string{"unread", "--full", "--max-messages", strconv.Itoa(maxMessages)}
+	if noBots {
+		parts = append(parts, "--no-bots")
+	}
+	return a.cmd(strings.Join(parts, " "))
+}
+
 func conversationEmptyMessage(keyword, typ string, projectOnly, noBots, unreadOnly, awaiting bool, awaitingSince string, awaitingSinceSet, noTop bool, activeSince string, includeArchived bool, offset int) string {
 	var filters []string
 	if keyword != "" {
@@ -355,6 +503,12 @@ func commandConversations(args []string) int {
 	if err != nil {
 		return a.runtimeError(err, subErrorHelp("conversations", fs))
 	}
+	filter := conversationFilter{
+		keyword: keyword, typ: typ, projectOnly: projectOnly, noBots: noBots,
+		unreadOnly: unreadOnly, awaiting: awaiting, awaitingSince: awaitingSince,
+		awaitingSinceSet: awaitingSinceSet, noTop: noTop, activeSince: activeSince,
+		includeArchived: includeArchived,
+	}
 	rows := make([]toon.Object, 0, len(convs))
 	awaitingTruncated := false
 	for _, c := range convs {
@@ -372,14 +526,16 @@ func commandConversations(args []string) int {
 	if s.stale {
 		o.Fields = append(o.Fields, field("stale", true))
 	}
-	if total == 0 || len(rows) == 0 {
+	if total == 0 {
 		o.Fields = append(o.Fields, field("conversations", conversationEmptyMessage(keyword, typ, projectOnly, noBots, unreadOnly, awaiting, awaitingSince, awaitingSinceSet, noTop, activeSince, includeArchived, offset)))
+	} else if len(rows) == 0 {
+		o.Fields = append(o.Fields, field("conversations", []toon.Object{}))
 	} else {
 		o.Fields = append(o.Fields, field("conversations", rows))
 	}
 	help := []string{}
 	if awaitingTruncated {
-		help = append(help, a.cmd("conversations --awaiting-reply --full"))
+		help = append(help, a.conversationsCommand(filter, limit, offset, true))
 	}
 	if s.stale {
 		help = append(help, a.cmd("sync"))
@@ -387,7 +543,7 @@ func commandConversations(args []string) int {
 	if len(rows) > 0 {
 		next := offset + len(rows)
 		if next < total {
-			help = append(help, a.cmd(fmt.Sprintf("conversations --offset %d", next)))
+			help = append(help, a.conversationsCommand(filter, limit, next, false))
 		}
 	}
 	if total == 0 {
@@ -488,7 +644,7 @@ func commandUnread(args []string) int {
 	}
 	help := []string{}
 	if truncated {
-		help = append(help, a.cmd("unread --full"))
+		help = append(help, a.unreadFullCommand(maxMessages, noBots))
 	}
 	if s.stale {
 		help = append(help, a.cmd("sync"))
@@ -608,13 +764,23 @@ func commandContacts(args []string) int {
 	}
 	help := []string{}
 	if len(rows) > 0 && len(rows) < total {
-		help = append(help, a.cmd(`contacts "<关键词>" --limit 0`))
+		parts := []string{"contacts", `"<关键词>"`}
+		if noBots {
+			parts = append(parts, "--no-bots")
+		}
+		parts = append(parts, "--limit", "0")
+		help = append(help, a.cmd(strings.Join(parts, " ")))
 	}
 	if s.stale {
 		help = append(help, a.cmd("sync"))
 	}
 	if total == 0 {
-		help = append(help, a.cmd(`contacts "<关键词>" --sync`))
+		parts := []string{"contacts", `"<关键词>"`}
+		if noBots {
+			parts = append(parts, "--no-bots")
+		}
+		parts = append(parts, "--sync")
+		help = append(help, a.cmd(strings.Join(parts, " ")))
 	}
 	if len(help) == 0 {
 		help = append(help, a.cmd("messages <cid> --limit 20"))
@@ -720,13 +886,23 @@ func commandMembers(args []string) int {
 	}
 	help := []string{}
 	if len(rows) > 0 && len(rows) < total {
-		help = append(help, a.cmd("members <cid> --limit 0"))
+		parts := []string{"members", "<cid>"}
+		if keyword != "" {
+			parts = append(parts, "--keyword", shellQuote(keyword))
+		}
+		parts = append(parts, "--limit", "0")
+		help = append(help, a.cmd(strings.Join(parts, " ")))
 	}
 	if s.stale {
 		help = append(help, a.cmd("sync"))
 	}
 	if total == 0 {
-		help = append(help, a.cmd("members <cid> --sync"))
+		parts := []string{"members", "<cid>"}
+		if keyword != "" {
+			parts = append(parts, "--keyword", shellQuote(keyword))
+		}
+		parts = append(parts, "--sync")
+		help = append(help, a.cmd(strings.Join(parts, " ")))
 	}
 	if len(help) == 0 {
 		help = append(help, a.cmd("messages <cid> --limit 20"))
@@ -1171,9 +1347,13 @@ func commandMessages(args []string) int {
 		} else {
 			o.Fields = append(o.Fields, field("messages", rows))
 		}
+		aroundFilter := messageFilter{
+			cid: cid, from: from, to: to, noBots: noBots, includeRecalled: includeRecalled,
+			around: around, context: context,
+		}
 		help := []string{}
 		if truncated {
-			help = append(help, a.cmd("messages <cid> --around <mid> --full"))
+			help = append(help, a.messagesCommand(aroundFilter, limit, offset, true))
 		}
 		if s.stale {
 			help = append(help, a.cmd("sync"))
@@ -1182,7 +1362,7 @@ func commandMessages(args []string) int {
 			help = append(help, a.cmd("messages <cid> --sync"))
 		}
 		if len(help) == 0 {
-			help = append(help, a.cmd("message <cid> <mid> --full"))
+			help = append(help, a.cmd("message <cid> <mid>"))
 		}
 		o.Fields = append(o.Fields, field("help", help))
 		return emitTOON(o)
@@ -1200,31 +1380,42 @@ func commandMessages(args []string) int {
 	if s.stale {
 		o.Fields = append(o.Fields, field("stale", true))
 	}
+	filter := messageFilter{
+		cid: cid, date: date, from: from, to: to, sender: sender,
+		mentionsMe: mentionsMe, mentionsAll: mentionsAll, noBots: noBots,
+		groupByConv: groupByConv, includeRecalled: includeRecalled,
+	}
 	truncated := false
-	if groupByConv && total > 0 && len(msgs) > 0 {
-		groups := groupMessages(s.r, msgs)
-		groupCols := messageColumns(true, sel, all)
-		groupRows := make([]toon.Object, 0, len(groups))
-		for _, grp := range groups {
-			msgRows := make([]toon.Object, 0, len(grp.Messages))
-			for _, m := range grp.Messages {
-				row, trunc := messageRow(m, groupCols, listTextLimit, full)
-				if trunc {
-					truncated = true
+	if groupByConv && total > 0 {
+		if len(msgs) == 0 {
+			o.Fields = append(o.Fields, field("groups", []toon.Object{}))
+		} else {
+			groups := groupMessages(s.r, msgs)
+			groupCols := messageColumns(true, sel, all)
+			groupRows := make([]toon.Object, 0, len(groups))
+			for _, grp := range groups {
+				msgRows := make([]toon.Object, 0, len(grp.Messages))
+				for _, m := range grp.Messages {
+					row, trunc := messageRow(m, groupCols, listTextLimit, full)
+					if trunc {
+						truncated = true
+					}
+					msgRows = append(msgRows, row)
 				}
-				msgRows = append(msgRows, row)
+				groupRows = append(groupRows, obj(
+					field("cid", grp.CID),
+					field("kind", grp.Kind),
+					field("title", grp.Title),
+					field("count", len(grp.Messages)),
+					field("messages", msgRows),
+				))
 			}
-			groupRows = append(groupRows, obj(
-				field("cid", grp.CID),
-				field("kind", grp.Kind),
-				field("title", grp.Title),
-				field("count", len(grp.Messages)),
-				field("messages", msgRows),
-			))
+			o.Fields = append(o.Fields, field("groups", groupRows))
 		}
-		o.Fields = append(o.Fields, field("groups", groupRows))
-	} else if total == 0 || len(msgs) == 0 {
+	} else if total == 0 {
 		o.Fields = append(o.Fields, field("messages", messageEmptyMessage(cid, date, from, to, sender, mentionsMe, mentionsAll, noBots, includeRecalled, groupByConv)))
+	} else if len(msgs) == 0 {
+		o.Fields = append(o.Fields, field("messages", []toon.Object{}))
 	} else {
 		rows := make([]toon.Object, 0, len(msgs))
 		for _, m := range msgs {
@@ -1238,11 +1429,7 @@ func commandMessages(args []string) int {
 	}
 	help := []string{}
 	if truncated {
-		if cid != "" {
-			help = append(help, a.cmd("messages <cid> --full"))
-		} else {
-			help = append(help, a.cmd("messages --full"))
-		}
+		help = append(help, a.messagesCommand(filter, limit, offset, true))
 	}
 	if s.stale {
 		help = append(help, a.cmd("sync"))
@@ -1250,11 +1437,7 @@ func commandMessages(args []string) int {
 	if len(msgs) > 0 {
 		next := offset + len(msgs)
 		if next < total {
-			if cid != "" {
-				help = append(help, a.cmd(fmt.Sprintf("messages <cid> --offset %d", next)))
-			} else {
-				help = append(help, a.cmd(fmt.Sprintf("messages --offset %d", next)))
-			}
+			help = append(help, a.messagesCommand(filter, limit, next, false))
 		}
 	}
 	if total == 0 {
@@ -1338,18 +1521,24 @@ func commandSearch(args []string) int {
 		}
 		rows = append(rows, row)
 	}
+	filter := searchFilter{
+		cid: cid, typ: typ, from: from, to: to, sender: sender,
+		noBots: noBots, mentionsMe: mentionsMe, includeRecalled: includeRecalled,
+	}
 	o := obj(field("count", countValue(total, len(rows))))
 	if s.stale {
 		o.Fields = append(o.Fields, field("stale", true))
 	}
-	if total == 0 || len(rows) == 0 {
+	if total == 0 {
 		o.Fields = append(o.Fields, field("messages", searchEmptyMessage(terms, cid, typ, from, to, sender, mentionsMe, noBots, includeRecalled)))
+	} else if len(rows) == 0 {
+		o.Fields = append(o.Fields, field("messages", []toon.Object{}))
 	} else {
 		o.Fields = append(o.Fields, field("messages", rows))
 	}
 	help := []string{}
 	if truncated {
-		help = append(help, a.cmd(`search "<关键词>" --full`))
+		help = append(help, a.searchCommand(filter, limit, offset, true))
 	}
 	if s.stale {
 		help = append(help, a.cmd("sync"))
@@ -1357,7 +1546,7 @@ func commandSearch(args []string) int {
 	if len(rows) > 0 {
 		next := offset + len(rows)
 		if next < total {
-			help = append(help, a.cmd(fmt.Sprintf(`search "<关键词>" --offset %d`, next)))
+			help = append(help, a.searchCommand(filter, limit, next, false))
 		}
 	}
 	if total == 0 {
@@ -1404,10 +1593,38 @@ func commandMessage(args []string) int {
 		}
 		return a.runtimeError(err, subErrorHelp("message", fs))
 	}
-	text := displayText(*m)
 	truncated := false
 	if !full {
-		text, truncated = truncateRunes(text, detailTextLimit)
+		if m.Quote != nil {
+			if quoteText, t := truncateRunes(m.Quote.Text, detailTextLimit); t {
+				q := *m.Quote
+				q.Text = quoteText
+				m.Quote = &q
+				truncated = true
+			}
+		}
+		for i := range m.Attachments {
+			if m.Attachments[i].Markdown != "" {
+				if md, t := truncateRunes(m.Attachments[i].Markdown, detailTextLimit); t {
+					m.Attachments[i].Markdown = md
+					truncated = true
+				}
+			}
+			if m.Attachments[i].Description != "" {
+				if desc, t := truncateRunes(m.Attachments[i].Description, detailTextLimit); t {
+					m.Attachments[i].Description = desc
+					truncated = true
+				}
+			}
+		}
+	}
+	text := displayText(*m)
+	if !full {
+		var t bool
+		text, t = truncateRunes(text, detailTextLimit)
+		if t {
+			truncated = true
+		}
 	}
 	fields := []toon.Field{
 		field("mid", m.ID),
@@ -1509,7 +1726,6 @@ func displayText(m reader.Message) string {
 		}
 		t += "[链接: " + link + "]"
 	}
-	t = strings.Join(strings.Fields(t), " ")
 	if strings.TrimSpace(t) == "" {
 		t = "[" + m.ContentTypeName + "]"
 	}

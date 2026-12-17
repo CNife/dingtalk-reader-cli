@@ -188,12 +188,16 @@ type rowsScanner interface {
 }
 
 func (r *Reader) scanMessage(rows rowsScanner, withQuote, withImages bool) (Message, error) {
+	return r.scanMessageMode(rows, withQuote, withImages, false)
+}
+
+func (r *Reader) scanMessageMode(rows rowsScanner, withQuote, withImages, full bool) (Message, error) {
 	var mid, cid, sender, created, ct, content, recall, atIDs, atts, creator, ext any
 	if err := rows.Scan(&mid, &cid, &sender, &created, &ct, &content, &recall, &atIDs, &atts, &creator, &ext); err != nil {
 		return Message{}, err
 	}
 	m := r.parseMessage(sqlitex.Int(mid), sqlitex.Str(cid), sqlitex.Int(sender), sqlitex.Int(created),
-		sqlitex.Int(ct), sqlitex.Str(content), sqlitex.Int(recall), sqlitex.Str(atIDs), sqlitex.Str(atts), sqlitex.Str(ext), withQuote, withImages)
+		sqlitex.Int(ct), sqlitex.Str(content), sqlitex.Int(recall), sqlitex.Str(atIDs), sqlitex.Str(atts), sqlitex.Str(ext), withQuote, withImages, full)
 	if sqlitex.Int(creator) == 2 || m.ContentType == 102 || m.ContentType == 104 || m.ContentType == 1202 {
 		m.IsSystem, m.IsMine, m.MentionsMe = true, false, false
 	}
@@ -214,7 +218,7 @@ func (r *Reader) scanMessages(rows rowsScanner, withQuote, withImages bool) ([]M
 }
 
 func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, contentRaw string,
-	recall int64, atRaw, attRaw, extRaw string, withQuote, withImages bool) Message {
+	recall int64, atRaw, attRaw, extRaw string, withQuote, withImages, full bool) Message {
 
 	content := jsonObject(contentRaw)
 	rowExt := jsonObject(extRaw)
@@ -234,7 +238,7 @@ func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, 
 	ownText := text
 	var quote *Quote
 	if withQuote {
-		quote = r.resolveQuote(ct, cid, rowExt)
+		quote = r.resolveQuote(ct, cid, rowExt, full)
 		if quote != nil {
 			text = quoteLine(quote) + "\n" + text
 		}
@@ -292,7 +296,7 @@ func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, 
 		m.MentionsAll = true
 	}
 
-	m.Attachments = parseAttachments(attRaw, content, rowExt)
+	m.Attachments = parseAttachments(attRaw, content, rowExt, full)
 	skipMarkdownSearch := ct == CTRichText && sqlitex.Int(firstAttachmentExt(content)["md_original_mid"]) != 0
 	m.searchText = buildSearchText(content, rowExt, attRaw, m.Text, card, skipMarkdownSearch)
 	m.blurredPath = sqlitex.Str(content["blurredPath"])
@@ -847,7 +851,7 @@ func (r *Reader) quoteSource(cid string, rowExt map[string]any) (string, string,
 	return table, sourceCID, sourceMid
 }
 
-func (r *Reader) resolveQuote(ct int64, cid string, rowExt map[string]any) *Quote {
+func (r *Reader) resolveQuote(ct int64, cid string, rowExt map[string]any, full bool) *Quote {
 	if ct != CTQuote {
 		return nil
 	}
@@ -855,7 +859,16 @@ func (r *Reader) resolveQuote(ct int64, cid string, rowExt map[string]any) *Quot
 	if table == "" {
 		return nil
 	}
-	return r.lookupQuoteCached(table, sourceCID, sourceMid)
+	hit := r.quoteHit(table, sourceCID, sourceMid, nil)
+	if hit == nil || hit.quote == nil {
+		return nil
+	}
+	if !full || hit.full == "" {
+		return hit.quote
+	}
+	q := *hit.quote
+	q.Text = hit.full
+	return &q
 }
 
 func (r *Reader) lookupQuoteCached(table, sourceCID string, sourceMid int64) *Quote {
@@ -1074,7 +1087,7 @@ func decodeAttachment(att, ext, rowExt map[string]any, fromColumn bool, byName m
 	return a
 }
 
-func parseAttachments(raw string, content, rowExt map[string]any) []Attachment {
+func parseAttachments(raw string, content, rowExt map[string]any, full bool) []Attachment {
 	out := []Attachment{}
 	contentAtts, _ := content["attachments"].([]any)
 	byName := map[string]string{}
@@ -1107,10 +1120,18 @@ func parseAttachments(raw string, content, rowExt map[string]any) []Attachment {
 			ext := asMap(att["extension"])
 			a := decodeAttachment(att, ext, rowExt, false, nil)
 			if md := sqlitex.Str(ext["markdown"]); md != "" {
-				a.Markdown = truncRunes(md, 500)
+				if full {
+					a.Markdown = md
+				} else {
+					a.Markdown = truncRunes(md, 500)
+				}
 			}
 			if d := sqlitex.Str(ext["desc"]); d != "" {
-				a.Description = truncRunes(d, 500)
+				if full {
+					a.Description = d
+				} else {
+					a.Description = truncRunes(d, 500)
+				}
 			}
 			out = append(out, a)
 		}
