@@ -117,6 +117,11 @@ func parseInstant(s string) (int64, error) {
 	return t.UnixMilli(), nil
 }
 
+func ValidateActiveSince(s string) error {
+	_, err := parseInstant(s)
+	return err
+}
+
 func ValidateAwaitingSince(s string) error {
 	trimmed := strings.TrimSpace(s)
 	if strings.EqualFold(trimmed, "all") {

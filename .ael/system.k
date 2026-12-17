@@ -4,13 +4,13 @@ import ael.ref
 ael.Requirement("readonly_cli") {
     title = "只读钉钉消息读取"
     statement = "命令只读取本机钉钉数据，不联网、不写回账号目录，也不提供托盘、WebUI 与通知。"
-    description = "解密范围限定 dingtalk.db 与 dingtalk.db-wal；calendar_v2.db、HTTP 服务、MCP 与自动更新都在剥离范围之外。"
+    description = "解密范围限定 dingtalk.db 与 dingtalk.db-wal；calendar_v2.db、HTTP 服务、MCP、自动更新与 SessionStart Hook 安装都在剥离范围之外。"
 }
 
 ael.Requirement("cli_output_contract") {
     title = "命令行输出契约"
-    statement = "命令默认输出 JSON，--format text 输出文本，-v 调试日志只写 stderr。"
-    description = "JSON 字段与退出码是脚本调用方依赖的稳定面，文本输出只服务人读。"
+    statement = "所有命令默认且唯一输出 TOON 到 stdout（版本输出与 --help 为纯文本），错误也以 TOON error/code/help 写 stdout；stderr 仅保留 --verbose 调试日志，旧 JSON/text 与 --format 兼容面已移除。"
+    description = "TOON 结构字段名与错误码用英文，文案、错误说明与 help[] 用简明中文；退出码 0/1/2/3，显式 --format 返回 2。"
 }
 
 ael.Constraint("pure_go_sqlite") {
@@ -23,9 +23,9 @@ ael.Constraint("pure_go_sqlite") {
 
 ael.Interface("cli_api") {
     mechanism = "api"
-    compatibility = "JSON 字段与退出码在 0.x 内保持向后兼容"
+    compatibility = "纯 TOON 契约；不保留旧 JSON/text 兼容面，结构与退出码以当前版本为准"
     title = "命令行接口"
-    statement = "子命令、参数、JSON 字段与退出码组成 dingtalk-reader 对外命令行契约。"
+    statement = "子命令、pflag 参数、纯 TOON 输出结构、错误码与退出码组成 dingtalk-reader 对外命令行契约。"
 }
 
 ael.Interface("snapshot_format") {

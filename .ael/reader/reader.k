@@ -5,7 +5,7 @@ import ael.ref
 ael.Component("reader") {
     runtime = "in_process_go_package"
     title = "只读查询层"
-    statement = "把明文快照当作只读 SQLite 库，提供会话、消息、联系人、搜索与未读查询。"
+    statement = "把明文快照当作只读 SQLite 库，提供会话、消息（含按 (cid, mid) 单条查询）、联系人、群成员、搜索与未读查询。"
     uses = [
         ael.Use(ref.component("sqlitex")) {
             purpose = "以只读 immutable 模式打开快照。"
@@ -101,6 +101,45 @@ ael.Operation(ref.component("reader"), "unread") {
     }
 }
 
+ael.Operation(ref.component("reader"), "contacts") {
+    title = "搜索联系人"
+    statement = "按姓名、昵称、拼音、别名或 UID 过滤联系人，返回 limit 截断前的真实匹配总数与当前页列表。"
+    post = [
+        "total 在应用 limit 前统计，受关键词与机器人过滤影响。"
+        "结果包含共同群、别名与别名列表。"
+    ]
+    errors = {
+        QueryError = "SQLite 查询失败时返回。"
+    }
+}
+
+ael.Operation(ref.component("reader"), "members") {
+    title = "列出群成员"
+    statement = "按群 cid 与关键词过滤群成员，返回 limit 截断前的真实匹配总数、群昵称、角色与发言次数。"
+    pre = ["仅群聊会话支持成员查询。"]
+    post = [
+        "total 在应用 limit 前统计，受关键词过滤影响。"
+        "发言次数忽略已撤回与系统消息。"
+    ]
+    errors = {
+        InvalidQuery = "传入非群聊会话时返回参数错误。"
+        QueryError = "SQLite 查询失败时返回。"
+    }
+}
+
+ael.Operation(ref.component("reader"), "message") {
+    title = "读取单条消息"
+    statement = "按 (cid, mid) 直接查询单条消息，不过滤机器人与已撤回消息，撤回状态由 flags 标注。"
+    post = [
+        "命中时返回完整结构化消息与元数据。"
+        "指定 (cid, mid) 不存在时返回 ErrNotFound。"
+    ]
+    errors = {
+        NotFound = "指定会话与消息不存在时返回 ErrNotFound。"
+        QueryError = "SQLite 查询失败时返回。"
+    }
+}
+
 impl.Bind(ref.component("reader")) {
     owns = [impl.glob("internal/reader/**")]
 }
@@ -129,6 +168,18 @@ impl.Bind(ref.component("reader").operation("search")) {
 
 impl.Bind(ref.component("reader").operation("unread")) {
     code = [impl.symbol("Reader::Unread")]
+}
+
+impl.Bind(ref.component("reader").operation("contacts")) {
+    code = [impl.symbol("Reader::Contacts")]
+}
+
+impl.Bind(ref.component("reader").operation("members")) {
+    code = [impl.symbol("Reader::Members")]
+}
+
+impl.Bind(ref.component("reader").operation("message")) {
+    code = [impl.symbol("Reader::Message")]
 }
 
 impl.Bind(ref.invariant("half_open_time_window")) {

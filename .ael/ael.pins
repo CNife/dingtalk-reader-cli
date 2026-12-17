@@ -5,12 +5,12 @@
         "e2e::cli_test::TestCLIHelpAndValidation": {
           "file": "e2e/cli_test.go",
           "signature_hash": "bc9a2f6a795a3777cb5efa982951c3e898ae36a0079c9b522f6de979c3e21fa7",
-          "body_hash": "5869fc009f7100532ef2ceb91cfe5c2a7bc18f3c31ab74d57f69e0a7b590b957"
+          "body_hash": "1c1579873cb536ecc2aef99d98312098b4f30f87cfb26c006d8bd66915d889d5"
         },
         "e2e::cli_test::TestCLIUsage": {
           "file": "e2e/cli_test.go",
           "signature_hash": "c9a7aff3a0f8aff1792cbc10d8bd6e1e167e4446e3337726e6f31e53ee626db7",
-          "body_hash": "bedb4283a47b70188ca29e0bc0ff5bebab7a7d5802a5ea3c46453a9c60adb546"
+          "body_hash": "f57b49bdde5a00422f02c7f0f00e6e7f04b11343e3327d843ee8d4e8c1b3334d"
         }
       }
     },
@@ -32,7 +32,7 @@
         "e2e::cli_test::TestCLIMessageFlow": {
           "file": "e2e/cli_test.go",
           "signature_hash": "2c7dd7807432d3e9eba9a275f9a4241af87b8ca72facff389f834696238b6ae9",
-          "body_hash": "255e965bab65565f4aa7fb011151446b43c505c268155fb8dda057afeaeedd2d"
+          "body_hash": "4953d363c1e714d0a13f8ffae3bddb171858e7ec21d6c19ac9cea86b086bbdc9"
         },
         "internal::reader::reader_test::TestNonPositiveDateBounds": {
           "file": "internal/reader/reader_test.go",
@@ -46,12 +46,12 @@
         "e2e::cli_test::TestCLIPrivateDataDir": {
           "file": "e2e/cli_test.go",
           "signature_hash": "ef19be9242e35504c674dafda1d13c99cfaf96a1e15829dabc5ff3ba73f50bdd",
-          "body_hash": "ef4966db70b6f86be2be8354869c457d3c6f221a90a6a378c98d92364b173bb2"
+          "body_hash": "0e7ad044fe37dc75b52e434358f7fc85d4608ebf60aa30ff1c6e87a1fb9b487c"
         },
         "e2e::cli_test::TestCLIReadsV3": {
           "file": "e2e/cli_test.go",
           "signature_hash": "4bc60bb4a167988503111bb62a95511ed10fbb2adf21d3d46f3e3ab92bd6e48a",
-          "body_hash": "b5385a02ea5d1332ac105d27cef35f362a325c4359a17add6b94791972b411ba"
+          "body_hash": "40ab2af8ca69c66c4f78682a2e97ec5b06837a95cc35acdc5ed9888d29a51bf8"
         }
       }
     },
@@ -60,7 +60,7 @@
         "e2e::cli_test::TestCLIReadsV3": {
           "file": "e2e/cli_test.go",
           "signature_hash": "4bc60bb4a167988503111bb62a95511ed10fbb2adf21d3d46f3e3ab92bd6e48a",
-          "body_hash": "b5385a02ea5d1332ac105d27cef35f362a325c4359a17add6b94791972b411ba"
+          "body_hash": "40ab2af8ca69c66c4f78682a2e97ec5b06837a95cc35acdc5ed9888d29a51bf8"
         }
       }
     },
@@ -69,7 +69,7 @@
         "e2e::cli_test::TestCLIWALChecksum": {
           "file": "e2e/cli_test.go",
           "signature_hash": "1447a15d23fc696389448ac98082fd3b580705da2874bbc74431f8dd6534e5f3",
-          "body_hash": "4850dca8edb5e5a2e43243e3fcc281e9bc4d1209e94a1ab49e5b1b5302613ac6"
+          "body_hash": "136374bd777a4bf5f99ec74c276fb2c0a148c4424fc4bcb0e832c3414a02e53c"
         },
         "internal::vault::decrypt_test::TestKnownVectorRejectsTamperedFrame": {
           "file": "internal/vault/decrypt_test.go",
@@ -94,6 +94,10 @@
     },
     "operation.cli::dispatch": {
       "signatures": {
+        "cmd::dingtalk-reader::main::commandHome": {
+          "file": "cmd/dingtalk-reader/main.go",
+          "signature_hash": "8031d567d4ce3490da78312040bdbd6cacd939689cc9f56d67fb327cad997d55"
+        },
         "cmd::dingtalk-reader::main::run": {
           "file": "cmd/dingtalk-reader/main.go",
           "signature_hash": "94e52029137516c5ed6aaf7ec3dd9eaca8afe6ea2b9036a7bc75df30aca986f4"
@@ -102,45 +106,57 @@
     },
     "operation.cli::query": {
       "signatures": {
-        "cmd::dingtalk-reader::main::commandContacts": {
-          "file": "cmd/dingtalk-reader/main.go",
+        "cmd::dingtalk-reader::commands::commandContacts": {
+          "file": "cmd/dingtalk-reader/commands.go",
           "signature_hash": "1cefe818ca28601a5b259670743119d6231f19a99bc3496f8c8e81af4cdc4e24"
         },
-        "cmd::dingtalk-reader::main::commandConversations": {
-          "file": "cmd/dingtalk-reader/main.go",
+        "cmd::dingtalk-reader::commands::commandConversations": {
+          "file": "cmd/dingtalk-reader/commands.go",
           "signature_hash": "9fbf292ae8633ce9d62d97e4367aaefcc8d1e5cd34453024f0772536fc0ff10a"
         },
-        "cmd::dingtalk-reader::main::commandMembers": {
-          "file": "cmd/dingtalk-reader/main.go",
+        "cmd::dingtalk-reader::commands::commandMembers": {
+          "file": "cmd/dingtalk-reader/commands.go",
           "signature_hash": "0276668eb2c42be75866413bc46f0470189b22d522202ef5e144252162e0a31d"
         },
-        "cmd::dingtalk-reader::main::commandMessages": {
-          "file": "cmd/dingtalk-reader/main.go",
+        "cmd::dingtalk-reader::commands::commandMessage": {
+          "file": "cmd/dingtalk-reader/commands.go",
+          "signature_hash": "f69f1ec0e0215dbd37050f58b1e21b137dd79e160f0b0632fddc52e588be8fbc"
+        },
+        "cmd::dingtalk-reader::commands::commandMessages": {
+          "file": "cmd/dingtalk-reader/commands.go",
           "signature_hash": "00d065e6e116f4fd436c8bffc11f50122ffa7f578fce37a3bc7d48db72ca09bd"
         },
-        "cmd::dingtalk-reader::main::commandSearch": {
-          "file": "cmd/dingtalk-reader/main.go",
+        "cmd::dingtalk-reader::commands::commandSearch": {
+          "file": "cmd/dingtalk-reader/commands.go",
           "signature_hash": "179a9c3bf99b1b3fd5e44d3eaac7643102e5f2c81295dd9ce344abb3c3da6744"
         },
-        "cmd::dingtalk-reader::main::commandUnread": {
-          "file": "cmd/dingtalk-reader/main.go",
+        "cmd::dingtalk-reader::commands::commandUnread": {
+          "file": "cmd/dingtalk-reader/commands.go",
           "signature_hash": "a18e837ff70ede21fcb13b2d6700fc6d9d5d59f5dc024099f05bfcc0a68f7879"
         }
       }
     },
     "operation.cli::status": {
       "signatures": {
-        "cmd::dingtalk-reader::main::commandStatus": {
-          "file": "cmd/dingtalk-reader/main.go",
+        "cmd::dingtalk-reader::commands::commandStatus": {
+          "file": "cmd/dingtalk-reader/commands.go",
           "signature_hash": "47baaa7de7332d38ea4817a38d296d07b73ab946f24e61da421787a941ad5c20"
         }
       }
     },
     "operation.cli::sync": {
       "signatures": {
-        "cmd::dingtalk-reader::main::commandSync": {
-          "file": "cmd/dingtalk-reader/main.go",
+        "cmd::dingtalk-reader::commands::commandSync": {
+          "file": "cmd/dingtalk-reader/commands.go",
           "signature_hash": "8b0081b68bc1254f1400e4826af3dfe25342680ab377145e5ce89b8cbd2048b1"
+        }
+      }
+    },
+    "operation.reader::contacts": {
+      "signatures": {
+        "internal::reader::contacts::Reader::Contacts": {
+          "file": "internal/reader/contacts.go",
+          "signature_hash": "9790e33aded557d5724e92378aee4ec8db4cc51eb568645496dc055dd0b9f215"
         }
       }
     },
@@ -149,6 +165,22 @@
         "internal::reader::query::Reader::Conversations": {
           "file": "internal/reader/query.go",
           "signature_hash": "2501d010ec7b5632991727c720737dc97d94028c7788e4231b57f63c35a340a5"
+        }
+      }
+    },
+    "operation.reader::members": {
+      "signatures": {
+        "internal::reader::contacts::Reader::Members": {
+          "file": "internal/reader/contacts.go",
+          "signature_hash": "4e41f9730a4036660d545c14f465451c4f72eff5c24e4760d92ae59f05c384f0"
+        }
+      }
+    },
+    "operation.reader::message": {
+      "signatures": {
+        "internal::reader::query::Reader::Message": {
+          "file": "internal/reader/query.go",
+          "signature_hash": "43478a5feacc704ed902a08837a22f49ef5fa46bcad3906083d22874c33bead6"
         }
       }
     },

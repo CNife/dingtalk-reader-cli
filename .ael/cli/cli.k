@@ -5,7 +5,7 @@ import ael.ref
 ael.Component("cli") {
     runtime = "subprocess_cli"
     title = "命令行入口"
-    statement = "解析子命令与全局参数，打开快照后输出 JSON 或文本，并把失败映射为退出码。"
+    statement = "按子命令建立独立 pflag FlagSet，在触碰 vault/SQLite 前校验参数，输出纯 TOON（版本与 --help 为纯文本），并把失败以 TOON 写 stdout 与退出码映射。"
     uses = [
         ael.Use(ref.component("vault")) {
             purpose = "打开数据目录、读取当前快照并执行同步。"
@@ -27,32 +27,37 @@ ael.Invariant("exit_code_contract") {
     scope = [ref.component("cli")]
     title = "退出码契约"
     statement = "命令成功返回 0，运行错误返回 1，参数错误返回 2，尚无快照返回 3。"
-    description = "调用脚本依赖退出码区分失败类别；帮助与 version 仍返回 0。"
+    description = "调用脚本依赖退出码区分失败类别；错误以 TOON error/code/help 输出到 stdout，帮助与 version 返回 0，stderr 仅保留 --verbose 调试日志。"
 }
 
 ael.Operation(ref.component("cli"), "dispatch") {
     title = "命令分发"
-    statement = "解析全局参数与子命令，调用对应命令并把错误映射为退出码。"
+    statement = "解析全局参数与子命令，裸跑输出只读首页，短路裸 -v/-V/--version，按子命令分发并把错误映射为退出码。"
     effects = { has = ["io"] }
-    pre = ["参数列表允许省略子命令；省略时打印根帮助。"]
+    pre = [
+        "参数列表允许省略子命令；省略时输出 Content-first TOON 首页，无快照也优雅降级返回 0。"
+        "显式 --format 与未知参数在触碰 vault/SQLite 前拒绝。"
+    ]
     post = [
-        "未知命令、非法参数与互斥参数返回 2。"
+        "成功输出 TOON；版本输出与 --help 输出纯文本；未知命令、非法参数与互斥参数返回 2。"
         "运行期失败返回 1，无快照返回 3。"
+        "裸 -v/-V/--version 输出裸版本号并返回 0；子命令误传 -v 返回 2 并提示 --verbose。"
     ]
     errors = {
-        UsageError = "未知子命令或 flag 解析失败时打印用法并返回 2。"
-        RuntimeError = "命令执行返回错误时打印到 stderr 并返回 1。"
+        UsageError = "未知子命令、非法或未知 flag、显式 --format 时以 stdout TOON VALIDATION_ERROR 与退出码 2 返回。"
+        RuntimeError = "命令执行返回错误时以 stdout TOON 错误与退出码 1 返回；--verbose 调试日志可写 stderr。"
+        NoSnapshot = "尚无快照时返回 stdout TOON NO_SNAPSHOT 与退出码 3，并附 sync 提示。"
     }
     preserves = [ref.invariant("exit_code_contract")]
 }
 
 ael.Operation(ref.component("cli"), "sync") {
     title = "同步命令"
-    statement = "执行一次快照同步并按 JSON 或文本输出同步摘要。"
+    statement = "执行一次快照同步并输出 TOON 同步摘要（status、skipped、duration_ms、wal_frames、latest_message_at、conversations、users）。"
     calls = [ref.component("vault").operation("sync")]
     effects = { has = ["io", "blocking"] }
     post = [
-        "成功时输出 skipped、耗时、WAL 帧数与库内统计。"
+        "成功时输出 skipped、耗时、WAL 帧数与库内统计；无变化时输出 status: unchanged、skipped: true 并返回 0。"
         "无账号、数据目录重叠或解密失败时返回对应错误与退出码 1。"
     ]
     errors = {
@@ -63,29 +68,36 @@ ael.Operation(ref.component("cli"), "sync") {
 
 ael.Operation(ref.component("cli"), "query") {
     title = "查询命令"
-    statement = "打开当前快照并执行会话、消息、搜索、未读、联系人查询，输出结果与分页信息。"
+    statement = "打开当前快照并执行会话、消息（含 around 与分组）、搜索、未读、联系人、群成员与单条 message 查询，输出 TOON 结果、全量 count 与上下文 help[]。"
     calls = [
         ref.component("reader").operation("conversations")
         ref.component("reader").operation("messages")
         ref.component("reader").operation("search")
         ref.component("reader").operation("unread")
+        ref.component("reader").operation("contacts")
+        ref.component("reader").operation("members")
+        ref.component("reader").operation("message")
     ]
     effects = { has = ["io"] }
-    pre = ["除 --sync 外，命令只读当前快照，不触发解密。"]
+    pre = [
+        "除 --sync 外，命令以只读方式读取当前快照与数据目录，不创建数据目录也不触发解密。"
+        "全部参数在触碰 vault/SQLite 前完成校验。"
+    ]
     post = [
-        "输出包含过滤后的 total、当前页数据与分页参数。"
-        "无快照时提示先运行 sync 并返回 3。"
+        "输出包含全量 count（受 limit/offset 截断时为 N of M total）、当前页数据与上下文 help[]。"
+        "列表默认 300 rune、单条与上下文默认 1000 rune 截断，--full 关闭；仅实际截断时附 --full 提示。"
+        "0 命中输出带生效过滤条件的中文零结果说明；快照过期输出顶层 stale: true。"
     ]
     errors = {
-        NoSnapshot = "当前指针缺失时返回无快照错误与退出码 3。"
-        QueryError = "查询参数非法时返回 2，SQLite 失败时返回 1。"
+        NoSnapshot = "当前指针缺失时输出 stdout TOON NO_SNAPSHOT 与退出码 3，并提示先运行 sync。"
+        QueryError = "查询参数非法时返回 2；NOT_FOUND 与 SQLite 等运行错误返回 1。"
     }
     preserves = [ref.invariant("exit_code_contract")]
 }
 
 ael.Operation(ref.component("cli"), "status") {
     title = "状态命令"
-    statement = "只读展示当前快照路径、账号、同步时间与库内会话、用户、消息计数。"
+    statement = "只读展示当前快照路径、账号、同步时间、最新消息时间、未读聚合与库内会话、用户、消息计数。"
     calls = [
         ref.component("vault").operation("open_read_only")
         ref.component("vault").operation("current")
@@ -94,7 +106,7 @@ ael.Operation(ref.component("cli"), "status") {
     effects = { has = ["io"] }
     post = [
         "不加 --sync 时不访问钉钉源库，也不创建数据目录。"
-        "无快照时返回 3。"
+        "新鲜快照输出自包含并省略 help[]；过期时输出顶层 stale: true 与 sync 提示；无快照时返回 3。"
     ]
     errors = {
         NoSnapshot = "current 缺失时返回无快照错误与退出码 3。"
@@ -107,7 +119,7 @@ impl.Bind(ref.component("cli")) {
 }
 
 impl.Bind(ref.component("cli").operation("dispatch")) {
-    code = [impl.symbol("run")]
+    code = [impl.symbol("run"), impl.symbol("commandHome")]
 }
 
 impl.Bind(ref.component("cli").operation("sync")) {
@@ -122,6 +134,7 @@ impl.Bind(ref.component("cli").operation("query")) {
         impl.symbol("commandUnread")
         impl.symbol("commandContacts")
         impl.symbol("commandMembers")
+        impl.symbol("commandMessage")
     ]
 }
 

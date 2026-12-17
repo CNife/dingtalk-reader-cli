@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/CNife/dingtalk-reader-cli/internal/sqlitex"
+	"github.com/toon-format/toon-go"
 )
 
 const (
@@ -40,6 +41,7 @@ func TestMain(m *testing.M) {
 	binPath = filepath.Join(dir, "dingtalk-reader")
 	cmd := exec.Command("go", "build", "-o", binPath, "./cmd/dingtalk-reader")
 	cmd.Dir = moduleRoot()
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		os.RemoveAll(dir)
 		panic(string(out))
@@ -88,6 +90,181 @@ func runBinary(t *testing.T, bin, home string, args ...string) (string, string, 
 	return stdout.String(), stderr.String(), code
 }
 
+func decodeTOON(t *testing.T, out string) map[string]any {
+	t.Helper()
+	v, err := toon.DecodeString(out)
+	if err != nil {
+		t.Fatalf("TOON 解析失败: %v\n%s", err, out)
+	}
+	m, ok := v.(map[string]any)
+	if !ok {
+		t.Fatalf("TOON 根节点不是对象: %T\n%s", v, out)
+	}
+	return m
+}
+
+func asMap(t *testing.T, v any) map[string]any {
+	t.Helper()
+	m, ok := v.(map[string]any)
+	if !ok {
+		t.Fatalf("期望对象，得到 %T (%v)", v, v)
+	}
+	return m
+}
+
+func asObjects(t *testing.T, v any) []map[string]any {
+	t.Helper()
+	raw, ok := v.([]any)
+	if !ok {
+		t.Fatalf("期望数组，得到 %T (%v)", v, v)
+	}
+	out := make([]map[string]any, 0, len(raw))
+	for _, item := range raw {
+		m, ok := item.(map[string]any)
+		if !ok {
+			t.Fatalf("期望对象数组项，得到 %T", item)
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+func asStrings(t *testing.T, v any) []string {
+	t.Helper()
+	raw, ok := v.([]any)
+	if !ok {
+		t.Fatalf("期望字符串数组，得到 %T (%v)", v, v)
+	}
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		s, ok := item.(string)
+		if !ok {
+			t.Fatalf("期望字符串项，得到 %T", item)
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+func fieldOf(t *testing.T, m map[string]any, key string) any {
+	t.Helper()
+	v, ok := m[key]
+	if !ok {
+		t.Fatalf("缺少字段 %q: %v", key, m)
+	}
+	return v
+}
+
+func strField(t *testing.T, m map[string]any, key string) string {
+	t.Helper()
+	v := fieldOf(t, m, key)
+	s, ok := v.(string)
+	if !ok {
+		t.Fatalf("字段 %q 不是字符串: %T (%v)", key, v, v)
+	}
+	return s
+}
+
+func numField(t *testing.T, m map[string]any, key string) int64 {
+	t.Helper()
+	v := fieldOf(t, m, key)
+	f, ok := v.(float64)
+	if !ok {
+		t.Fatalf("字段 %q 不是数字: %T (%v)", key, v, v)
+	}
+	return int64(f)
+}
+
+func boolField(t *testing.T, m map[string]any, key string) bool {
+	t.Helper()
+	v := fieldOf(t, m, key)
+	b, ok := v.(bool)
+	if !ok {
+		t.Fatalf("字段 %q 不是布尔: %T (%v)", key, v, v)
+	}
+	return b
+}
+
+func mapField(t *testing.T, m map[string]any, key string) map[string]any {
+	t.Helper()
+	return asMap(t, fieldOf(t, m, key))
+}
+
+func listField(t *testing.T, m map[string]any, key string) []any {
+	t.Helper()
+	v := fieldOf(t, m, key)
+	l, ok := v.([]any)
+	if !ok {
+		t.Fatalf("字段 %q 不是数组: %T (%v)", key, v, v)
+	}
+	return l
+}
+
+func hasKey(m map[string]any, key string) bool {
+	_, ok := m[key]
+	return ok
+}
+
+func runCLIObject(t *testing.T, home string, args ...string) map[string]any {
+	t.Helper()
+	out, stderr, code := runCLI(t, home, args...)
+	if code != 0 {
+		t.Fatalf("%v exit=%d stderr=%s out=%s", args, code, stderr, out)
+	}
+	if strings.TrimSpace(stderr) != "" {
+		t.Fatalf("%v unexpected stderr: %s", args, stderr)
+	}
+	return decodeTOON(t, out)
+}
+
+func runCLIError(t *testing.T, home string, wantExit int, args ...string) (map[string]any, string) {
+	t.Helper()
+	out, stderr, code := runCLI(t, home, args...)
+	if code != wantExit {
+		t.Fatalf("%v exit=%d want=%d stderr=%s out=%s", args, code, wantExit, stderr, out)
+	}
+	if strings.TrimSpace(stderr) != "" {
+		t.Fatalf("%v error went to stderr: %s", args, stderr)
+	}
+	m := decodeTOON(t, out)
+	fieldOf(t, m, "error")
+	fieldOf(t, m, "code")
+	return m, out
+}
+
+func assertError(t *testing.T, m map[string]any, code string, substr string) {
+	t.Helper()
+	if got := strField(t, m, "code"); got != code {
+		t.Fatalf("code=%q want=%q", got, code)
+	}
+	if sub := strField(t, m, "error"); !strings.Contains(sub, substr) {
+		t.Fatalf("error=%q 缺少 %q", sub, substr)
+	}
+}
+
+func helpList(t *testing.T, m map[string]any) []string {
+	t.Helper()
+	return asStrings(t, listField(t, m, "help"))
+}
+
+func assertHelpContains(t *testing.T, m map[string]any, substr string) {
+	t.Helper()
+	for _, h := range helpList(t, m) {
+		if strings.Contains(h, substr) {
+			return
+		}
+	}
+	t.Fatalf("help 缺少 %q: %v", substr, helpList(t, m))
+}
+
+func keysOf(m map[string]any) map[string]bool {
+	out := map[string]bool{}
+	for k := range m {
+		out[k] = true
+	}
+	return out
+}
+
 func mustWrite(t *testing.T, path string, data []byte) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -103,6 +280,21 @@ func execSQL(t *testing.T, db *sql.DB, q string, args ...any) {
 	if _, err := db.Exec(q, args...); err != nil {
 		t.Fatalf("%s: %v", q, err)
 	}
+}
+
+func snapshotPath(t *testing.T, dataDir string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(dataDir, "decrypted", "current"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p struct {
+		Snapshot string `json:"snapshot"`
+	}
+	if err := json.Unmarshal(b, &p); err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(dataDir, "decrypted", p.Snapshot)
 }
 
 func buildPlain(t *testing.T, path string, withWAL bool, myUID string) ([]byte, []byte, int64) {
@@ -485,778 +677,6 @@ func assertPrivateData(t *testing.T, root string) {
 	}
 }
 
-func TestCLIReadsV3(t *testing.T) {
-	uid := testUID
-	salt := testSalt
-	home := t.TempDir()
-	acct := createV3(t, home)
-	cid := uid + ":" + testPeer
-	dataDir := filepath.Join(t.TempDir(), "data")
-
-	before, beforeNames := snapshotDir(t, acct)
-
-	aliasData := filepath.Join(t.TempDir(), "alias")
-	if err := os.MkdirAll(aliasData, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(acct, filepath.Join(aliasData, "decrypted")); err != nil {
-		t.Fatal(err)
-	}
-	_, stderr, code := runCLI(t, home, "sync", "--data", aliasData)
-	if code != 1 || !strings.Contains(stderr, "重叠") {
-		t.Fatalf("alias data dir exit=%d stderr=%s", code, stderr)
-	}
-
-	_, stderr, code = runCLI(t, home, "sync", "--data", acct)
-	if code != 1 || !strings.Contains(stderr, "重叠") {
-		t.Fatalf("source data dir exit=%d stderr=%s", code, stderr)
-	}
-
-	stdout, stderr, code := runCLI(t, home, "sync", "--data", dataDir)
-	if code != 0 {
-		t.Fatalf("sync exit=%d stderr=%s", code, stderr)
-	}
-	assertPrivateData(t, dataDir)
-	var first struct {
-		Skipped           bool   `json:"skipped"`
-		DurationMS        int64  `json:"duration_ms"`
-		WALFrames         int    `json:"wal_frames"`
-		LatestMessageTime int64  `json:"latest_message_time"`
-		LatestMessageAt   string `json:"latest_message_at"`
-		Conversations     int    `json:"conversations"`
-		Users             int    `json:"users"`
-	}
-	if err := json.Unmarshal([]byte(stdout), &first); err != nil {
-		t.Fatalf("sync json: %v (%s)", err, stdout)
-	}
-	if first.Skipped || first.WALFrames < 1 || first.Conversations != 2 || first.Users != 3 || first.LatestMessageTime == 0 {
-		t.Fatalf("first sync = %+v", first)
-	}
-
-	stdout, stderr, code = runCLI(t, home, "sync", "--data", dataDir)
-	if code != 0 {
-		t.Fatalf("second sync exit=%d stderr=%s", code, stderr)
-	}
-	var second struct {
-		Skipped       bool `json:"skipped"`
-		WALFrames     int  `json:"wal_frames"`
-		Conversations int  `json:"conversations"`
-		Users         int  `json:"users"`
-	}
-	if err := json.Unmarshal([]byte(stdout), &second); err != nil {
-		t.Fatal(err)
-	}
-	if !second.Skipped || second.WALFrames != 0 || second.Conversations != 2 || second.Users != 3 {
-		t.Fatalf("second sync = %+v", second)
-	}
-
-	stdout, stderr, code = runCLI(t, home, "conversations", "--data", dataDir)
-	if code != 0 {
-		t.Fatalf("conversations exit=%d stderr=%s", code, stderr)
-	}
-	var convs struct {
-		Total         int `json:"total"`
-		Conversations []struct {
-			CID         string `json:"cid"`
-			Type        string `json:"type"`
-			Title       string `json:"title"`
-			MemberCount int64  `json:"member_count"`
-			UnreadCount int64  `json:"unread_count"`
-			IsTop       bool   `json:"is_top"`
-			IsProject   bool   `json:"is_project"`
-			IsBot       bool   `json:"is_bot"`
-		} `json:"conversations"`
-	}
-	if err := json.Unmarshal([]byte(stdout), &convs); err != nil {
-		t.Fatal(err)
-	}
-	if convs.Total != 2 || len(convs.Conversations) != 2 {
-		t.Fatalf("conversations = %s", stdout)
-	}
-	if convs.Conversations[0].CID != "g1" || !convs.Conversations[0].IsTop || !convs.Conversations[0].IsProject || convs.Conversations[0].MemberCount != 3 {
-		t.Fatalf("first conversation = %+v", convs.Conversations[0])
-	}
-	if convs.Conversations[1].Type != "single" || convs.Conversations[1].Title != "张三" || convs.Conversations[1].UnreadCount != 1 {
-		t.Fatalf("second conversation = %+v", convs.Conversations[1])
-	}
-
-	stdout, _, code = runCLI(t, home, "conversations", "--data", dataDir, "--type", "group", "--keyword", "项目")
-	if code != 0 {
-		t.Fatalf("filtered conversations exit=%d", code)
-	}
-	if err := json.Unmarshal([]byte(stdout), &convs); err != nil || convs.Total != 1 {
-		t.Fatalf("filtered conversations = %s (%v)", stdout, err)
-	}
-
-	stdout, stderr, code = runCLI(t, home, "conversations", "--data", dataDir, "--format", "text")
-	if code != 0 || !strings.Contains(stdout, "项目群") || !strings.Contains(stdout, "单聊「张三」") {
-		t.Fatalf("text conversations exit=%d out=%s stderr=%s", code, stdout, stderr)
-	}
-
-	stdout, stderr, code = runCLI(t, home, "messages", cid, "--data", dataDir)
-	if code != 0 {
-		t.Fatalf("messages exit=%d stderr=%s", code, stderr)
-	}
-	var msgs struct {
-		Total    int `json:"total"`
-		Messages []struct {
-			ID           int64  `json:"mid"`
-			Text         string `json:"text"`
-			SenderName   string `json:"sender_name"`
-			IsMine       bool   `json:"is_mine"`
-			CreatedAtStr string `json:"created_at_str"`
-		} `json:"messages"`
-	}
-	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil {
-		t.Fatal(err)
-	}
-	if msgs.Total != 2 || len(msgs.Messages) != 2 {
-		t.Fatalf("messages = %s", stdout)
-	}
-	if msgs.Messages[0].Text != "你好，这是第一条消息" || msgs.Messages[0].SenderName != "张三" {
-		t.Fatalf("first message = %+v", msgs.Messages[0])
-	}
-	if !msgs.Messages[1].IsMine || msgs.Messages[1].CreatedAtStr == "" {
-		t.Fatalf("second message = %+v", msgs.Messages[1])
-	}
-
-	stdout, stderr, code = runCLI(t, home, "messages", cid, "--data", dataDir, "--format", "text")
-	if code != 0 || !strings.Contains(stdout, "你好，这是第一条消息") || !strings.Contains(stdout, "我: 收到") {
-		t.Fatalf("text messages exit=%d out=%s stderr=%s", code, stdout, stderr)
-	}
-
-	stdout, _, code = runCLI(t, home, "messages", "g1", "--data", dataDir)
-	if code != 0 {
-		t.Fatalf("group messages exit=%d", code)
-	}
-	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil || msgs.Total != 13 {
-		t.Fatalf("group messages = %s (%v)", stdout, err)
-	}
-	if msgs.Messages[len(msgs.Messages)-1].Text != "WAL 中的新消息" {
-		t.Fatalf("WAL message missing: %s", stdout)
-	}
-
-	stdout, stderr, code = runCLI(t, home, "messages", "g1", "--data", dataDir, "--format", "text")
-	if code != 0 {
-		t.Fatalf("group text messages exit=%d stderr=%s", code, stderr)
-	}
-	for _, want := range []string{"[图片(原图): ", "original.png]", "[图片(缩略图): ", "thumb.png]", "[图片(未缓存)]", "[文件: 报告.pdf (4KB) ", "/报告.pdf]", "[引用 张三: 群消息正文]", "【小程序卡片】周报卡片", "[回应: OK×1]", "图集 [图片(原图): ", "[引用 张三: [图片]]", "还有 [图片(原图): ", "前后 [图片(原图): ", "original.png] 中间 [图片(原图): ", "second.png]", "[回应: 赞×1] [文件: 附件.txt (2KB) "} {
-		if !strings.Contains(stdout, want) {
-			t.Fatalf("group text messages missing %q: %s", want, stdout)
-		}
-	}
-
-	stdout, _, code = runCLI(t, home, "search", "第一条", "--data", dataDir)
-	if code != 0 {
-		t.Fatalf("search exit=%d", code)
-	}
-	var found struct {
-		Total    int `json:"total"`
-		Messages []struct {
-			ID                int64  `json:"mid"`
-			ConversationTitle string `json:"conversation_title"`
-			CID               string `json:"cid"`
-		} `json:"messages"`
-	}
-	if err := json.Unmarshal([]byte(stdout), &found); err != nil || found.Total != 1 {
-		t.Fatalf("search = %s (%v)", stdout, err)
-	}
-	if found.Messages[0].ConversationTitle != "张三" || found.Messages[0].CID != cid {
-		t.Fatalf("search result = %+v", found.Messages[0])
-	}
-
-	stdout, _, code = runCLI(t, home, "search", "WAL", "--data", dataDir, "--format", "text")
-	if code != 0 || !strings.Contains(stdout, "[项目群]") || !strings.Contains(stdout, "cid=g1") {
-		t.Fatalf("text search exit=%d out=%s", code, stdout)
-	}
-
-	stdout, stderr, code = runCLI(t, home, "search", "图集", "--data", dataDir, "--format", "text")
-	if code != 0 || !strings.Contains(stdout, "图集 [图片(原图): ") {
-		t.Fatalf("text search embedded image exit=%d out=%s stderr=%s", code, stdout, stderr)
-	}
-
-	stdout, _, code = runCLI(t, home, "search", "WAL", "--data", dataDir, "--from", "today", "--to", "today")
-	if code != 0 {
-		t.Fatalf("date search exit=%d", code)
-	}
-	if err := json.Unmarshal([]byte(stdout), &found); err != nil || found.Total != 1 {
-		t.Fatalf("date search = %s (%v)", stdout, err)
-	}
-
-	stdout, _, code = runCLI(t, home, "search", "text", "--data", dataDir)
-	if code != 0 {
-		t.Fatalf("key search exit=%d", code)
-	}
-	if err := json.Unmarshal([]byte(stdout), &found); err != nil || found.Total != 0 {
-		t.Fatalf("json key search = %s (%v)", stdout, err)
-	}
-
-	stdout, _, code = runCLI(t, home, "search", "第一条", "--data", dataDir, "--to", "yesterday")
-	if code != 0 {
-		t.Fatalf("upper bound search exit=%d", code)
-	}
-	if err := json.Unmarshal([]byte(stdout), &found); err != nil || found.Total != 0 {
-		t.Fatalf("upper bound search = %s (%v)", stdout, err)
-	}
-
-	stdout, _, code = runCLI(t, home, "messages", "g1", "--data", dataDir, "--to", "yesterday")
-	if code != 0 {
-		t.Fatalf("upper bound messages exit=%d", code)
-	}
-	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil || msgs.Total != 0 {
-		t.Fatalf("upper bound messages = %s (%v)", stdout, err)
-	}
-
-	stdout, _, code = runCLI(t, home, "messages", "g1", "--data", dataDir, "--limit", "0", "--offset", "1")
-	if code != 0 {
-		t.Fatalf("unlimited offset messages exit=%d", code)
-	}
-	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil || msgs.Total != 13 || len(msgs.Messages) != 12 || msgs.Messages[0].Text != "群消息正文" {
-		t.Fatalf("unlimited offset messages = %s (%v)", stdout, err)
-	}
-
-	stdout, _, code = runCLI(t, home, "search", "消息", "--data", dataDir, "--limit", "0", "--offset", "1")
-	if code != 0 {
-		t.Fatalf("unlimited offset search exit=%d", code)
-	}
-	if err := json.Unmarshal([]byte(stdout), &found); err != nil || found.Total != 5 || len(found.Messages) != 4 {
-		t.Fatalf("unlimited offset search = %s (%v)", stdout, err)
-	}
-
-	_, stderr, code = runCLI(t, home, "messages", "g1", "--data", dataDir, "--date", "nonsense")
-	if code != 2 || !strings.Contains(stderr, "时间") {
-		t.Fatalf("bad date exit=%d stderr=%s", code, stderr)
-	}
-
-	_, stderr, code = runCLI(t, home, "search", "WAL", "--data", dataDir, "--from", "开")
-	if code != 2 || !strings.Contains(stderr, "时间") {
-		t.Fatalf("bad range exit=%d stderr=%s", code, stderr)
-	}
-
-	fresh := filepath.Join(t.TempDir(), "fresh")
-	stdout, stderr, code = runCLI(t, home, "conversations", "--data", fresh)
-	if code != 3 || stdout != "" {
-		t.Fatalf("no snapshot exit=%d out=%s stderr=%s", code, stdout, stderr)
-	}
-	if !strings.Contains(stderr, "尚未同步") || !strings.Contains(stderr, "sync") {
-		t.Fatalf("no snapshot hint = %s", stderr)
-	}
-
-	stdout, stderr, code = runCLI(t, home, "conversations", "--data", fresh, "--sync")
-	if code != 0 || !strings.Contains(stdout, `"total"`) {
-		t.Fatalf("read with --sync exit=%d out=%s stderr=%s", code, stdout, stderr)
-	}
-
-	badUIDData := filepath.Join(t.TempDir(), "bad-uid")
-	_, stderr, code = runCLI(t, home, "sync", "--data", badUIDData, "--uid", "11111111")
-	if code != 1 {
-		t.Fatalf("v3 bad uid exit=%d stderr=%s", code, stderr)
-	}
-	for _, secret := range []string{uid, salt, "张三", "项目群", "第一条消息", "群消息正文"} {
-		if strings.Contains(stderr, secret) {
-			t.Fatalf("bad uid error leaks %q: %s", secret, stderr)
-		}
-	}
-
-	verboseData := filepath.Join(t.TempDir(), "verbose")
-	stdout, stderr, code = runCLI(t, home, "sync", "--data", verboseData, "--force", "-v")
-	if code != 0 {
-		t.Fatalf("verbose sync exit=%d stderr=%s", code, stderr)
-	}
-	for _, secret := range []string{uid, salt, "张三", "项目群", "第一条消息", "群消息正文"} {
-		if strings.Contains(stderr, secret) {
-			t.Fatalf("stderr leaks %q: %s", secret, stderr)
-		}
-		if strings.Contains(stdout, secret) {
-			t.Fatalf("sync stdout leaks %q: %s", secret, stdout)
-		}
-	}
-
-	after, afterNames := snapshotDir(t, acct)
-	if strings.Join(beforeNames, ",") != strings.Join(afterNames, ",") {
-		t.Fatalf("source file list changed: %v -> %v", beforeNames, afterNames)
-	}
-	for name, b := range before {
-		a, ok := after[name]
-		if !ok || a.sum != b.sum || a.mtime != b.mtime || a.mode != b.mode {
-			t.Fatalf("source file changed: %s", name)
-		}
-	}
-}
-
-func TestCLIReadsV2(t *testing.T) {
-	uid := testUID
-	home := t.TempDir()
-	createV2(t, home)
-	dataDir := filepath.Join(t.TempDir(), "data")
-
-	stdout, stderr, code := runCLI(t, home, "sync", "--data", dataDir)
-	if code != 0 {
-		t.Fatalf("sync exit=%d stderr=%s", code, stderr)
-	}
-	var res struct {
-		Skipped       bool `json:"skipped"`
-		Conversations int  `json:"conversations"`
-		Users         int  `json:"users"`
-	}
-	if err := json.Unmarshal([]byte(stdout), &res); err != nil {
-		t.Fatal(err)
-	}
-	if res.Skipped || res.Conversations != 2 || res.Users != 3 {
-		t.Fatalf("sync = %+v", res)
-	}
-
-	stdout, stderr, code = runCLI(t, home, "messages", "g1", "--data", dataDir, "--format", "text")
-	if code != 0 || !strings.Contains(stdout, "群消息正文") {
-		t.Fatalf("messages exit=%d out=%s stderr=%s", code, stdout, stderr)
-	}
-	if strings.Contains(stdout, "这条已撤回") {
-		t.Fatalf("recalled message shown: %s", stdout)
-	}
-
-	stdout, _, code = runCLI(t, home, "conversations", "--data", dataDir)
-	if code != 0 {
-		t.Fatalf("v2 conversations exit=%d", code)
-	}
-	var convs struct {
-		Total int `json:"total"`
-	}
-	if err := json.Unmarshal([]byte(stdout), &convs); err != nil || convs.Total != 2 {
-		t.Fatalf("v2 conversations = %s (%v)", stdout, err)
-	}
-
-	stdout, _, code = runCLI(t, home, "search", "第一条", "--data", dataDir)
-	if code != 0 {
-		t.Fatalf("v2 search exit=%d", code)
-	}
-	var found struct {
-		Total int `json:"total"`
-	}
-	if err := json.Unmarshal([]byte(stdout), &found); err != nil || found.Total != 1 {
-		t.Fatalf("v2 search = %s (%v)", stdout, err)
-	}
-
-	_, stderr, code = runCLI(t, home, "sync", "--data", dataDir, "--uid", "11111111")
-	if code != 1 || !strings.Contains(stderr, "UID") {
-		t.Fatalf("bad uid exit=%d stderr=%s", code, stderr)
-	}
-	if strings.Contains(stderr, uid) {
-		t.Fatalf("bad uid error leaks uid: %s", stderr)
-	}
-}
-
-func TestCLIWALChecksum(t *testing.T) {
-	home := t.TempDir()
-	acct := createV3(t, home)
-	wal := filepath.Join(acct, "DBFiles", "dingtalk.db-wal")
-	b, err := os.ReadFile(wal)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(b) < 32+24 {
-		t.Fatalf("wal too short: %d", len(b))
-	}
-	binary.BigEndian.PutUint32(b[32+16:32+20], 0xDEADBEEF)
-	if err := os.WriteFile(wal, b, 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	dataDir := filepath.Join(t.TempDir(), "data")
-	if _, stderr, code := runCLI(t, home, "sync", "--data", dataDir); code != 0 {
-		t.Fatalf("sync exit=%d stderr=%s", code, stderr)
-	}
-	stdout, stderr, code := runCLI(t, home, "messages", "g1", "--data", dataDir)
-	if code != 0 {
-		t.Fatalf("messages exit=%d stderr=%s", code, stderr)
-	}
-	var msgs struct {
-		Total    int `json:"total"`
-		Messages []struct {
-			Text string `json:"text"`
-		} `json:"messages"`
-	}
-	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil || msgs.Total != 12 {
-		t.Fatalf("messages = %s (%v)", stdout, err)
-	}
-	for _, m := range msgs.Messages {
-		if m.Text == "WAL 中的新消息" {
-			t.Fatalf("corrupt WAL frame accepted: %s", stdout)
-		}
-	}
-}
-
-func TestCLITruncatedWALHeader(t *testing.T) {
-	home := t.TempDir()
-	acct := createV3(t, home)
-	wal := filepath.Join(acct, "DBFiles", "dingtalk.db-wal")
-	b, err := os.ReadFile(wal)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(b) <= 32 {
-		t.Fatalf("wal too short: %d", len(b))
-	}
-	if err := os.WriteFile(wal, b[:16], 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	dataDir := filepath.Join(t.TempDir(), "data")
-	_, stderr, code := runCLI(t, home, "sync", "--data", dataDir)
-	if code == 0 {
-		t.Fatalf("truncated WAL header accepted: %s", stderr)
-	}
-}
-
-func TestCLIPrivateDataDir(t *testing.T) {
-	home := t.TempDir()
-	createV3(t, home)
-	dataDir := filepath.Join(t.TempDir(), "data")
-	if err := os.MkdirAll(filepath.Join(dataDir, "decrypted"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(dataDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dataDir, "sync_state.json.tmp"), []byte("{}"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	_, stderr, code := runCLI(t, home, "sync", "--data", dataDir)
-	if code != 0 {
-		t.Fatalf("sync exit=%d stderr=%s", code, stderr)
-	}
-	assertPrivateData(t, dataDir)
-}
-
-func TestCLIKnownVector(t *testing.T) {
-	home := t.TempDir()
-	_, walPath := createKnownVector(t, home)
-	cid := testUID + ":" + testPeer
-	dataDir := filepath.Join(t.TempDir(), "data")
-
-	_, stderr, code := runCLI(t, home, "sync", "--data", dataDir)
-	if code != 0 {
-		t.Fatalf("sync exit=%d stderr=%s", code, stderr)
-	}
-	stdout, stderr, code := runCLI(t, home, "messages", cid, "--data", dataDir, "--format", "text")
-	if code != 0 {
-		t.Fatalf("messages exit=%d stderr=%s", code, stderr)
-	}
-	if !strings.Contains(stdout, "向量基准消息") || !strings.Contains(stdout, "WAL 向量消息") {
-		t.Fatalf("known vector messages = %s", stdout)
-	}
-
-	wal, err := os.ReadFile(walPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wal[32+24+64] ^= 0xFF
-	if err := os.WriteFile(walPath, wal, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	tamperedDir := filepath.Join(t.TempDir(), "tampered")
-	if _, stderr, code := runCLI(t, home, "sync", "--data", tamperedDir); code != 0 {
-		t.Fatalf("tampered sync exit=%d stderr=%s", code, stderr)
-	}
-	stdout, stderr, code = runCLI(t, home, "messages", cid, "--data", tamperedDir, "--format", "text")
-	if code != 0 {
-		t.Fatalf("tampered messages exit=%d stderr=%s", code, stderr)
-	}
-	if !strings.Contains(stdout, "向量基准消息") || strings.Contains(stdout, "WAL 向量消息") {
-		t.Fatalf("tampered vector messages = %s", stdout)
-	}
-}
-
-func TestCLIOptionParsing(t *testing.T) {
-	home := t.TempDir()
-	createV2(t, home)
-	dataDir := filepath.Join(t.TempDir(), "data")
-	if _, stderr, code := runCLI(t, home, "sync", "--data", dataDir); code != 0 {
-		t.Fatalf("sync exit=%d stderr=%s", code, stderr)
-	}
-
-	for _, literal := range []string{"--help", "--version"} {
-		stdout, stderr, code := runCLI(t, home, "search", "--data", dataDir, "--", literal)
-		var found struct {
-			Total int `json:"total"`
-		}
-		if code != 0 || json.Unmarshal([]byte(stdout), &found) != nil || found.Total != 0 {
-			t.Fatalf("search -- %s exit=%d out=%s stderr=%s", literal, code, stdout, stderr)
-		}
-	}
-
-	stdout, _, code := runCLI(t, home, "conversations", "--data", dataDir, "--help")
-	if code != 0 || !strings.Contains(stdout, "用法:") {
-		t.Fatalf("option --help exit=%d out=%s", code, stdout)
-	}
-
-	plainOut, _, plainCode := runCLI(t, home, "version")
-	if plainCode != 0 {
-		t.Fatalf("version exit=%d out=%q", plainCode, plainOut)
-	}
-	plain := strings.TrimSpace(plainOut)
-
-	for _, args := range [][]string{
-		{"conversations", "--data", dataDir, "--version"},
-		{"sync", "--data", dataDir, "--version"},
-		{"messages", "g1", "--data", dataDir, "--version"},
-		{"search", "q", "--data", dataDir, "--version"},
-	} {
-		stdout, stderr, code := runCLI(t, home, args...)
-		if code != 0 || strings.TrimSpace(stdout) != plain {
-			t.Fatalf("%v exit=%d out=%q stderr=%s", args, code, stdout, stderr)
-		}
-	}
-
-	for _, args := range [][]string{
-		{"version", "--format", "text"},
-		{"--format", "text", "version"},
-		{"--data", dataDir, "version"},
-	} {
-		stdout, stderr, code := runCLI(t, home, args...)
-		if code != 0 || strings.TrimSpace(stdout) != plain {
-			t.Fatalf("%v exit=%d out=%q stderr=%s", args, code, stdout, stderr)
-		}
-	}
-	stdout, stderr, code := runCLI(t, home, "--data", dataDir, "version", "--help")
-	if code != 0 || !strings.Contains(stdout, "用法:") || !strings.Contains(stdout, "输出版本号") {
-		t.Fatalf("version global help exit=%d out=%s stderr=%s", code, stdout, stderr)
-	}
-
-	_, stderr, code = runCLI(t, home, "messages", "g1", "--data", dataDir, "--uid", "11111111")
-	if code != 1 || !strings.Contains(stderr, "UID") {
-		t.Fatalf("mismatched uid exit=%d stderr=%s", code, stderr)
-	}
-}
-
-func gitOutput(t *testing.T, dir string, args ...string) string {
-	t.Helper()
-	cmd := exec.Command("git", args...)
-	cmd.Dir = dir
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("git %v: %v\n%s", args, err, out)
-	}
-	return strings.TrimSpace(string(out))
-}
-
-func copyWorkingTree(t *testing.T, dst string) {
-	t.Helper()
-	src := moduleRoot()
-	err := filepath.WalkDir(src, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(src, path)
-		if err != nil {
-			return err
-		}
-		if rel == ".git" || strings.HasPrefix(rel, ".git"+string(filepath.Separator)) {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		target := filepath.Join(dst, rel)
-		if d.IsDir() {
-			return os.MkdirAll(target, 0o755)
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		return os.WriteFile(target, data, 0o644)
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-}
-
-func buildCLI(t *testing.T, dir, bin string) {
-	t.Helper()
-	cmd := exec.Command("go", "build", "-trimpath", "-o", bin, "./cmd/dingtalk-reader")
-	cmd.Dir = dir
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("go build failed: %v\n%s", err, out)
-	}
-}
-
-type versionOutput struct {
-	Version   string `json:"version"`
-	Commit    string `json:"commit"`
-	Date      string `json:"date"`
-	GoVersion string `json:"go_version"`
-	Dirty     bool   `json:"dirty"`
-}
-
-func decodeVersionJSON(t *testing.T, out string) versionOutput {
-	t.Helper()
-	var info versionOutput
-	if err := json.Unmarshal([]byte(out), &info); err != nil {
-		t.Fatalf("version json invalid: %v\n%s", err, out)
-	}
-	return info
-}
-
-func gitVersionOutput(t *testing.T, repo string, dirty bool) versionOutput {
-	t.Helper()
-	head := gitOutput(t, repo, "rev-parse", "HEAD")
-	commitTime, err := time.Parse(time.RFC3339, gitOutput(t, repo, "show", "-s", "--format=%cI", "HEAD"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	commitTime = commitTime.UTC()
-	want := versionOutput{
-		Version:   "0.0.0-" + commitTime.Format("20060102150405") + "-" + head[:12],
-		Commit:    head[:7],
-		Date:      commitTime.Format(time.RFC3339),
-		GoVersion: runtime.Version(),
-		Dirty:     dirty,
-	}
-	if dirty {
-		want.Version += "+dirty"
-	}
-	return want
-}
-
-func assertVersionText(t *testing.T, bin, home string, want versionOutput) {
-	t.Helper()
-	plain, stderr, code := runBinary(t, bin, home, "version")
-	if code != 0 || strings.Count(plain, "\n") != 1 || strings.TrimSpace(plain) != want.Version {
-		t.Fatalf("version exit=%d out=%q want=%q stderr=%s", code, plain, want.Version, stderr)
-	}
-	for _, args := range [][]string{{"--version"}, {"-version"}} {
-		out, stderr, code := runBinary(t, bin, home, args...)
-		if code != 0 || strings.TrimSpace(out) != want.Version {
-			t.Fatalf("%v exit=%d out=%q want=%q stderr=%s", args, code, out, want.Version, stderr)
-		}
-	}
-	for _, args := range [][]string{
-		{"version", "--format", "text"},
-		{"version", "--format="},
-		{"version", "--format", ""},
-		{"--format=", "version"},
-	} {
-		out, stderr, code := runBinary(t, bin, home, args...)
-		if code != 0 || strings.TrimSpace(out) != want.Version {
-			t.Fatalf("%v exit=%d out=%q want=%q stderr=%s", args, code, out, want.Version, stderr)
-		}
-	}
-	verbose, stderr, code := runBinary(t, bin, home, "version", "-v")
-	wantVerbose := want.Version + " (commit " + want.Commit + ", built " + want.Date + ", " + runtime.Version() + ")\n"
-	if code != 0 || verbose != wantVerbose {
-		t.Fatalf("version -v exit=%d out=%q want=%q stderr=%s", code, verbose, wantVerbose, stderr)
-	}
-	jsonOut, stderr, code := runBinary(t, bin, home, "version", "--format", "json")
-	if code != 0 {
-		t.Fatalf("version json exit=%d stderr=%s", code, stderr)
-	}
-	var fields map[string]any
-	if err := json.Unmarshal([]byte(jsonOut), &fields); err != nil {
-		t.Fatalf("version json invalid: %v\n%s", err, jsonOut)
-	}
-	for _, key := range []string{"version", "commit", "date", "go_version", "dirty"} {
-		if _, ok := fields[key]; !ok {
-			t.Fatalf("version json missing %q: %s", key, jsonOut)
-		}
-	}
-	if len(fields) != 5 {
-		t.Fatalf("version json keys = %v", fields)
-	}
-	info := decodeVersionJSON(t, jsonOut)
-	if info != want {
-		t.Fatalf("version json = %+v, want %+v", info, want)
-	}
-}
-
-func TestCLIVersion(t *testing.T) {
-	home := t.TempDir()
-
-	repo := t.TempDir()
-	copyWorkingTree(t, repo)
-	gitOutput(t, repo, "init", "-q")
-	gitOutput(t, repo, "add", "-A")
-	gitOutput(t, repo, "-c", "user.name=e2e", "-c", "user.email=e2e@example.com", "commit", "-qm", "init")
-
-	cleanBin := filepath.Join(t.TempDir(), "clean")
-	buildCLI(t, repo, cleanBin)
-	assertVersionText(t, cleanBin, home, gitVersionOutput(t, repo, false))
-
-	versionGo := filepath.Join(repo, "cmd", "dingtalk-reader", "version.go")
-	data, err := os.ReadFile(versionGo)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(versionGo, append(data, []byte("\nvar dirtyProbe = true\n")...), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	dirtyBin := filepath.Join(t.TempDir(), "dirty")
-	buildCLI(t, repo, dirtyBin)
-	assertVersionText(t, dirtyBin, home, gitVersionOutput(t, repo, true))
-
-	archive := t.TempDir()
-	copyWorkingTree(t, archive)
-	archiveBin := filepath.Join(t.TempDir(), "archive")
-	buildCLI(t, archive, archiveBin)
-	noVCS := versionOutput{Version: "dev", GoVersion: runtime.Version()}
-	plain, stderr, code := runBinary(t, archiveBin, home, "version")
-	if code != 0 || strings.TrimSpace(plain) != "dev" {
-		t.Fatalf("no-vcs version exit=%d out=%q stderr=%s", code, plain, stderr)
-	}
-	verbose, stderr, code := runBinary(t, archiveBin, home, "version", "-v")
-	wantNoVCSVerbose := "dev (commit unknown, built unknown, " + runtime.Version() + ")\n"
-	if code != 0 || verbose != wantNoVCSVerbose {
-		t.Fatalf("no-vcs version -v exit=%d out=%q want=%q stderr=%s", code, verbose, wantNoVCSVerbose, stderr)
-	}
-	noVCSJSON, stderr, code := runBinary(t, archiveBin, home, "version", "--format", "json")
-	if code != 0 {
-		t.Fatalf("no-vcs version json exit=%d stderr=%s", code, stderr)
-	}
-	if info := decodeVersionJSON(t, noVCSJSON); info != noVCS {
-		t.Fatalf("no-vcs version json = %+v, want %+v", info, noVCS)
-	}
-
-	injected := filepath.Join(t.TempDir(), "dingtalk-reader-injected")
-	build := exec.Command("go", "build", "-trimpath", "-ldflags",
-		"-s -w -X main.version=0.2.0 -X main.commit=abc1234 -X main.date=2026-01-02T03:04:05Z",
-		"-o", injected, "./cmd/dingtalk-reader")
-	build.Dir = moduleRoot()
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("injected build failed: %v\n%s", err, out)
-	}
-	assertVersionText(t, injected, home, versionOutput{
-		Version:   "0.2.0",
-		Commit:    "abc1234",
-		Date:      "2026-01-02T03:04:05Z",
-		GoVersion: runtime.Version(),
-	})
-}
-
-func TestCLIUsage(t *testing.T) {
-	home := t.TempDir()
-	dataDir := filepath.Join(t.TempDir(), "data")
-
-	_, stderr, code := runCLI(t, home, "messages", "--data", dataDir, "--around", "1")
-	if code != 2 || !strings.Contains(stderr, "cid") {
-		t.Fatalf("around without cid exit=%d stderr=%s", code, stderr)
-	}
-
-	_, stderr, code = runCLI(t, home, "conversations", "--data", dataDir, "--format", "xml")
-	if code != 2 || !strings.Contains(stderr, "--format") {
-		t.Fatalf("bad format exit=%d stderr=%s", code, stderr)
-	}
-
-	_, stderr, code = runCLI(t, home, "nope")
-	if code != 2 || !strings.Contains(stderr, "未知命令") {
-		t.Fatalf("unknown command exit=%d stderr=%s", code, stderr)
-	}
-
-	stdout, _, code := runCLI(t, home, "version")
-	if code != 0 || strings.TrimSpace(stdout) == "" {
-		t.Fatalf("version exit=%d out=%q", code, stdout)
-	}
-}
-
 func buildFeature(t *testing.T, path, myUID string) []byte {
 	t.Helper()
 	peer := "77777777"
@@ -1356,57 +776,495 @@ func setupFeature(t *testing.T) (string, string) {
 	home := t.TempDir()
 	createFeature(t, home)
 	dataDir := filepath.Join(t.TempDir(), "data")
-	if _, stderr, code := runCLI(t, home, "sync", "--data", dataDir); code != 0 {
-		t.Fatalf("sync exit=%d stderr=%s", code, stderr)
+	m := runCLIObject(t, home, "sync", "--data", dataDir)
+	if strField(t, m, "status") != "synced" || boolField(t, m, "skipped") {
+		t.Fatalf("sync = %v", m)
 	}
 	return home, dataDir
+}
+
+func TestHome(t *testing.T) {
+	home := t.TempDir()
+	emptyData := filepath.Join(t.TempDir(), "empty")
+	out, stderr, code := runCLI(t, home, "--data", emptyData)
+	if code != 0 || stderr != "" {
+		t.Fatalf("home no-snapshot exit=%d stderr=%s out=%s", code, stderr, out)
+	}
+	m := decodeTOON(t, out)
+	if bin := strField(t, m, "bin"); !strings.Contains(bin, "dingtalk-reader") || !(strings.HasPrefix(bin, "/") || strings.HasPrefix(bin, "~")) {
+		t.Fatalf("bin = %q", bin)
+	}
+	if strField(t, m, "description") == "" {
+		t.Fatalf("description empty")
+	}
+	if v, ok := m["snapshot"].(string); !ok || v != "none" {
+		t.Fatalf("snapshot = %#v, want none", m["snapshot"])
+	}
+	assertHelpContains(t, m, "dingtalk-reader sync")
+	if _, err := os.Stat(emptyData); !os.IsNotExist(err) {
+		t.Fatalf("home no-snapshot created data dir: %v", err)
+	}
+
+	home2, dataDir2 := setupFeature(t)
+	m = runCLIObject(t, home2, "--data", dataDir2)
+	snap := mapField(t, m, "snapshot")
+	if strField(t, snap, "synced_at") == "" || strField(t, snap, "latest_message_at") == "" {
+		t.Fatalf("snapshot times empty: %v", snap)
+	}
+	if hasKey(snap, "stale") {
+		t.Fatalf("fresh snapshot has stale: %v", snap)
+	}
+	if numField(t, snap, "conversations") != 5 || numField(t, snap, "unread_conversations") != 4 || numField(t, snap, "unread_messages") != 7 {
+		t.Fatalf("snapshot aggregates = %v", snap)
+	}
+	unread := asObjects(t, fieldOf(t, m, "unread"))
+	if len(unread) != 4 {
+		t.Fatalf("home unread len=%d", len(unread))
+	}
+	kinds := map[string]string{}
+	for _, row := range unread {
+		kinds[strField(t, row, "cid")] = strField(t, row, "kind")
+		if !hasKey(row, "title") || !hasKey(row, "unread") || !hasKey(row, "last_at") {
+			t.Fatalf("home unread row fields: %v", row)
+		}
+	}
+	single := testUID + ":" + testPeer
+	if kinds["g1"] != "project" || kinds[single] != "single" || kinds["g3"] != "group" || kinds[testUID+":88888888"] != "bot" {
+		t.Fatalf("home kinds = %v", kinds)
+	}
+	h := helpList(t, m)
+	if len(h) < 3 || len(h) > 4 {
+		t.Fatalf("home help len=%d: %v", len(h), h)
+	}
+	assertHelpContains(t, m, "conversations --unread-only")
+	assertHelpContains(t, m, `messages <cid> --limit 20`)
+	assertHelpContains(t, m, `search "<关键词>"`)
+	assertHelpContains(t, m, "sync")
+
+	home3, dataDir3 := setupFeature(t)
+	db, err := sqlitex.Open(snapshotPath(t, dataDir3), "mode=rw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	execSQL(t, db, `UPDATE tbconversation SET unreadCount = 0`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m = runCLIObject(t, home3, "--data", dataDir3)
+	snap = mapField(t, m, "snapshot")
+	if numField(t, snap, "unread_conversations") != 0 || numField(t, snap, "unread_messages") != 0 {
+		t.Fatalf("zero unread aggregates = %v", snap)
+	}
+	if v, ok := m["unread"].(string); !ok || v != "0 个未读会话" {
+		t.Fatalf("zero unread field = %#v", m["unread"])
+	}
+	recent := asObjects(t, fieldOf(t, m, "recent"))
+	if len(recent) != 5 {
+		t.Fatalf("recent len=%d", len(recent))
+	}
+	for _, row := range recent {
+		if !hasKey(row, "cid") || !hasKey(row, "kind") || !hasKey(row, "title") || !hasKey(row, "last_at") {
+			t.Fatalf("recent row = %v", row)
+		}
+		if strField(t, row, "title") == "已归档" {
+			t.Fatalf("recent includes archived: %v", recent)
+		}
+	}
+
+	source := filepath.Join(home3, ".config", "DingTalk", testUID+"_v2", "DBFiles", "dingtalk.db")
+	future := time.Now().Add(time.Hour)
+	if err := os.Chtimes(source, future, future); err != nil {
+		t.Fatal(err)
+	}
+	m = runCLIObject(t, home3, "--data", dataDir3)
+	snap = mapField(t, m, "snapshot")
+	if !boolField(t, snap, "stale") {
+		t.Fatalf("stale home snapshot = %v", snap)
+	}
+	assertHelpContains(t, m, "dingtalk-reader sync")
+}
+
+func TestCLIReadsV3(t *testing.T) {
+	uid := testUID
+	salt := testSalt
+	home := t.TempDir()
+	acct := createV3(t, home)
+	cid := uid + ":" + testPeer
+	dataDir := filepath.Join(t.TempDir(), "data")
+
+	before, beforeNames := snapshotDir(t, acct)
+
+	aliasData := filepath.Join(t.TempDir(), "alias")
+	if err := os.MkdirAll(aliasData, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(acct, filepath.Join(aliasData, "decrypted")); err != nil {
+		t.Fatal(err)
+	}
+	m, _ := runCLIError(t, home, 1, "sync", "--data", aliasData)
+	assertError(t, m, "RUNTIME_ERROR", "重叠")
+	m, _ = runCLIError(t, home, 1, "sync", "--data", acct)
+	assertError(t, m, "RUNTIME_ERROR", "重叠")
+
+	m = runCLIObject(t, home, "sync", "--data", dataDir)
+	if strField(t, m, "status") != "synced" || boolField(t, m, "skipped") {
+		t.Fatalf("sync = %v", m)
+	}
+	if numField(t, m, "wal_frames") < 1 || numField(t, m, "conversations") != 2 || numField(t, m, "users") != 3 {
+		t.Fatalf("sync stats = %v", m)
+	}
+	if strField(t, m, "latest_message_at") == "" || numField(t, m, "duration_ms") < 0 {
+		t.Fatalf("sync detail = %v", m)
+	}
+	assertPrivateData(t, dataDir)
+
+	m = runCLIObject(t, home, "sync", "--data", dataDir)
+	if strField(t, m, "status") != "unchanged" || !boolField(t, m, "skipped") || numField(t, m, "wal_frames") != 0 || numField(t, m, "conversations") != 2 || numField(t, m, "users") != 3 {
+		t.Fatalf("second sync = %v", m)
+	}
+
+	m = runCLIObject(t, home, "conversations", "--data", dataDir)
+	if numField(t, m, "count") != 2 {
+		t.Fatalf("conversations count = %v", m)
+	}
+	rows := asObjects(t, fieldOf(t, m, "conversations"))
+	if len(rows) != 2 {
+		t.Fatalf("conversations len = %d", len(rows))
+	}
+	if keys := keysOf(rows[0]); len(keys) != 5 || !keys["cid"] || !keys["kind"] || !keys["title"] || !keys["unread"] || !keys["last_at"] {
+		t.Fatalf("conversation default keys = %v", keys)
+	}
+	if strField(t, rows[0], "cid") != "g1" || strField(t, rows[0], "kind") != "project" {
+		t.Fatalf("first conversation = %v", rows[0])
+	}
+	if strField(t, rows[1], "cid") != cid || strField(t, rows[1], "kind") != "single" || strField(t, rows[1], "title") != "张三" || numField(t, rows[1], "unread") != 1 {
+		t.Fatalf("second conversation = %v", rows[1])
+	}
+
+	m = runCLIObject(t, home, "conversations", "--data", dataDir, "--type", "group", "--keyword", "项目")
+	if numField(t, m, "count") != 1 {
+		t.Fatalf("filtered conversations = %v", m)
+	}
+
+	m = runCLIObject(t, home, "messages", cid, "--data", dataDir)
+	if numField(t, m, "count") != 2 {
+		t.Fatalf("messages count = %v", m)
+	}
+	msgs := asObjects(t, fieldOf(t, m, "messages"))
+	if len(msgs) != 2 {
+		t.Fatalf("messages len = %d", len(msgs))
+	}
+	if keys := keysOf(msgs[0]); len(keys) != 4 || !keys["mid"] || !keys["at"] || !keys["sender"] || !keys["text"] {
+		t.Fatalf("single message default keys = %v", keys)
+	}
+	if strField(t, msgs[0], "text") != "你好，这是第一条消息" || strField(t, msgs[0], "sender") != "张三" {
+		t.Fatalf("first message = %v", msgs[0])
+	}
+	if strField(t, msgs[1], "sender") != "我" || strField(t, msgs[1], "text") != "收到" || strField(t, msgs[1], "at") == "" {
+		t.Fatalf("second message = %v", msgs[1])
+	}
+
+	m = runCLIObject(t, home, "messages", "g1", "--data", dataDir)
+	if numField(t, m, "count") != 13 {
+		t.Fatalf("group messages = %v", m)
+	}
+	msgs = asObjects(t, fieldOf(t, m, "messages"))
+	if strField(t, msgs[len(msgs)-1], "text") != "WAL 中的新消息" {
+		t.Fatalf("WAL message missing: %v", msgs[len(msgs)-1])
+	}
+	var allText strings.Builder
+	for _, row := range msgs {
+		allText.WriteString(strField(t, row, "text"))
+		allText.WriteString("\n")
+	}
+	for _, want := range []string{"[图片(原图): ", "original.png]", "[图片(缩略图): ", "thumb.png]", "[图片(未缓存)]", "[文件: 报告.pdf (4KB) ", "/报告.pdf]", "[引用 张三: 群消息正文]", "【小程序卡片】周报卡片", "[回应: OK×1]", "图集 [图片(原图): ", "[引用 张三: [图片]]", "还有 [图片(原图): ", "前后 [图片(原图): ", "original.png] 中间 [图片(原图): ", "second.png]", "[回应: 赞×1] [文件: 附件.txt (2KB) "} {
+		if !strings.Contains(allText.String(), want) {
+			t.Fatalf("messages rendering missing %q: %s", want, allText.String())
+		}
+	}
+
+	m = runCLIObject(t, home, "search", "第一条", "--data", dataDir)
+	if numField(t, m, "count") != 1 {
+		t.Fatalf("search = %v", m)
+	}
+	found := asObjects(t, fieldOf(t, m, "messages"))
+	if len(found) != 1 || strField(t, found[0], "conv") != "张三" || strField(t, found[0], "cid") != cid {
+		t.Fatalf("search result = %v", found)
+	}
+	if keys := keysOf(found[0]); !keys["mid"] || !keys["cid"] || !keys["conv"] || !keys["at"] || !keys["sender"] || !keys["text"] {
+		t.Fatalf("search columns = %v", keys)
+	}
+
+	m = runCLIObject(t, home, "search", "WAL", "--data", dataDir, "--from", "today", "--to", "today")
+	if numField(t, m, "count") != 1 {
+		t.Fatalf("date search = %v", m)
+	}
+	m = runCLIObject(t, home, "search", "text", "--data", dataDir)
+	if numField(t, m, "count") != 0 {
+		t.Fatalf("empty search = %v", m)
+	}
+	if empty := strField(t, m, "messages"); !strings.Contains(empty, "0 条匹配消息") || !strings.Contains(empty, "q=text") {
+		t.Fatalf("empty search message = %q", empty)
+	}
+	assertHelpContains(t, m, "sync")
+
+	m = runCLIObject(t, home, "search", "第一条", "--data", dataDir, "--to", "yesterday")
+	if numField(t, m, "count") != 0 {
+		t.Fatalf("upper bound search = %v", m)
+	}
+	m = runCLIObject(t, home, "messages", "g1", "--data", dataDir, "--to", "yesterday")
+	if numField(t, m, "count") != 0 {
+		t.Fatalf("upper bound messages = %v", m)
+	}
+	m = runCLIObject(t, home, "messages", "g1", "--data", dataDir, "--limit", "0", "--offset", "1")
+	if count := strField(t, m, "count"); count != "12 of 13 total" {
+		t.Fatalf("unlimited offset count = %q", count)
+	}
+	if len(asObjects(t, fieldOf(t, m, "messages"))) != 12 {
+		t.Fatalf("unlimited offset len = %v", m)
+	}
+
+	m, _ = runCLIError(t, home, 2, "messages", "g1", "--data", dataDir, "--date", "nonsense")
+	assertError(t, m, "VALIDATION_ERROR", "时间")
+	m, _ = runCLIError(t, home, 2, "search", "WAL", "--data", dataDir, "--from", "开")
+	assertError(t, m, "VALIDATION_ERROR", "时间")
+
+	fresh := filepath.Join(t.TempDir(), "fresh")
+	m, _ = runCLIError(t, home, 3, "conversations", "--data", fresh)
+	assertError(t, m, "NO_SNAPSHOT", "尚未同步")
+	assertHelpContains(t, m, "dingtalk-reader sync --data "+fresh)
+	if _, err := os.Stat(fresh); !os.IsNotExist(err) {
+		t.Fatalf("no-snapshot read created data dir: %v", err)
+	}
+	m = runCLIObject(t, home, "conversations", "--data", fresh, "--sync")
+	if numField(t, m, "count") != 2 {
+		t.Fatalf("read with sync = %v", m)
+	}
+
+	badUIDData := filepath.Join(t.TempDir(), "bad-uid")
+	out, stderr, code := runCLI(t, home, "sync", "--data", badUIDData, "--uid", "11111111")
+	if code != 1 || stderr != "" {
+		t.Fatalf("v3 bad uid exit=%d stderr=%s out=%s", code, stderr, out)
+	}
+	bad := decodeTOON(t, out)
+	assertError(t, bad, "RUNTIME_ERROR", "UID")
+	for _, secret := range []string{uid, salt, "张三", "项目群", "第一条消息", "群消息正文"} {
+		if strings.Contains(out, secret) || strings.Contains(stderr, secret) {
+			t.Fatalf("bad uid error leaks %q: out=%s stderr=%s", secret, out, stderr)
+		}
+	}
+
+	verboseData := filepath.Join(t.TempDir(), "verbose")
+	vout, vstderr, vcode := runCLI(t, home, "sync", "--data", verboseData, "--force", "--verbose")
+	if vcode != 0 {
+		t.Fatalf("verbose sync exit=%d stderr=%s out=%s", vcode, vstderr, vout)
+	}
+	if vstderr == "" {
+		t.Fatalf("verbose sync produced no debug logs")
+	}
+	for _, secret := range []string{uid, salt, "张三", "项目群", "第一条消息", "群消息正文"} {
+		if strings.Contains(vstderr, secret) {
+			t.Fatalf("stderr leaks %q: %s", secret, vstderr)
+		}
+		if strings.Contains(vout, secret) {
+			t.Fatalf("sync stdout leaks %q: %s", secret, vout)
+		}
+	}
+
+	after, afterNames := snapshotDir(t, acct)
+	if strings.Join(beforeNames, ",") != strings.Join(afterNames, ",") {
+		t.Fatalf("source file list changed: %v -> %v", beforeNames, afterNames)
+	}
+	for name, b := range before {
+		a, ok := after[name]
+		if !ok || a.sum != b.sum || a.mtime != b.mtime || a.mode != b.mode {
+			t.Fatalf("source file changed: %s", name)
+		}
+	}
+}
+
+func TestCLIReadsV2(t *testing.T) {
+	uid := testUID
+	home := t.TempDir()
+	createV2(t, home)
+	dataDir := filepath.Join(t.TempDir(), "data")
+
+	m := runCLIObject(t, home, "sync", "--data", dataDir)
+	if boolField(t, m, "skipped") || numField(t, m, "conversations") != 2 || numField(t, m, "users") != 3 {
+		t.Fatalf("sync = %v", m)
+	}
+	m = runCLIObject(t, home, "messages", "g1", "--data", dataDir)
+	if numField(t, m, "count") != 12 {
+		t.Fatalf("messages = %v", m)
+	}
+	for _, row := range asObjects(t, fieldOf(t, m, "messages")) {
+		text := strField(t, row, "text")
+		if text == "这条已撤回" {
+			t.Fatalf("recalled message shown: %v", row)
+		}
+	}
+	foundGroup := false
+	for _, row := range asObjects(t, fieldOf(t, m, "messages")) {
+		if strings.Contains(strField(t, row, "text"), "群消息正文") {
+			foundGroup = true
+		}
+	}
+	if !foundGroup {
+		t.Fatalf("group message missing: %v", m)
+	}
+	m = runCLIObject(t, home, "search", "第一条", "--data", dataDir)
+	if numField(t, m, "count") != 1 {
+		t.Fatalf("search = %v", m)
+	}
+	m, out := runCLIError(t, home, 1, "sync", "--data", dataDir, "--uid", "11111111")
+	assertError(t, m, "RUNTIME_ERROR", "UID")
+	if strings.Contains(out, uid) {
+		t.Fatalf("bad uid error leaks uid: %s", out)
+	}
+}
+
+func TestCLIWALChecksum(t *testing.T) {
+	home := t.TempDir()
+	acct := createV3(t, home)
+	wal := filepath.Join(acct, "DBFiles", "dingtalk.db-wal")
+	b, err := os.ReadFile(wal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b) < 32+24 {
+		t.Fatalf("wal too short: %d", len(b))
+	}
+	binary.BigEndian.PutUint32(b[32+16:32+20], 0xDEADBEEF)
+	if err := os.WriteFile(wal, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := filepath.Join(t.TempDir(), "data")
+	runCLIObject(t, home, "sync", "--data", dataDir)
+	m := runCLIObject(t, home, "messages", "g1", "--data", dataDir)
+	if numField(t, m, "count") != 12 {
+		t.Fatalf("messages = %v", m)
+	}
+	for _, row := range asObjects(t, fieldOf(t, m, "messages")) {
+		if strings.Contains(strField(t, row, "text"), "WAL 中的新消息") {
+			t.Fatalf("corrupt WAL frame accepted: %v", row)
+		}
+	}
+}
+
+func TestCLITruncatedWALHeader(t *testing.T) {
+	home := t.TempDir()
+	acct := createV3(t, home)
+	wal := filepath.Join(acct, "DBFiles", "dingtalk.db-wal")
+	b, err := os.ReadFile(wal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b) <= 32 {
+		t.Fatalf("wal too short: %d", len(b))
+	}
+	if err := os.WriteFile(wal, b[:16], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := filepath.Join(t.TempDir(), "data")
+	out, errOut, code := runCLI(t, home, "sync", "--data", dataDir)
+	if code != 1 || errOut != "" {
+		t.Fatalf("truncated WAL header exit=%d stderr=%s out=%s", code, errOut, out)
+	}
+	decodeTOON(t, out)
+}
+
+func TestCLIPrivateDataDir(t *testing.T) {
+	home := t.TempDir()
+	createV3(t, home)
+	dataDir := filepath.Join(t.TempDir(), "data")
+	if err := os.MkdirAll(filepath.Join(dataDir, "decrypted"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "sync_state.json.tmp"), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runCLIObject(t, home, "sync", "--data", dataDir)
+	assertPrivateData(t, dataDir)
+}
+
+func TestCLIKnownVector(t *testing.T) {
+	home := t.TempDir()
+	_, walPath := createKnownVector(t, home)
+	cid := testUID + ":" + testPeer
+	dataDir := filepath.Join(t.TempDir(), "data")
+	runCLIObject(t, home, "sync", "--data", dataDir)
+	m := runCLIObject(t, home, "messages", cid, "--data", dataDir)
+	var joined strings.Builder
+	for _, row := range asObjects(t, fieldOf(t, m, "messages")) {
+		joined.WriteString(strField(t, row, "text"))
+	}
+	if !strings.Contains(joined.String(), "向量基准消息") || !strings.Contains(joined.String(), "WAL 向量消息") {
+		t.Fatalf("known vector messages = %s", joined.String())
+	}
+	wal, err := os.ReadFile(walPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wal[32+24+64] ^= 0xFF
+	if err := os.WriteFile(walPath, wal, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tamperedDir := filepath.Join(t.TempDir(), "tampered")
+	runCLIObject(t, home, "sync", "--data", tamperedDir)
+	m = runCLIObject(t, home, "messages", cid, "--data", tamperedDir)
+	joined.Reset()
+	for _, row := range asObjects(t, fieldOf(t, m, "messages")) {
+		joined.WriteString(strField(t, row, "text"))
+	}
+	if !strings.Contains(joined.String(), "向量基准消息") || strings.Contains(joined.String(), "WAL 向量消息") {
+		t.Fatalf("tampered vector messages = %s", joined.String())
+	}
 }
 
 func TestCLIQueryOverview(t *testing.T) {
 	home, dataDir := setupFeature(t)
 	single := testUID + ":77777777"
 
-	stdout, stderr, code := runCLI(t, home, "status", "--data", dataDir)
-	if code != 0 {
-		t.Fatalf("status exit=%d stderr=%s", code, stderr)
+	m := runCLIObject(t, home, "status", "--data", dataDir)
+	if strField(t, m, "snapshot") == "" || strField(t, m, "uid") != testUID || strField(t, m, "synced_at") == "" {
+		t.Fatalf("status = %v", m)
 	}
-	var status struct {
-		Snapshot          string `json:"snapshot"`
-		UID               string `json:"uid"`
-		SyncedAt          string `json:"synced_at"`
-		LatestMessageAt   string `json:"latest_message_at"`
-		LatestMessageTime int64  `json:"latest_message_time"`
-		Conversations     int    `json:"conversations"`
-		Users             int    `json:"users"`
-		Messages          int64  `json:"messages"`
+	if _, err := os.Stat(strField(t, m, "snapshot")); err != nil {
+		t.Fatalf("snapshot path: %v", err)
 	}
-	if err := json.Unmarshal([]byte(stdout), &status); err != nil {
-		t.Fatal(err)
+	if numField(t, m, "conversations") != 5 || numField(t, m, "unread_conversations") != 4 || numField(t, m, "unread_messages") != 7 || numField(t, m, "users") != 4 || numField(t, m, "messages") != 10 || strField(t, m, "latest_message_at") == "" {
+		t.Fatalf("status stats = %v", m)
 	}
-	if status.UID != testUID || status.Snapshot == "" || status.SyncedAt == "" {
-		t.Fatalf("status = %+v", status)
+	if hasKey(m, "synced_at_ms") || hasKey(m, "latest_message_time") {
+		t.Fatalf("status default optional fields present: %v", m)
 	}
-	if status.Conversations != 5 || status.Users != 4 || status.Messages != 10 || status.LatestMessageTime == 0 {
-		t.Fatalf("status stats = %+v", status)
+	if hasKey(m, "stale") || hasKey(m, "help") {
+		t.Fatalf("fresh status should be self-contained: %v", m)
 	}
-	if _, err := os.Stat(status.Snapshot); err != nil {
-		t.Fatalf("snapshot path = %s: %v", status.Snapshot, err)
+	m = runCLIObject(t, home, "status", "--data", dataDir, "--fields", "synced_at_ms,latest_message_time")
+	if numField(t, m, "synced_at_ms") == 0 || numField(t, m, "latest_message_time") == 0 {
+		t.Fatalf("status raw fields = %v", m)
 	}
-	stdout, _, code = runCLI(t, home, "status", "--data", dataDir, "--format", "text")
-	if code != 0 || !strings.Contains(stdout, "快照:") || !strings.Contains(stdout, "账号: "+testUID) || !strings.Contains(stdout, "会话 5 个") {
-		t.Fatalf("status text exit=%d out=%s", code, stdout)
+	m, _ = runCLIError(t, home, 2, "status", "--data", dataDir, "--fields", "bogus")
+	assertError(t, m, "VALIDATION_ERROR", "合法字段")
+	for _, legal := range []string{"synced_at_ms", "latest_message_time", "conversations", "unread_messages"} {
+		if !strings.Contains(strField(t, m, "error"), legal) {
+			t.Fatalf("invalid fields error missing %s: %v", legal, m)
+		}
 	}
+	assertHelpContains(t, m, "合法参数")
+
 	before, beforeNames := snapshotDir(t, dataDir)
-	dirs := []string{dataDir, filepath.Join(dataDir, "decrypted")}
-	for _, dir := range dirs {
+	for _, dir := range []string{dataDir, filepath.Join(dataDir, "decrypted")} {
 		if err := os.Chmod(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, stderr, code := runCLI(t, home, "status", "--data", dataDir); code != 0 {
-		t.Fatalf("read-only status exit=%d stderr=%s", code, stderr)
-	}
-	for _, dir := range dirs {
+	runCLIObject(t, home, "status", "--data", dataDir)
+	for _, dir := range []string{dataDir, filepath.Join(dataDir, "decrypted")} {
 		info, err := os.Stat(dir)
 		if err != nil {
 			t.Fatal(err)
@@ -1426,238 +1284,979 @@ func TestCLIQueryOverview(t *testing.T) {
 		}
 	}
 
-	type convList struct {
-		Total         int `json:"total"`
-		Conversations []struct {
-			CID        string `json:"cid"`
-			Title      string `json:"title"`
-			IsArchived bool   `json:"is_archived"`
-			Awaiting   *struct {
-				Reason   string `json:"reason"`
-				LastText string `json:"last_text"`
-			} `json:"awaiting"`
-		} `json:"conversations"`
-	}
-	list := func(args ...string) convList {
+	convList := func(args ...string) (map[string]any, []map[string]any) {
 		t.Helper()
-		stdout, stderr, code := runCLI(t, home, append([]string{"conversations", "--data", dataDir}, args...)...)
-		if code != 0 {
-			t.Fatalf("conversations %v exit=%d stderr=%s", args, code, stderr)
-		}
-		var out convList
-		if err := json.Unmarshal([]byte(stdout), &out); err != nil {
-			t.Fatal(err)
-		}
-		return out
+		m := runCLIObject(t, home, append([]string{"conversations", "--data", dataDir}, args...)...)
+		return m, asObjects(t, fieldOf(t, m, "conversations"))
 	}
+	m, rows := convList()
+	if numField(t, m, "count") != 5 || len(rows) != 5 || strField(t, rows[0], "cid") != "g1" {
+		t.Fatalf("conversations = %v", m)
+	}
+	if keys := keysOf(rows[0]); len(keys) != 5 {
+		t.Fatalf("conversation default keys = %v", keys)
+	}
+	m, _ = convList("--no-bots")
+	if numField(t, m, "count") != 4 {
+		t.Fatalf("no-bots conversations = %v", m)
+	}
+	m, _ = convList("--project-only")
+	if numField(t, m, "count") != 2 {
+		t.Fatalf("project-only conversations = %v", m)
+	}
+	m, rows = convList("--include-archived")
+	if numField(t, m, "count") != 6 || strField(t, rows[5], "title") != "已归档" {
+		t.Fatalf("include-archived conversations = %v", m)
+	}
+	m, rows = convList("--keyword", "老张")
+	if numField(t, m, "count") != 1 || strField(t, rows[0], "cid") != single {
+		t.Fatalf("alias keyword conversations = %v", m)
+	}
+	m, rows = convList("--keyword", "zhang")
+	if numField(t, m, "count") != 1 || strField(t, rows[0], "cid") != single {
+		t.Fatalf("pinyin keyword conversations = %v", m)
+	}
+	m, rows = convList("--no-top")
+	if numField(t, m, "count") != 5 || strField(t, rows[0], "cid") != single {
+		t.Fatalf("no-top conversations = %v", m)
+	}
+	m, _ = convList("--active-since", "today")
+	if numField(t, m, "count") != 5 {
+		t.Fatalf("active-since conversations = %v", m)
+	}
+	m, rows = convList("--awaiting-reply")
+	if numField(t, m, "count") != 2 {
+		t.Fatalf("awaiting conversations = %v", m)
+	}
+	awaitingByCID := map[string]map[string]any{}
+	for _, row := range rows {
+		for _, f := range []string{"awaiting_sender", "awaiting_at", "awaiting_text"} {
+			if !hasKey(row, f) {
+				t.Fatalf("awaiting row missing %s: %v", f, row)
+			}
+		}
+		awaitingByCID[strField(t, row, "cid")] = row
+	}
+	if strField(t, awaitingByCID["g1"], "awaiting_text") == "" || !strings.Contains(strField(t, awaitingByCID[single], "awaiting_text"), "单聊追问") || strField(t, awaitingByCID[single], "awaiting_sender") != "张三" {
+		t.Fatalf("awaiting details = %v", awaitingByCID)
+	}
+	m, rows = convList("--awaiting-reply", "--fields", "member_count,is_top")
+	if !hasKey(rows[0], "member_count") || !hasKey(rows[0], "is_top") || !hasKey(rows[0], "awaiting_text") {
+		t.Fatalf("awaiting fields row = %v", rows[0])
+	}
+	m, rows = convList("--fields", "member_count,is_top,is_archived,owner_id,other_uid,create_at,last_modify")
+	ownerRow := map[string]map[string]any{}
+	for _, row := range rows {
+		ownerRow[strField(t, row, "cid")] = row
+	}
+	if strField(t, ownerRow[single], "other_uid") != testPeer || numField(t, ownerRow["g1"], "member_count") != 4 || !boolField(t, ownerRow["g1"], "is_top") || numField(t, ownerRow["g1"], "owner_id") != 77777777 {
+		t.Fatalf("fields conversations = %v", ownerRow)
+	}
+	if strField(t, ownerRow[single], "create_at") == "" || strField(t, ownerRow[single], "last_modify") == "" || !hasKey(ownerRow[single], "is_archived") {
+		t.Fatalf("conversation time fields = %v", ownerRow[single])
+	}
+	m, _ = convList("--unread-only")
+	if numField(t, m, "count") != 4 {
+		t.Fatalf("unread-only conversations = %v", m)
+	}
+	m, _ = convList("--unread-only", "--no-bots")
+	if numField(t, m, "count") != 3 {
+		t.Fatalf("unread-only no-bots conversations = %v", m)
+	}
+	m, _ = convList("--limit", "2")
+	if strField(t, m, "count") != "2 of 5 total" || len(asObjects(t, fieldOf(t, m, "conversations"))) != 2 {
+		t.Fatalf("conversations limit = %v", m)
+	}
+	assertHelpContains(t, m, "--offset 2")
+	m, rows = convList("--limit", "2", "--offset", "2")
+	if strField(t, m, "count") != "2 of 5 total" || len(rows) != 2 {
+		t.Fatalf("conversations offset = %v", m)
+	}
+	m, _ = runCLIError(t, home, 2, "conversations", "--data", dataDir, "--fields", "bogus")
+	assertError(t, m, "VALIDATION_ERROR", "合法字段")
+	for _, legal := range []string{"member_count", "is_top", "is_archived", "owner_id", "other_uid", "create_at", "last_modify"} {
+		if !strings.Contains(strField(t, m, "error"), legal) {
+			t.Fatalf("conversations invalid fields missing %s: %v", legal, m)
+		}
+	}
+	m, _ = runCLIError(t, home, 2, "conversations", "--data", dataDir, "--active-since", "nonsense")
+	assertError(t, m, "VALIDATION_ERROR", "时间")
 
-	if c := list(); c.Total != 5 || c.Conversations[0].CID != "g1" {
-		t.Fatalf("conversations = %+v", c)
+	m = runCLIObject(t, home, "unread", "--data", dataDir)
+	if numField(t, m, "count") != 4 {
+		t.Fatalf("unread = %v", m)
 	}
-	if c := list("--no-bots"); c.Total != 4 {
-		t.Fatalf("no-bots conversations = %+v", c)
+	unread := asObjects(t, fieldOf(t, m, "conversations"))
+	if strField(t, unread[0], "cid") != "g1" || !strings.Contains(strField(t, unread[0], "flags"), "@我") || strField(t, unread[0], "kind") != "project" {
+		t.Fatalf("unread first = %v", unread[0])
 	}
-	if c := list("--project-only"); c.Total != 2 {
-		t.Fatalf("project-only conversations = %+v", c)
-	}
-	if c := list("--include-archived"); c.Total != 6 || !c.Conversations[5].IsArchived {
-		t.Fatalf("include-archived conversations = %+v", c)
-	}
-	if c := list("--keyword", "老张"); c.Total != 1 || c.Conversations[0].CID != single {
-		t.Fatalf("alias keyword conversations = %+v", c)
-	}
-	if c := list("--keyword", "zhang"); c.Total != 1 || c.Conversations[0].CID != single {
-		t.Fatalf("pinyin keyword conversations = %+v", c)
-	}
-	if c := list("--no-top"); c.Total != 5 || c.Conversations[0].CID != single {
-		t.Fatalf("no-top conversations = %+v", c)
-	}
-	if c := list("--active-since", "today"); c.Total != 5 {
-		t.Fatalf("active-since conversations = %+v", c)
-	}
-	awaiting := list("--awaiting-reply")
-	if awaiting.Total != 2 {
-		t.Fatalf("awaiting conversations = %+v", awaiting)
-	}
-	reasons := map[string]string{}
-	for _, c := range awaiting.Conversations {
-		if c.Awaiting == nil {
-			t.Fatalf("missing awaiting detail: %+v", c)
+	for _, row := range unread {
+		if keys := keysOf(row); !keys["cid"] || !keys["kind"] || !keys["title"] || !keys["unread"] || !keys["flags"] || !keys["last_at"] || !keys["messages"] {
+			t.Fatalf("unread row keys = %v", keys)
 		}
-		reasons[c.CID] = c.Awaiting.Reason
-	}
-	if reasons["g1"] != "群里@我未回复" || reasons[single] != "单聊未回复" {
-		t.Fatalf("awaiting reasons = %+v", reasons)
-	}
-	stdout, _, code = runCLI(t, home, "conversations", "--data", dataDir, "--awaiting-reply", "--format", "text")
-	if code != 0 || !strings.Contains(stdout, "待回复") || !strings.Contains(stdout, "单聊追问") {
-		t.Fatalf("awaiting text exit=%d out=%s", code, stdout)
-	}
-	if c := list("--unread-only"); c.Total != 4 {
-		t.Fatalf("unread-only conversations = %+v", c)
-	}
-	if c := list("--unread-only", "--no-bots"); c.Total != 3 {
-		t.Fatalf("unread-only no-bots conversations = %+v", c)
-	}
-	if _, _, code := runCLI(t, home, "conversations", "--data", dataDir, "--active-since", "nonsense"); code != 2 {
-		t.Fatalf("bad active-since exit=%d", code)
-	}
-
-	stdout, stderr, code = runCLI(t, home, "unread", "--data", dataDir)
-	if code != 0 {
-		t.Fatalf("unread exit=%d stderr=%s", code, stderr)
-	}
-	var unread struct {
-		Total         int `json:"total"`
-		Conversations []struct {
-			CID        string `json:"cid"`
-			MentionsMe bool   `json:"mentions_me"`
-			Unread     int64  `json:"unread"`
-			Messages   []struct {
-				MID    int64  `json:"mid"`
-				IsMine bool   `json:"is_mine"`
-				Text   string `json:"text"`
-			} `json:"messages"`
-		} `json:"conversations"`
-	}
-	if err := json.Unmarshal([]byte(stdout), &unread); err != nil {
-		t.Fatal(err)
-	}
-	if unread.Total != 4 || unread.Conversations[0].CID != "g1" || !unread.Conversations[0].MentionsMe {
-		t.Fatalf("unread = %+v", unread)
-	}
-	for _, c := range unread.Conversations {
-		if len(c.Messages) == 0 {
-			t.Fatalf("unread %s has no messages", c.CID)
+		msgs := asObjects(t, fieldOf(t, row, "messages"))
+		if len(msgs) == 0 {
+			t.Fatalf("unread %s has no messages", strField(t, row, "cid"))
 		}
-		for _, m := range c.Messages {
-			if m.IsMine || m.MID == 0 {
-				t.Fatalf("unread message = %+v", m)
+		for _, mm := range msgs {
+			if keys := keysOf(mm); len(keys) != 4 || strField(t, mm, "sender") == "我" || numField(t, mm, "mid") == 0 || strField(t, mm, "at") == "" {
+				t.Fatalf("unread message = %v", mm)
 			}
 		}
 	}
-	stdout, _, code = runCLI(t, home, "unread", "--data", dataDir, "--max-messages", "1", "--no-bots")
-	if code != 0 || strings.Contains(stdout, `"cid": "`+testUID+":88888888") {
-		t.Fatalf("unread filtered exit=%d out=%s", code, stdout)
+	m = runCLIObject(t, home, "unread", "--data", dataDir, "--max-messages", "1", "--no-bots")
+	if numField(t, m, "count") != 3 {
+		t.Fatalf("unread filtered = %v", m)
 	}
-	if err := json.Unmarshal([]byte(stdout), &unread); err != nil || unread.Total != 3 {
-		t.Fatalf("unread filtered = %s (%v)", stdout, err)
-	}
-	for _, c := range unread.Conversations {
-		if len(c.Messages) != 1 {
-			t.Fatalf("unread max=1 = %+v", c)
+	for _, row := range asObjects(t, fieldOf(t, m, "conversations")) {
+		if strField(t, row, "cid") == testUID+":88888888" || len(asObjects(t, fieldOf(t, row, "messages"))) != 1 {
+			t.Fatalf("unread max=1 = %v", row)
 		}
 	}
-	stdout, _, code = runCLI(t, home, "unread", "--data", dataDir, "--format", "text")
-	if code != 0 || !strings.Contains(stdout, "@我") || !strings.Contains(stdout, "请查看") {
-		t.Fatalf("unread text exit=%d out=%s", code, stdout)
-	}
 
-	stdout, stderr, code = runCLI(t, home, "contacts", "老张", "--data", dataDir)
-	if code != 0 {
-		t.Fatalf("contacts exit=%d stderr=%s", code, stderr)
+	m = runCLIObject(t, home, "contacts", "--data", dataDir)
+	if numField(t, m, "count") != 3 {
+		t.Fatalf("contacts = %v", m)
 	}
-	var contacts struct {
-		Total    int `json:"total"`
-		Contacts []struct {
-			UID       int64    `json:"uid"`
-			Name      string   `json:"name"`
-			Alias     string   `json:"alias"`
-			Aliases   []string `json:"aliases"`
-			SingleCID string   `json:"single_cid"`
-			Groups    []struct {
-				CID   string `json:"cid"`
-				Title string `json:"title"`
-			} `json:"groups"`
-		} `json:"contacts"`
+	contacts := asObjects(t, fieldOf(t, m, "contacts"))
+	if keys := keysOf(contacts[0]); len(keys) != 4 || !keys["uid"] || !keys["name"] || !keys["single_cid"] || !keys["groups_count"] {
+		t.Fatalf("contact default keys = %v", keys)
 	}
-	if err := json.Unmarshal([]byte(stdout), &contacts); err != nil {
-		t.Fatal(err)
+	m = runCLIObject(t, home, "contacts", "老张", "--data", dataDir)
+	if numField(t, m, "count") != 1 {
+		t.Fatalf("contacts query = %v", m)
 	}
-	if contacts.Total != 1 || contacts.Contacts[0].UID != 77777777 || contacts.Contacts[0].Name != "张三" {
-		t.Fatalf("contacts = %+v", contacts)
+	peer := asObjects(t, fieldOf(t, m, "contacts"))[0]
+	if numField(t, peer, "uid") != 77777777 || strField(t, peer, "name") != "张三" || strField(t, peer, "single_cid") != single || numField(t, peer, "groups_count") != 1 {
+		t.Fatalf("peer contact = %v", peer)
 	}
-	peer := contacts.Contacts[0]
-	if peer.Alias != "阿三" || len(peer.Aliases) != 1 || peer.Aliases[0] != "老张" {
-		t.Fatalf("contact profile = %+v", peer)
+	if hasKey(peer, "alias") || hasKey(peer, "groups") {
+		t.Fatalf("contacts default leaked optional fields: %v", peer)
 	}
-	var rawContacts map[string]any
-	if err := json.Unmarshal([]byte(stdout), &rawContacts); err != nil {
-		t.Fatal(err)
+	m = runCLIObject(t, home, "contacts", "老张", "--data", dataDir, "--fields", "alias,aliases,groups")
+	peer = asObjects(t, fieldOf(t, m, "contacts"))[0]
+	if strField(t, peer, "alias") != "阿三" || strField(t, peer, "aliases") != "老张" || !strings.Contains(strField(t, peer, "groups"), "项目群(g1)") {
+		t.Fatalf("contact optional fields = %v", peer)
 	}
-	contactObj := rawContacts["contacts"].([]any)[0].(map[string]any)
-	for _, field := range []string{"nick", "pinyin", "is_bot", "mobile", "email"} {
-		if _, ok := contactObj[field]; ok {
-			t.Fatalf("contacts JSON leaked field %q: %s", field, stdout)
+	m = runCLIObject(t, home, "contacts", "--data", dataDir, "--no-bots")
+	if numField(t, m, "count") != 2 {
+		t.Fatalf("contacts no-bots = %v", m)
+	}
+	m = runCLIObject(t, home, "contacts", "--data", dataDir, "--limit", "1")
+	if strField(t, m, "count") != "1 of 3 total" || len(asObjects(t, fieldOf(t, m, "contacts"))) != 1 {
+		t.Fatalf("contacts limit = %v", m)
+	}
+	assertHelpContains(t, m, "--limit 0")
+	m = runCLIObject(t, home, "contacts", "不存在的人", "--data", dataDir)
+	if numField(t, m, "count") != 0 {
+		t.Fatalf("contacts empty count = %v", m)
+	}
+	if empty := strField(t, m, "contacts"); !strings.Contains(empty, "0 个匹配联系人") || !strings.Contains(empty, "query=不存在的人") {
+		t.Fatalf("contacts empty = %q", empty)
+	}
+	assertHelpContains(t, m, "sync")
+	m, _ = runCLIError(t, home, 2, "contacts", "--data", dataDir, "--fields", "bogus")
+	assertError(t, m, "VALIDATION_ERROR", "合法字段")
+	for _, legal := range []string{"groups", "alias", "aliases"} {
+		if !strings.Contains(strField(t, m, "error"), legal) {
+			t.Fatalf("contacts invalid fields missing %s: %v", legal, m)
 		}
 	}
-	if peer.SingleCID != single || len(peer.Groups) != 1 || peer.Groups[0].CID != "g1" {
-		t.Fatalf("contact relations = %+v", peer)
+
+	m = runCLIObject(t, home, "members", "g1", "--data", dataDir)
+	if numField(t, m, "count") != 3 || strField(t, m, "cid") != "g1" || strField(t, m, "title") != "项目群" {
+		t.Fatalf("members = %v", m)
 	}
-	stdout, _, code = runCLI(t, home, "contacts", "zhang", "--data", dataDir, "--format", "text")
-	if code != 0 || !strings.Contains(stdout, "张三") || !strings.Contains(stdout, "共同群:项目群") {
-		t.Fatalf("contacts text exit=%d out=%s", code, stdout)
+	members := asObjects(t, fieldOf(t, m, "members"))
+	if keys := keysOf(members[0]); len(keys) != 4 || !keys["uid"] || !keys["name"] || !keys["role"] || !keys["messages"] {
+		t.Fatalf("member default keys = %v", keys)
 	}
-	stdout, _, code = runCLI(t, home, "contacts", "--data", dataDir, "--no-bots")
-	if code != 0 {
-		t.Fatalf("contacts no-bots exit=%d", code)
+	owner := members[0]
+	if numField(t, owner, "uid") != 77777777 || numField(t, owner, "messages") != 2 || strField(t, owner, "role") != "负责人" || strField(t, owner, "name") != "张三" {
+		t.Fatalf("owner member = %v", owner)
 	}
-	if err := json.Unmarshal([]byte(stdout), &contacts); err != nil || contacts.Total != 2 {
-		t.Fatalf("contacts no-bots = %s (%v)", stdout, err)
+	m = runCLIObject(t, home, "members", "g1", "--data", dataDir, "--fields", "group_nick,is_owner,is_bot")
+	members = asObjects(t, fieldOf(t, m, "members"))
+	if strField(t, members[0], "group_nick") != "张三（项目）" || !boolField(t, members[0], "is_owner") || boolField(t, members[0], "is_bot") {
+		t.Fatalf("member optional = %v", members)
+	}
+	m = runCLIObject(t, home, "members", "g1", "--data", dataDir, "--keyword", "老王")
+	if numField(t, m, "count") != 1 || strField(t, asObjects(t, fieldOf(t, m, "members"))[0], "name") != "王五" {
+		t.Fatalf("members keyword = %v", m)
+	}
+	m = runCLIObject(t, home, "members", "g1", "--data", dataDir, "--limit", "1")
+	if strField(t, m, "count") != "1 of 3 total" || len(asObjects(t, fieldOf(t, m, "members"))) != 1 {
+		t.Fatalf("members limit = %v", m)
+	}
+	assertHelpContains(t, m, "members <cid> --limit 0")
+	m, _ = runCLIError(t, home, 2, "members", single, "--data", dataDir)
+	assertError(t, m, "VALIDATION_ERROR", "群聊")
+	m = runCLIObject(t, home, "members", "missing", "--data", dataDir)
+	if numField(t, m, "count") != 0 {
+		t.Fatalf("members missing = %v", m)
+	}
+	if empty := strField(t, m, "members"); !strings.Contains(empty, "0 个匹配成员") {
+		t.Fatalf("members empty = %q", empty)
+	}
+	m, _ = runCLIError(t, home, 2, "members", "g1", "--data", dataDir, "--fields", "bogus")
+	assertError(t, m, "VALIDATION_ERROR", "合法字段")
+	for _, legal := range []string{"group_nick", "alias", "aliases", "is_owner", "is_bot"} {
+		if !strings.Contains(strField(t, m, "error"), legal) {
+			t.Fatalf("members invalid fields missing %s: %v", legal, m)
+		}
+	}
+}
+
+func TestCLIMessageFlow(t *testing.T) {
+	home, dataDir := setupFeature(t)
+	single := testUID + ":77777777"
+
+	feed := func(args ...string) (map[string]any, []map[string]any) {
+		t.Helper()
+		m := runCLIObject(t, home, append([]string{"messages", "--data", dataDir}, args...)...)
+		rows := []map[string]any{}
+		if v, ok := m["messages"].([]any); ok {
+			rows = asObjects(t, v)
+		}
+		return m, rows
+	}
+	m, rows := feed()
+	if numField(t, m, "count") != 10 || len(rows) != 10 || numField(t, rows[0], "mid") != 13 {
+		t.Fatalf("cross feed = %v", m)
+	}
+	if numField(t, rows[1], "mid") != 3 || numField(t, rows[2], "mid") != 20 {
+		t.Fatalf("cross feed order = %v", rows)
+	}
+	if keys := keysOf(rows[0]); len(keys) != 6 || !keys["cid"] || !keys["conv"] {
+		t.Fatalf("cross feed columns = %v", keys)
+	}
+	m, rows = feed("--mentions-me")
+	if numField(t, m, "count") != 1 || numField(t, rows[0], "mid") != 13 || strField(t, rows[0], "text") != "@我 请查看" {
+		t.Fatalf("mentions-me = %v", m)
+	}
+	m, rows = feed("--mentions-all")
+	if numField(t, m, "count") != 1 || numField(t, rows[0], "mid") != 12 {
+		t.Fatalf("mentions-all = %v", m)
+	}
+	m, rows = feed("--sender", "王五", "--fields", "sender_id")
+	if numField(t, m, "count") != 3 {
+		t.Fatalf("sender = %v", m)
+	}
+	for _, row := range rows {
+		if numField(t, row, "sender_id") != 66666666 {
+			t.Fatalf("sender leaked %v", row)
+		}
+	}
+	m, _ = feed("--no-bots")
+	if numField(t, m, "count") != 9 {
+		t.Fatalf("no-bots feed = %v", m)
+	}
+	m, rows = feed("--limit", "2", "--offset", "1")
+	if strField(t, m, "count") != "2 of 10 total" || numField(t, rows[0], "mid") != 3 || numField(t, rows[1], "mid") != 20 {
+		t.Fatalf("feed paging = %v", m)
+	}
+	assertHelpContains(t, m, "--offset 3")
+	m, _ = feed("--from", "today")
+	if numField(t, m, "count") != 10 {
+		t.Fatalf("feed today = %v", m)
+	}
+	m, _ = feed("--date", "yesterday")
+	if numField(t, m, "count") != 0 {
+		t.Fatalf("feed yesterday = %v", m)
+	}
+	if empty := strField(t, m, "messages"); !strings.Contains(empty, "0 条匹配消息") || !strings.Contains(empty, "date=yesterday") {
+		t.Fatalf("feed empty = %q", empty)
+	}
+	assertHelpContains(t, m, "messages --from today")
+	m, rows = feed(single, "--limit", "1")
+	if strField(t, m, "count") != "1 of 3 total" || len(rows) != 1 || numField(t, rows[0], "mid") != 3 {
+		t.Fatalf("single paging = %v", m)
 	}
 
-	stdout, stderr, code = runCLI(t, home, "members", "g1", "--data", dataDir)
-	if code != 0 {
-		t.Fatalf("members exit=%d stderr=%s", code, stderr)
+	m = runCLIObject(t, home, "messages", "--data", dataDir, "--group-by-conv")
+	if numField(t, m, "count") != 10 {
+		t.Fatalf("grouped = %v", m)
 	}
-	var members struct {
-		Total   int    `json:"total"`
-		CID     string `json:"cid"`
-		Title   string `json:"title"`
-		Members []struct {
-			UID       int64  `json:"uid"`
-			Name      string `json:"name"`
-			GroupNick string `json:"group_nick"`
-			Role      string `json:"role"`
-			IsOwner   bool   `json:"is_owner"`
-			Messages  int64  `json:"messages"`
-		} `json:"members"`
+	groups := asObjects(t, fieldOf(t, m, "groups"))
+	if len(groups) != 5 {
+		t.Fatalf("grouped len=%d: %v", len(groups), groups)
 	}
-	if err := json.Unmarshal([]byte(stdout), &members); err != nil {
+	order := []string{single, testUID + ":88888888", "g1", "g2", "g3"}
+	for i, cid := range order {
+		if strField(t, groups[i], "cid") != cid {
+			t.Fatalf("group order[%d] = %s want %s", i, strField(t, groups[i], "cid"), cid)
+		}
+	}
+	if strField(t, groups[2], "title") != "项目群" || numField(t, groups[2], "count") != 4 || len(asObjects(t, fieldOf(t, groups[2], "messages"))) != 4 {
+		t.Fatalf("g1 group = %v", groups[2])
+	}
+	m = runCLIObject(t, home, "messages", "--data", dataDir, "--group-by-conv", "--no-bots")
+	groups = asObjects(t, fieldOf(t, m, "groups"))
+	if len(groups) != 4 {
+		t.Fatalf("grouped no-bots = %v", m)
+	}
+	for _, grp := range groups {
+		if strField(t, grp, "kind") == "bot" {
+			t.Fatalf("grouped no-bots leaked bot: %v", grp)
+		}
+	}
+
+	m = runCLIObject(t, home, "messages", "g1", "--data", dataDir, "--around", "12", "--context", "1")
+	if numField(t, m, "count") != 3 || numField(t, m, "around") != 12 {
+		t.Fatalf("around = %v", m)
+	}
+	aroundRows := asObjects(t, fieldOf(t, m, "messages"))
+	if numField(t, aroundRows[0], "mid") != 11 || numField(t, aroundRows[1], "mid") != 12 || numField(t, aroundRows[2], "mid") != 13 {
+		t.Fatalf("around rows = %v", aroundRows)
+	}
+	m, _ = feed(testUID+":88888888", "--around", "30", "--no-bots")
+	if numField(t, m, "count") != 0 {
+		t.Fatalf("around bot with --no-bots = %v", m)
+	}
+
+	m = runCLIObject(t, home, "messages", "g1", "--data", dataDir, "--fields", "sender_id,content_type,created_at,flags")
+	rows = asObjects(t, fieldOf(t, m, "messages"))
+	var mentionRow map[string]any
+	for _, row := range rows {
+		if numField(t, row, "mid") == 13 {
+			mentionRow = row
+		}
+	}
+	if mentionRow == nil || numField(t, mentionRow, "sender_id") != 66666666 || numField(t, mentionRow, "content_type") != 1 || numField(t, mentionRow, "created_at") == 0 || !strings.Contains(strField(t, mentionRow, "flags"), "@我") {
+		t.Fatalf("message optional fields = %v", mentionRow)
+	}
+	m, _ = runCLIError(t, home, 2, "messages", "g1", "--data", dataDir, "--fields", "bogus")
+	assertError(t, m, "VALIDATION_ERROR", "合法字段")
+	for _, legal := range []string{"sender_id", "content_type", "created_at", "quote", "card", "attachments", "images", "reactions", "at_ids", "flags"} {
+		if !strings.Contains(strField(t, m, "error"), legal) {
+			t.Fatalf("messages invalid fields missing %s: %v", legal, m)
+		}
+	}
+
+	searchList := func(args ...string) map[string]any {
+		t.Helper()
+		return runCLIObject(t, home, append([]string{"search", "--data", dataDir}, args...)...)
+	}
+	m = searchList("项目", "消息")
+	if numField(t, m, "count") != 1 || numField(t, asObjects(t, fieldOf(t, m, "messages"))[0], "mid") != 20 {
+		t.Fatalf("search AND = %v", m)
+	}
+	m = searchList(`"项目二消息"`)
+	if numField(t, m, "count") != 1 || numField(t, asObjects(t, fieldOf(t, m, "messages"))[0], "mid") != 20 {
+		t.Fatalf("search phrase = %v", m)
+	}
+	m = searchList("消息", "--sender", "王五")
+	if numField(t, m, "count") != 2 {
+		t.Fatalf("search sender = %v", m)
+	}
+	m = searchList("消息", "--type", "group")
+	if numField(t, m, "count") != 3 {
+		t.Fatalf("search type = %v", m)
+	}
+	m = searchList("消息", "--cid", "g1")
+	if numField(t, m, "count") != 1 || numField(t, asObjects(t, fieldOf(t, m, "messages"))[0], "mid") != 10 {
+		t.Fatalf("search cid = %v", m)
+	}
+	m = searchList("请查看", "--mentions-me")
+	if numField(t, m, "count") != 1 || numField(t, asObjects(t, fieldOf(t, m, "messages"))[0], "mid") != 13 {
+		t.Fatalf("search mentions = %v", m)
+	}
+	m = searchList("机器人", "--no-bots")
+	if numField(t, m, "count") != 0 {
+		t.Fatalf("search no-bots = %v", m)
+	}
+	if empty := strField(t, m, "messages"); !strings.Contains(empty, "0 条匹配消息") || !strings.Contains(empty, "no-bots") {
+		t.Fatalf("search no-bots empty = %q", empty)
+	}
+	m = searchList("机器人")
+	if numField(t, m, "count") != 1 || numField(t, asObjects(t, fieldOf(t, m, "messages"))[0], "mid") != 30 {
+		t.Fatalf("search bot = %v", m)
+	}
+	m = searchList("请查看", "--fields", "sender_id,flags")
+	row := asObjects(t, fieldOf(t, m, "messages"))[0]
+	if numField(t, row, "sender_id") != 66666666 || !strings.Contains(strField(t, row, "flags"), "@我") {
+		t.Fatalf("search fields = %v", row)
+	}
+
+	today := time.Now().Format("2006-01-02")
+	m, _ = feed("--from", today+" 10:00", "--to", today+" 10:03")
+	if numField(t, m, "count") != 9 {
+		t.Fatalf("minute window = %v", m)
+	}
+	start := time.Date(time.Now().Year(), time.Now().Month(), time.Now().Day(), 10, 0, 30, 0, time.Local)
+	m, _ = feed("--from", start.Format(time.RFC3339), "--to", start.Add(2*time.Minute).Format(time.RFC3339))
+	if numField(t, m, "count") != 7 {
+		t.Fatalf("rfc3339 window = %v", m)
+	}
+	m = searchList("消息", "--from", today+" 10:00", "--to", today+" 10:03")
+	if numField(t, m, "count") != 3 {
+		t.Fatalf("search minute window = %v", m)
+	}
+}
+
+func TestCLIHelpAndValidation(t *testing.T) {
+	home, dataDir := setupFeature(t)
+	single := testUID + ":77777777"
+
+	for _, tc := range []struct {
+		args []string
+		want []string
+	}{
+		{[]string{"--help"}, []string{"命令:", "contacts", "TOON", "--verbose", "--fields"}},
+		{[]string{"messages", "--help"}, []string{"--around", "--group-by-conv", "时间格式 T", "--context N", "--fields", "--full"}},
+		{[]string{"search", "--help"}, []string{"引号", "AND", "--sender", "--mentions-me", "--fields"}},
+		{[]string{"conversations", "--help"}, []string{"--awaiting-reply", "--include-archived", "--no-top", "--fields", "--full"}},
+		{[]string{"unread", "--help"}, []string{"--max-messages", "未读", "--full"}},
+		{[]string{"contacts", "--help"}, []string{"QUERY", "共同群", "--fields"}},
+		{[]string{"members", "--help"}, []string{"群昵称", "发言次数", "--fields"}},
+		{[]string{"status", "--help"}, []string{"快照路径", "同步时间", "--fields"}},
+		{[]string{"version", "--help"}, []string{"用法:", "输出版本号", "--verbose"}},
+		{[]string{"help", "version"}, []string{"用法:", "输出版本号"}},
+		{[]string{"sync", "--help"}, []string{"--force", "指纹"}},
+		{[]string{"help", "search"}, []string{"引号", "时间格式 T"}},
+		{[]string{"message", "--help"}, []string{"<cid>", "<mid>", "--full", "flags"}},
+	} {
+		stdout, stderr, code := runCLI(t, home, tc.args...)
+		if code != 0 || stderr != "" {
+			t.Fatalf("%v exit=%d stderr=%s", tc.args, code, stderr)
+		}
+		for _, want := range tc.want {
+			if !strings.Contains(stdout, want) {
+				t.Fatalf("%v help missing %q: %s", tc.args, want, stdout)
+			}
+		}
+		if strings.Contains(stdout, "--format") {
+			t.Fatalf("%v help still mentions --format: %s", tc.args, stdout)
+		}
+	}
+
+	bad := [][]string{
+		{"messages", "--data", dataDir, "--around", "12"},
+		{"messages", "--data", dataDir, "--around", "12", "--date", "today"},
+		{"messages", "--data", dataDir, "--date", todayArg(), "--from", "today"},
+		{"messages", "--data", dataDir, "--context", "-1", single},
+		{"members", "--data", dataDir},
+		{"members", "--data", dataDir, single},
+		{"contacts", "--data", dataDir, "a", "b"},
+		{"unread", "--data", dataDir, "--max-messages", "-2"},
+		{"search", "--data", dataDir, "--type", "all", "x"},
+		{"search", "--data", dataDir, "--from", "nonsense", "x"},
+		{"conversations", "--data", dataDir, "--type", "all"},
+		{"messages", "--data", dataDir, "--limit", "1", "--offset", "-1"},
+		{"message", "--data", dataDir, "g1"},
+		{"message", "--data", dataDir, "g1", "abc"},
+	}
+	for _, args := range bad {
+		m, _ := runCLIError(t, home, 2, args...)
+		assertError(t, m, "VALIDATION_ERROR", "")
+		if _, ok := m["help"]; !ok {
+			t.Fatalf("%v missing help: %v", args, m)
+		}
+	}
+	m, _ := runCLIError(t, home, 1, "messages", "g1", "--data", dataDir, "--around", "999", "--context", "1")
+	assertError(t, m, "NOT_FOUND", "未找到")
+	assertHelpContains(t, m, "messages <cid> --sync")
+	m, _ = runCLIError(t, home, 2, "help", "nope")
+	assertError(t, m, "VALIDATION_ERROR", "未知命令")
+	m, _ = runCLIError(t, home, 2, "nope")
+	assertError(t, m, "VALIDATION_ERROR", "未知命令")
+	assertHelpContains(t, m, "可用命令")
+	m, _ = runCLIError(t, home, 2, "--nope")
+	assertError(t, m, "VALIDATION_ERROR", "未知参数")
+	m, out := runCLIError(t, home, 2, "conversations", "--data", dataDir, "--foo")
+	assertError(t, m, "VALIDATION_ERROR", "未知参数")
+	if !strings.Contains(out, "conversations 合法参数:") || !strings.Contains(out, "--keyword") || !strings.Contains(out, "全局参数:") || !strings.Contains(out, "--data") || !strings.Contains(out, "--verbose") {
+		t.Fatalf("unknown flag help missing legal params: %s", out)
+	}
+
+	for _, args := range [][]string{
+		{"conversations", "--data", dataDir, "-v"},
+		{"sync", "--data", dataDir, "-v"},
+		{"version", "-v"},
+		{"messages", "g1", "--data", dataDir, "-v"},
+	} {
+		m, _ := runCLIError(t, home, 2, args...)
+		assertError(t, m, "VALIDATION_ERROR", "`-v` 已用于查看版本，调试日志请用 `--verbose`")
+		assertHelpContains(t, m, "全局参数")
+		if args[0] != "version" {
+			assertHelpContains(t, m, "合法参数")
+		}
+	}
+	for _, args := range [][]string{
+		{"conversations", "--data", dataDir, "--format", "text"},
+		{"version", "--format", "json"},
+		{"--format", "text", "version"},
+		{"messages", "g1", "--data", dataDir, "--format=json"},
+	} {
+		m, _ := runCLIError(t, home, 2, args...)
+		assertError(t, m, "VALIDATION_ERROR", "`--format` 已移除，现统一输出 TOON")
+	}
+
+	fresh := filepath.Join(t.TempDir(), "fresh")
+	m, _ = runCLIError(t, home, 3, "status", "--data", fresh)
+	assertError(t, m, "NO_SNAPSHOT", "尚未同步")
+	assertHelpContains(t, m, "dingtalk-reader sync --data "+fresh)
+	if _, err := os.Stat(fresh); !os.IsNotExist(err) {
+		t.Fatalf("status no snapshot created data dir: %v", err)
+	}
+
+	m, _ = runCLIError(t, home, 2, "conversations", "--data", fresh, "--fields", "bad")
+	assertError(t, m, "VALIDATION_ERROR", "合法字段")
+	if _, err := os.Stat(fresh); !os.IsNotExist(err) {
+		t.Fatalf("invalid fields touched vault: %v", err)
+	}
+	m, _ = runCLIError(t, home, 2, "conversations", "--data", fresh, "--foo")
+	assertError(t, m, "VALIDATION_ERROR", "未知参数")
+	if _, err := os.Stat(fresh); !os.IsNotExist(err) {
+		t.Fatalf("unknown flag touched vault: %v", err)
+	}
+	// 不存在的 mid 是 NOT_FOUND，不是空态
+	m, _ = runCLIError(t, home, 1, "message", "g1", "424242", "--data", dataDir)
+	assertError(t, m, "NOT_FOUND", "未找到指定消息")
+}
+
+func TestCLIUsage(t *testing.T) {
+	home := t.TempDir()
+	dataDir := filepath.Join(t.TempDir(), "data")
+
+	m, _ := runCLIError(t, home, 2, "messages", "--data", dataDir, "--around", "1")
+	assertError(t, m, "VALIDATION_ERROR", "cid")
+	m, _ = runCLIError(t, home, 2, "conversations", "--data", dataDir, "--format", "xml")
+	assertError(t, m, "VALIDATION_ERROR", "`--format` 已移除，现统一输出 TOON")
+	m, _ = runCLIError(t, home, 2, "nope")
+	assertError(t, m, "VALIDATION_ERROR", "未知命令")
+	stdout, stderr, code := runCLI(t, home, "version")
+	if code != 0 || stderr != "" || strings.TrimSpace(stdout) == "" || strings.Contains(stdout, ":") {
+		t.Fatalf("version exit=%d out=%q stderr=%s", code, stdout, stderr)
+	}
+}
+
+func TestCLIOptionParsing(t *testing.T) {
+	home := t.TempDir()
+	createV2(t, home)
+	dataDir := filepath.Join(t.TempDir(), "data")
+	runCLIObject(t, home, "sync", "--data", dataDir)
+
+	for _, literal := range []string{"--help", "--version"} {
+		m := runCLIObject(t, home, "search", "--data", dataDir, "--", literal)
+		if numField(t, m, "count") != 0 {
+			t.Fatalf("search -- %s = %v", literal, m)
+		}
+	}
+	stdout, _, code := runCLI(t, home, "conversations", "--data", dataDir, "--help")
+	if code != 0 || !strings.Contains(stdout, "用法:") {
+		t.Fatalf("option --help exit=%d out=%s", code, stdout)
+	}
+	plainOut, _, plainCode := runCLI(t, home, "version")
+	if plainCode != 0 {
+		t.Fatalf("version exit=%d out=%q", plainCode, plainOut)
+	}
+	plain := strings.TrimSpace(plainOut)
+	for _, args := range [][]string{
+		{"-v"},
+		{"-V"},
+		{"--version"},
+		{"--data", dataDir, "version"},
+	} {
+		out, stderr, code := runCLI(t, home, args...)
+		if code != 0 || strings.TrimSpace(out) != plain {
+			t.Fatalf("%v exit=%d out=%q want=%q stderr=%s", args, code, out, plain, stderr)
+		}
+	}
+	for _, args := range [][]string{
+		{"version", "--version"},
+		{"conversations", "--data", dataDir, "--version"},
+		{"messages", "g1", "--data", dataDir, "--version"},
+	} {
+		m, _ := runCLIError(t, home, 2, args...)
+		assertError(t, m, "VALIDATION_ERROR", "未知参数")
+	}
+	stdout, stderr, code := runCLI(t, home, "--data", dataDir, "version", "--help")
+	if code != 0 || !strings.Contains(stdout, "用法:") || !strings.Contains(stdout, "输出版本号") {
+		t.Fatalf("version global help exit=%d out=%s stderr=%s", code, stdout, stderr)
+	}
+	m, _ := runCLIError(t, home, 1, "messages", "g1", "--data", dataDir, "--uid", "11111111")
+	assertError(t, m, "UID_MISMATCH", "UID")
+	assertHelpContains(t, m, "sync")
+}
+
+func gitOutput(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func copyWorkingTree(t *testing.T, dst string) {
+	t.Helper()
+	src := moduleRoot()
+	err := filepath.WalkDir(src, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		if rel == ".git" || strings.HasPrefix(rel, ".git"+string(filepath.Separator)) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(target, data, 0o644)
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if members.Total != 3 || members.CID != "g1" || members.Title != "项目群" {
-		t.Fatalf("members = %+v", members)
+}
+
+func buildCLI(t *testing.T, dir, bin string) {
+	t.Helper()
+	cmd := exec.Command("go", "build", "-trimpath", "-o", bin, "./cmd/dingtalk-reader")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v\n%s", err, out)
 	}
-	if !members.Members[0].IsOwner || members.Members[0].UID != 77777777 || members.Members[0].Messages != 2 {
-		t.Fatalf("owner member = %+v", members.Members[0])
+}
+
+type versionOutput struct {
+	Version   string
+	Commit    string
+	Date      string
+	GoVersion string
+	Dirty     bool
+}
+
+func gitVersionOutput(t *testing.T, repo string, dirty bool) versionOutput {
+	t.Helper()
+	head := gitOutput(t, repo, "rev-parse", "HEAD")
+	commitTime, err := time.Parse(time.RFC3339, gitOutput(t, repo, "show", "-s", "--format=%cI", "HEAD"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if members.Members[0].GroupNick != "张三（项目）" || members.Members[0].Role != "负责人" {
-		t.Fatalf("owner member profile = %+v", members.Members[0])
+	commitTime = commitTime.UTC()
+	want := versionOutput{
+		Version:   "0.0.0-" + commitTime.Format("20060102150405") + "-" + head[:12],
+		Commit:    head[:7],
+		Date:      commitTime.Format(time.RFC3339),
+		GoVersion: runtime.Version(),
+		Dirty:     dirty,
 	}
-	stdout, _, code = runCLI(t, home, "members", "g1", "--data", dataDir, "--keyword", "老王", "--format", "text")
-	if code != 0 || !strings.Contains(stdout, "王五") || !strings.Contains(stdout, "发言1") {
-		t.Fatalf("members keyword exit=%d out=%s", code, stdout)
+	if dirty {
+		want.Version += "+dirty"
 	}
-	_, stderr, code = runCLI(t, home, "members", single, "--data", dataDir)
-	if code != 2 || !strings.Contains(stderr, "群聊") {
-		t.Fatalf("members single exit=%d stderr=%s", code, stderr)
+	return want
+}
+
+func assertVersionText(t *testing.T, bin, home string, want versionOutput) {
+	t.Helper()
+	plain, stderr, code := runBinary(t, bin, home, "version")
+	if code != 0 || strings.Count(plain, "\n") != 1 || strings.TrimSpace(plain) != want.Version {
+		t.Fatalf("version exit=%d out=%q want=%q stderr=%s", code, plain, want.Version, stderr)
+	}
+	for _, args := range [][]string{{"-v"}, {"-V"}, {"--version"}} {
+		out, stderr, code := runBinary(t, bin, home, args...)
+		if code != 0 || strings.TrimSpace(out) != want.Version {
+			t.Fatalf("%v exit=%d out=%q want=%q stderr=%s", args, code, out, want.Version, stderr)
+		}
+	}
+	verbose, stderr, code := runBinary(t, bin, home, "version", "--verbose")
+	wantVerbose := want.Version + " (commit " + want.Commit + ", built " + want.Date + ", " + runtime.Version() + ")\n"
+	if code != 0 || verbose != wantVerbose {
+		t.Fatalf("version --verbose exit=%d out=%q want=%q stderr=%s", code, verbose, wantVerbose, stderr)
+	}
+	out, stderr, code := runBinary(t, bin, home, "version", "-v")
+	if code != 2 || stderr != "" {
+		t.Fatalf("version -v exit=%d out=%s stderr=%s", code, out, stderr)
+	}
+	m := decodeTOON(t, out)
+	assertError(t, m, "VALIDATION_ERROR", "`-v` 已用于查看版本，调试日志请用 `--verbose`")
+	out, stderr, code = runBinary(t, bin, home, "version", "--format", "json")
+	if code != 2 || stderr != "" {
+		t.Fatalf("version --format exit=%d out=%s stderr=%s", code, out, stderr)
+	}
+	m = decodeTOON(t, out)
+	assertError(t, m, "VALIDATION_ERROR", "`--format` 已移除，现统一输出 TOON")
+}
+
+func TestCLIVersion(t *testing.T) {
+	home := t.TempDir()
+	repo := t.TempDir()
+	copyWorkingTree(t, repo)
+	gitOutput(t, repo, "init", "-q")
+	gitOutput(t, repo, "add", "-A")
+	gitOutput(t, repo, "-c", "user.name=e2e", "-c", "user.email=e2e@example.com", "commit", "-qm", "init")
+
+	cleanBin := filepath.Join(t.TempDir(), "clean")
+	buildCLI(t, repo, cleanBin)
+	assertVersionText(t, cleanBin, home, gitVersionOutput(t, repo, false))
+
+	versionGo := filepath.Join(repo, "cmd", "dingtalk-reader", "version.go")
+	data, err := os.ReadFile(versionGo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(versionGo, append(data, []byte("\nvar dirtyProbe = true\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dirtyBin := filepath.Join(t.TempDir(), "dirty")
+	buildCLI(t, repo, dirtyBin)
+	assertVersionText(t, dirtyBin, home, gitVersionOutput(t, repo, true))
+
+	archive := t.TempDir()
+	copyWorkingTree(t, archive)
+	archiveBin := filepath.Join(t.TempDir(), "archive")
+	buildCLI(t, archive, archiveBin)
+	plain, stderr, code := runBinary(t, archiveBin, home, "version")
+	if code != 0 || strings.TrimSpace(plain) != "dev" {
+		t.Fatalf("no-vcs version exit=%d out=%q stderr=%s", code, plain, stderr)
+	}
+	verbose, stderr, code := runBinary(t, archiveBin, home, "version", "--verbose")
+	wantNoVCSVerbose := "dev (commit unknown, built unknown, " + runtime.Version() + ")\n"
+	if code != 0 || verbose != wantNoVCSVerbose {
+		t.Fatalf("no-vcs version --verbose exit=%d out=%q want=%q stderr=%s", code, verbose, wantNoVCSVerbose, stderr)
+	}
+
+	injected := filepath.Join(t.TempDir(), "dingtalk-reader-injected")
+	build := exec.Command("go", "build", "-trimpath", "-ldflags",
+		"-s -w -X main.version=0.2.0 -X main.commit=abc1234 -X main.date=2026-01-02T03:04:05Z",
+		"-o", injected, "./cmd/dingtalk-reader")
+	build.Dir = moduleRoot()
+	build.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("injected build failed: %v\n%s", err, out)
+	}
+	assertVersionText(t, injected, home, versionOutput{
+		Version:   "0.2.0",
+		Commit:    "abc1234",
+		Date:      "2026-01-02T03:04:05Z",
+		GoVersion: runtime.Version(),
+	})
+}
+
+func TestCLITextCardAndActionLinks(t *testing.T) {
+	home := t.TempDir()
+	createLinksV3(t, home)
+	dataDir := filepath.Join(t.TempDir(), "data")
+	runCLIObject(t, home, "sync", "--data", dataDir)
+	m := runCLIObject(t, home, "messages", "g1", "--data", dataDir)
+	var joined strings.Builder
+	for _, row := range asObjects(t, fieldOf(t, m, "messages")) {
+		joined.WriteString(strField(t, row, "text"))
+		joined.WriteString("\n")
+	}
+	for _, want := range []string{
+		"【互动卡片】投票卡片",
+		"[链接: https://example.com/poll]",
+		"【小程序卡片】周报卡片",
+		"[链接: https://example.com/card]",
+		"待办",
+		"处理审批",
+		"[链接: https://example.com/single]",
+		"按钮操作",
+		"[链接: https://example.com/button]",
+	} {
+		if !strings.Contains(joined.String(), want) {
+			t.Fatalf("messages missing %q: %s", want, joined.String())
+		}
+	}
+}
+
+func TestCLIMessageDetail(t *testing.T) {
+	home := t.TempDir()
+	createV3(t, home)
+	dataDir := filepath.Join(t.TempDir(), "data")
+	runCLIObject(t, home, "sync", "--data", dataDir)
+
+	m := runCLIObject(t, home, "message", "g1", "4", "--data", dataDir)
+	if numField(t, m, "mid") != 4 || strField(t, m, "cid") != "g1" || strField(t, m, "text") != "这条已撤回" {
+		t.Fatalf("recalled message = %v", m)
+	}
+	if !strings.Contains(strField(t, m, "flags"), "已撤回") {
+		t.Fatalf("recalled flags = %v", m)
+	}
+	if hasKey(m, "help") {
+		t.Fatalf("short message detail should omit help: %v", m)
+	}
+
+	m = runCLIObject(t, home, "message", "g1", "8", "--data", dataDir)
+	if !strings.Contains(strField(t, m, "text"), "回复正文") || !strings.Contains(strField(t, m, "text"), "引用 张三") {
+		t.Fatalf("quote message text = %v", m)
+	}
+	quote := mapField(t, m, "quote")
+	if strField(t, quote, "sender_name") != "张三" || !strings.Contains(strField(t, quote, "text"), "群消息正文") {
+		t.Fatalf("quote metadata = %v", quote)
+	}
+
+	m = runCLIObject(t, home, "message", "g1", "9", "--data", dataDir)
+	if !strings.Contains(strField(t, m, "text"), "周报卡片") {
+		t.Fatalf("card text = %v", m)
+	}
+	card := mapField(t, m, "card")
+	if strField(t, card, "title") != "周报卡片" || strField(t, card, "url") != "https://example.com/card" {
+		t.Fatalf("card metadata = %v", card)
+	}
+
+	m = runCLIObject(t, home, "message", "g1", "16", "--data", dataDir)
+	atts := asObjects(t, fieldOf(t, m, "attachments"))
+	if len(atts) != 1 || strField(t, atts[0], "filename") != "附件.txt" {
+		t.Fatalf("attachments metadata = %v", atts)
+	}
+	reactions := mapField(t, m, "reactions")
+	if numField(t, reactions, "emotion_count") != 1 {
+		t.Fatalf("reactions metadata = %v", reactions)
+	}
+
+	m = runCLIObject(t, home, "message", "g1", "13", "--data", dataDir)
+	images := asObjects(t, fieldOf(t, m, "images"))
+	if len(images) != 1 || strField(t, images[0], "local_path") == "" {
+		t.Fatalf("images metadata = %v", images)
+	}
+	if !strings.Contains(strField(t, m, "text"), "图集 [图片(原图): ") {
+		t.Fatalf("images text = %v", m)
+	}
+
+	m, _ = runCLIError(t, home, 1, "message", "g1", "99999", "--data", dataDir)
+	assertError(t, m, "NOT_FOUND", "未找到指定消息")
+	assertHelpContains(t, m, "messages <cid> --around <mid>")
+
+	freshData := filepath.Join(t.TempDir(), "fresh")
+	m = runCLIObject(t, home, "message", testUID+":"+testPeer, "1", "--data", freshData, "--sync")
+	if numField(t, m, "mid") != 1 {
+		t.Fatalf("message --sync = %v", m)
+	}
+}
+
+func TestCLITruncation(t *testing.T) {
+	home, dataDir := setupFeature(t)
+	single := testUID + ":77777777"
+	longText := strings.Repeat("长", 350)
+	longerText := strings.Repeat("更", 1200)
+	db, err := sqlitex.Open(snapshotPath(t, dataDir), "mode=rw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(time.Now().Year(), time.Now().Month(), time.Now().Day(), 10, 0, 0, 0, time.Local).UnixMilli()
+	insertLong := func(mid int64, cid, sender, text string) {
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+			mid, cid, sender, base+int64(mid)*1000, `{"text":"`+text+`"}`)
+	}
+	insertLong(200, "g1", "77777777", longText)
+	insertLong(201, "g1", "77777777", longerText)
+	execSQL(t, db, `INSERT INTO tbmsg_000 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+		202, single, "77777777", base+400000, `{"text":"`+longText+`"}`)
+	execSQL(t, db, `UPDATE tbconversation SET unreadCount = 4 WHERE cid = ?`, single)
+	execSQL(t, db, "PRAGMA wal_checkpoint(TRUNCATE)")
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	m := runCLIObject(t, home, "messages", "g1", "--data", dataDir)
+	var row200 map[string]any
+	for _, row := range asObjects(t, fieldOf(t, m, "messages")) {
+		if numField(t, row, "mid") == 200 {
+			row200 = row
+		}
+	}
+	if row200 == nil {
+		t.Fatalf("long message missing: %v", m)
+	}
+	text := strField(t, row200, "text")
+	if !strings.HasSuffix(text, "... (已截断，共 350 字)") || len([]rune(strings.TrimSuffix(text, "... (已截断，共 350 字)"))) != 300 {
+		t.Fatalf("truncated list text = %q", text)
+	}
+	assertHelpContains(t, m, "messages <cid> --full")
+
+	m = runCLIObject(t, home, "messages", "g1", "--data", dataDir, "--full")
+	for _, row := range asObjects(t, fieldOf(t, m, "messages")) {
+		if numField(t, row, "mid") == 200 && strField(t, row, "text") != longText {
+			t.Fatalf("--full message text not full")
+		}
+	}
+
+	m = runCLIObject(t, home, "search", "长", "--data", dataDir)
+	var searchRow map[string]any
+	for _, row := range asObjects(t, fieldOf(t, m, "messages")) {
+		if numField(t, row, "mid") == 200 {
+			searchRow = row
+		}
+	}
+	if searchRow == nil || !strings.HasSuffix(strField(t, searchRow, "text"), "... (已截断，共 350 字)") {
+		t.Fatalf("search truncation = %v", searchRow)
+	}
+	assertHelpContains(t, m, `search "<关键词>" --full`)
+
+	m = runCLIObject(t, home, "message", "g1", "201", "--data", dataDir)
+	if text := strField(t, m, "text"); !strings.HasSuffix(text, "... (已截断，共 1200 字)") {
+		t.Fatalf("detail truncation = %q", text[len(text)-40:])
+	}
+	assertHelpContains(t, m, "message <cid> <mid> --full")
+	m = runCLIObject(t, home, "message", "g1", "201", "--data", dataDir, "--full")
+	if strField(t, m, "text") != longerText || hasKey(m, "help") {
+		t.Fatalf("detail --full self-contained = %v", m)
+	}
+
+	m = runCLIObject(t, home, "unread", "--data", dataDir)
+	foundLong := false
+	for _, conv := range asObjects(t, fieldOf(t, m, "conversations")) {
+		for _, mm := range asObjects(t, fieldOf(t, conv, "messages")) {
+			if strings.HasSuffix(strField(t, mm, "text"), "... (已截断，共 350 字)") {
+				foundLong = true
+			}
+		}
+	}
+	if !foundLong {
+		t.Fatalf("unread did not truncate long text: %v", m)
+	}
+	assertHelpContains(t, m, "unread --full")
+	m = runCLIObject(t, home, "unread", "--data", dataDir, "--full")
+	for _, conv := range asObjects(t, fieldOf(t, m, "conversations")) {
+		for _, mm := range asObjects(t, fieldOf(t, conv, "messages")) {
+			if strField(t, mm, "text") == longText {
+				foundLong = false
+			}
+		}
+	}
+	if foundLong {
+		t.Fatalf("unread --full still truncated")
+	}
+
+	m = runCLIObject(t, home, "conversations", "--data", dataDir, "--awaiting-reply")
+	var awaitingSingle map[string]any
+	for _, row := range asObjects(t, fieldOf(t, m, "conversations")) {
+		if strField(t, row, "cid") == single {
+			awaitingSingle = row
+		}
+	}
+	if awaitingSingle == nil || !strings.HasSuffix(strField(t, awaitingSingle, "awaiting_text"), "... (已截断，共 350 字)") {
+		t.Fatalf("awaiting truncation = %v", awaitingSingle)
+	}
+	assertHelpContains(t, m, "conversations --awaiting-reply --full")
+	m = runCLIObject(t, home, "conversations", "--data", dataDir, "--awaiting-reply", "--full")
+	for _, row := range asObjects(t, fieldOf(t, m, "conversations")) {
+		if strField(t, row, "cid") == single && strField(t, row, "awaiting_text") != longText {
+			t.Fatalf("awaiting --full not full")
+		}
 	}
 }
 
 func TestCLIAwaitingFilters(t *testing.T) {
 	home, dataDir := setupFeature(t)
-	stdout, stderr, code := runCLI(t, home, "status", "--data", dataDir)
-	if code != 0 {
-		t.Fatalf("status exit=%d stderr=%s", code, stderr)
-	}
-	var snap struct {
-		Snapshot string `json:"snapshot"`
-	}
-	if err := json.Unmarshal([]byte(stdout), &snap); err != nil {
-		t.Fatal(err)
-	}
-	db, err := sqlitex.Open(snap.Snapshot, "mode=rw")
+	db, err := sqlitex.Open(snapshotPath(t, dataDir), "mode=rw")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1691,474 +2290,75 @@ func TestCLIAwaitingFilters(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	type awaitingConv struct {
-		CID      string `json:"cid"`
-		Awaiting *struct {
-			LastMID int64 `json:"last_mid"`
-		} `json:"awaiting"`
-	}
-	list := func(args ...string) (int, map[string]awaitingConv) {
+	list := func(args ...string) (int64, map[string]map[string]any) {
 		t.Helper()
-		stdout, stderr, code := runCLI(t, home, append([]string{"conversations", "--data", dataDir}, args...)...)
-		if code != 0 {
-			t.Fatalf("conversations %v exit=%d stderr=%s", args, code, stderr)
+		m := runCLIObject(t, home, append([]string{"conversations", "--data", dataDir}, args...)...)
+		byCID := map[string]map[string]any{}
+		for _, row := range asObjects(t, fieldOf(t, m, "conversations")) {
+			byCID[strField(t, row, "cid")] = row
 		}
-		var out struct {
-			Total         int            `json:"total"`
-			Conversations []awaitingConv `json:"conversations"`
-		}
-		if err := json.Unmarshal([]byte(stdout), &out); err != nil {
-			t.Fatal(err)
-		}
-		byCID := map[string]awaitingConv{}
-		for _, c := range out.Conversations {
-			byCID[c.CID] = c
-		}
-		return out.Total, byCID
+		return numField(t, m, "count"), byCID
 	}
 
 	total, byCID := list("--awaiting-reply")
 	if total != 3 {
-		t.Fatalf("default awaiting total=%d convs=%+v", total, byCID)
+		t.Fatalf("default awaiting total=%d convs=%v", total, byCID)
 	}
-	if c, ok := byCID["g2"]; !ok || c.Awaiting == nil || c.Awaiting.LastMID != 81 {
-		t.Fatalf("system message counted as my reply: %+v", byCID)
+	if _, ok := byCID["g2"]; !ok || strField(t, byCID["g2"], "awaiting_sender") != "王五" {
+		t.Fatalf("g2 awaiting missing: %v", byCID)
 	}
 	if _, ok := byCID["g4"]; ok {
-		t.Fatalf("archived awaiting leaked without --include-archived: %+v", byCID)
+		t.Fatalf("archived awaiting leaked: %v", byCID)
 	}
 	if _, ok := byCID[testUID+":88888888"]; ok {
-		t.Fatalf("bot awaiting leaked by default: %+v", byCID)
+		t.Fatalf("bot awaiting leaked: %v", byCID)
 	}
 	for _, cid := range []string{"g5", "g6", "g7"} {
 		if _, ok := byCID[cid]; ok {
-			t.Fatalf("filtered awaiting leaked %s: %+v", cid, byCID)
+			t.Fatalf("filtered awaiting leaked %s: %v", cid, byCID)
 		}
 	}
-
 	total, byCID = list("--awaiting-reply", "--include-archived")
 	if total != 4 {
-		t.Fatalf("awaiting include-archived total=%d convs=%+v", total, byCID)
-	}
-	if c, ok := byCID["g4"]; !ok || c.Awaiting == nil || c.Awaiting.LastMID != 80 {
-		t.Fatalf("archived awaiting missing with --include-archived: %+v", byCID)
-	}
-
-	total, byCID = list("--awaiting-reply", "--no-bots")
-	if total != 3 {
-		t.Fatalf("awaiting no-bots total=%d convs=%+v", total, byCID)
-	}
-	if _, ok := byCID[testUID+":88888888"]; ok {
-		t.Fatalf("bot awaiting leaked with --no-bots: %+v", byCID)
-	}
-
-	total, byCID = list("--awaiting-reply", "--include-archived", "--no-bots")
-	if total != 4 {
-		t.Fatalf("awaiting include-archived no-bots total=%d convs=%+v", total, byCID)
+		t.Fatalf("awaiting include-archived total=%d convs=%v", total, byCID)
 	}
 	if _, ok := byCID["g4"]; !ok {
-		t.Fatalf("archived awaiting missing with combined filters: %+v", byCID)
+		t.Fatalf("archived awaiting missing: %v", byCID)
 	}
-
+	total, byCID = list("--awaiting-reply", "--no-bots")
+	if total != 3 {
+		t.Fatalf("awaiting no-bots total=%d convs=%v", total, byCID)
+	}
+	if _, ok := byCID[testUID+":88888888"]; ok {
+		t.Fatalf("bot awaiting leaked with no-bots: %v", byCID)
+	}
+	total, byCID = list("--awaiting-reply", "--include-archived", "--no-bots")
+	if total != 4 {
+		t.Fatalf("awaiting combined total=%d convs=%v", total, byCID)
+	}
+	if _, ok := byCID["g4"]; !ok {
+		t.Fatalf("archived awaiting missing combined: %v", byCID)
+	}
 	total, byCID = list("--awaiting-reply", "--awaiting-since", "all")
 	if total != 4 {
-		t.Fatalf("awaiting-since all total=%d convs=%+v", total, byCID)
+		t.Fatalf("awaiting-since all total=%d convs=%v", total, byCID)
 	}
-	if c, ok := byCID["g5"]; !ok || c.Awaiting == nil || c.Awaiting.LastMID != 83 {
-		t.Fatalf("awaiting-since all missing old mention: %+v", byCID)
+	if _, ok := byCID["g5"]; !ok {
+		t.Fatalf("awaiting-since all missing old mention: %v", byCID)
 	}
 	for _, cid := range []string{"g6", "g7"} {
 		if _, ok := byCID[cid]; ok {
-			t.Fatalf("awaiting-since all leaked noise %s: %+v", cid, byCID)
+			t.Fatalf("awaiting-since all leaked noise %s: %v", cid, byCID)
 		}
 	}
 	for _, since := range []string{"2020-01-01", "-30"} {
 		total, byCID = list("--awaiting-reply", "--awaiting-since", since)
 		if total != 4 {
-			t.Fatalf("awaiting-since %s total=%d convs=%+v", since, total, byCID)
+			t.Fatalf("awaiting-since %s total=%d convs=%v", since, total, byCID)
 		}
 		if _, ok := byCID["g5"]; !ok {
-			t.Fatalf("awaiting-since %s missing old mention: %+v", since, byCID)
+			t.Fatalf("awaiting-since %s missing old mention: %v", since, byCID)
 		}
-	}
-}
-
-func TestCLIMessageFlow(t *testing.T) {
-	home, dataDir := setupFeature(t)
-	single := testUID + ":77777777"
-
-	type msgList struct {
-		Total    int `json:"total"`
-		Messages []struct {
-			MID               int64  `json:"mid"`
-			CID               string `json:"cid"`
-			Text              string `json:"text"`
-			SenderID          int64  `json:"sender_id"`
-			ConversationTitle string `json:"conversation_title"`
-		} `json:"messages"`
-	}
-	runList := func(args ...string) msgList {
-		t.Helper()
-		stdout, stderr, code := runCLI(t, home, append([]string{"messages", "--data", dataDir}, args...)...)
-		if code != 0 {
-			t.Fatalf("messages %v exit=%d stderr=%s", args, code, stderr)
-		}
-		var out msgList
-		if err := json.Unmarshal([]byte(stdout), &out); err != nil {
-			t.Fatalf("%v: %v (%s)", args, err, stdout)
-		}
-		return out
-	}
-
-	feed := runList()
-	if feed.Total != 10 || len(feed.Messages) != 10 || feed.Messages[0].MID != 13 {
-		t.Fatalf("cross feed = %+v", feed)
-	}
-	if feed.Messages[1].MID != 3 || feed.Messages[2].MID != 20 {
-		t.Fatalf("cross feed order = %+v", feed.Messages)
-	}
-	stdout, _, code := runCLI(t, home, "messages", "--data", dataDir, "--format", "text")
-	if code != 0 || !strings.Contains(stdout, "[项目群]") || !strings.Contains(stdout, "cid=g1") {
-		t.Fatalf("cross feed text exit=%d out=%s", code, stdout)
-	}
-	if feed := runList("--mentions-me"); feed.Total != 1 || feed.Messages[0].MID != 13 {
-		t.Fatalf("mentions-me = %+v", feed)
-	}
-	if feed := runList("--mentions-me", "--limit", "1"); feed.Total != 1 || len(feed.Messages) != 1 || feed.Messages[0].MID != 13 {
-		t.Fatalf("mentions-me paging = %+v", feed)
-	}
-	if feed := runList("--mentions-me", "--limit", "1", "--offset", "1"); feed.Total != 1 || len(feed.Messages) != 0 {
-		t.Fatalf("mentions-me offset = %+v", feed)
-	}
-	if feed := runList("--mentions-all"); feed.Total != 1 || feed.Messages[0].MID != 12 {
-		t.Fatalf("mentions-all = %+v", feed)
-	}
-	if feed := runList("--sender", "王五"); feed.Total != 3 {
-		t.Fatalf("sender = %+v", feed)
-	}
-	for _, m := range runList("--sender", "王五").Messages {
-		if m.SenderID != 66666666 {
-			t.Fatalf("sender leaked %+v", m)
-		}
-	}
-	if feed := runList("--no-bots"); feed.Total != 9 {
-		t.Fatalf("no-bots feed = %+v", feed)
-	}
-	if feed := runList("--limit", "2", "--offset", "1"); feed.Total != 10 || feed.Messages[0].MID != 3 || feed.Messages[1].MID != 20 {
-		t.Fatalf("feed paging = %+v", feed)
-	}
-	if feed := runList("--from", "today"); feed.Total != 10 {
-		t.Fatalf("feed today = %+v", feed)
-	}
-	if feed := runList("--date", "yesterday"); feed.Total != 0 {
-		t.Fatalf("feed yesterday = %+v", feed)
-	}
-
-	if feed := runList(single, "--limit", "1"); feed.Total != 3 || len(feed.Messages) != 1 || feed.Messages[0].MID != 3 {
-		t.Fatalf("single paging = %+v", feed)
-	}
-
-	stdout, _, code = runCLI(t, home, "messages", "--data", dataDir, "--group-by-conv")
-	if code != 0 {
-		t.Fatalf("group-by-conv exit=%d", code)
-	}
-	var grouped struct {
-		Total  int `json:"total"`
-		Groups []struct {
-			CID      string `json:"cid"`
-			Title    string `json:"title"`
-			Type     string `json:"type"`
-			Messages []struct {
-				MID int64 `json:"mid"`
-			} `json:"messages"`
-		} `json:"groups"`
-	}
-	if err := json.Unmarshal([]byte(stdout), &grouped); err != nil {
-		t.Fatal(err)
-	}
-	if grouped.Total != 10 || len(grouped.Groups) != 5 {
-		t.Fatalf("grouped = %+v", grouped)
-	}
-	order := []string{single, testUID + ":88888888", "g1", "g2", "g3"}
-	for i, cid := range order {
-		if grouped.Groups[i].CID != cid {
-			t.Fatalf("group order[%d] = %s, want %s (%+v)", i, grouped.Groups[i].CID, cid, grouped.Groups)
-		}
-	}
-	if grouped.Groups[2].Title != "项目群" || len(grouped.Groups[2].Messages) != 4 {
-		t.Fatalf("g1 group = %+v", grouped.Groups[2])
-	}
-	stdout, _, code = runCLI(t, home, "messages", "--data", dataDir, "--group-by-conv", "--no-bots", "--format", "text")
-	if code != 0 || strings.Contains(stdout, "机器人播报") || !strings.Contains(stdout, "[项目群] 项目群") {
-		t.Fatalf("grouped text exit=%d out=%s", code, stdout)
-	}
-
-	stdout, _, code = runCLI(t, home, "messages", "g1", "--data", dataDir, "--around", "12", "--context", "1")
-	if code != 0 {
-		t.Fatalf("around exit=%d", code)
-	}
-	var around struct {
-		Total    int   `json:"total"`
-		Around   int64 `json:"around"`
-		Messages []struct {
-			MID int64 `json:"mid"`
-		} `json:"messages"`
-	}
-	if err := json.Unmarshal([]byte(stdout), &around); err != nil {
-		t.Fatal(err)
-	}
-	if around.Total != 3 || around.Around != 12 || around.Messages[1].MID != 12 {
-		t.Fatalf("around = %+v", around)
-	}
-	stdout, _, code = runCLI(t, home, "messages", "g1", "--data", dataDir, "--around", "12", "--context", "1", "--format", "text")
-	if code != 0 || !strings.Contains(stdout, "▶ [#12]") {
-		t.Fatalf("around text exit=%d out=%s", code, stdout)
-	}
-	if feed := runList(testUID+":88888888", "--around", "30", "--no-bots"); feed.Total != 0 || len(feed.Messages) != 0 {
-		t.Fatalf("around bot with --no-bots = %+v", feed)
-	}
-
-	type searchList struct {
-		Total    int `json:"total"`
-		Messages []struct {
-			MID  int64  `json:"mid"`
-			CID  string `json:"cid"`
-			Text string `json:"text"`
-		} `json:"messages"`
-	}
-	runSearch := func(args ...string) searchList {
-		t.Helper()
-		stdout, stderr, code := runCLI(t, home, append([]string{"search", "--data", dataDir}, args...)...)
-		if code != 0 {
-			t.Fatalf("search %v exit=%d stderr=%s", args, code, stderr)
-		}
-		var out searchList
-		if err := json.Unmarshal([]byte(stdout), &out); err != nil {
-			t.Fatalf("%v: %v (%s)", args, err, stdout)
-		}
-		return out
-	}
-
-	if found := runSearch("项目", "消息"); found.Total != 1 || found.Messages[0].MID != 20 {
-		t.Fatalf("search AND = %+v", found)
-	}
-	if found := runSearch(`"项目二消息"`); found.Total != 1 || found.Messages[0].MID != 20 {
-		t.Fatalf("search phrase = %+v", found)
-	}
-	if found := runSearch("消息", "--sender", "王五"); found.Total != 2 {
-		t.Fatalf("search sender = %+v", found)
-	}
-	if found := runSearch("消息", "--type", "group"); found.Total != 3 {
-		t.Fatalf("search type = %+v", found)
-	}
-	if found := runSearch("消息", "--cid", "g1"); found.Total != 1 || found.Messages[0].MID != 10 {
-		t.Fatalf("search cid = %+v", found)
-	}
-	if found := runSearch("请查看", "--mentions-me"); found.Total != 1 || found.Messages[0].MID != 13 {
-		t.Fatalf("search mentions = %+v", found)
-	}
-	if found := runSearch("机器人", "--no-bots"); found.Total != 0 {
-		t.Fatalf("search no-bots = %+v", found)
-	}
-	if found := runSearch("机器人"); found.Total != 1 || found.Messages[0].MID != 30 {
-		t.Fatalf("search bot = %+v", found)
-	}
-
-	today := time.Now().Format("2006-01-02")
-	if feed := runList("--from", today+" 10:00", "--to", today+" 10:03"); feed.Total != 9 {
-		t.Fatalf("minute window = %+v", feed)
-	}
-	start := time.Date(time.Now().Year(), time.Now().Month(), time.Now().Day(), 10, 0, 30, 0, time.Local)
-	if feed := runList("--from", start.Format(time.RFC3339), "--to", start.Add(2*time.Minute).Format(time.RFC3339)); feed.Total != 7 {
-		t.Fatalf("rfc3339 window = %+v", feed)
-	}
-	if found := runSearch("消息", "--from", today+" 10:00", "--to", today+" 10:03"); found.Total != 3 {
-		t.Fatalf("search minute window = %+v", found)
-	}
-	stdout, statusStderr, code := runCLI(t, home, "status", "--data", dataDir)
-	if code != 0 {
-		t.Fatalf("status exit=%d stderr=%s", code, statusStderr)
-	}
-	var snap struct {
-		Snapshot string `json:"snapshot"`
-	}
-	if err := json.Unmarshal([]byte(stdout), &snap); err != nil {
-		t.Fatal(err)
-	}
-	db, err := sqlitex.Open(snap.Snapshot, "mode=rw")
-	if err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now()
-	for _, m := range []struct {
-		mid int64
-		at  time.Time
-	}{
-		{50, now.Add(-45 * time.Minute)},
-		{51, now.Add(-15 * time.Minute)},
-	} {
-		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
-			m.mid, "rel-window", "77777777", m.at.UnixMilli(), `{"text":"相对窗口"}`)
-	}
-	execSQL(t, db, "PRAGMA wal_checkpoint(TRUNCATE)")
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if feed := runList("rel-window", "--from", "-30m"); feed.Total != 1 || len(feed.Messages) != 1 || feed.Messages[0].MID != 51 {
-		t.Fatalf("relative window = %+v", feed)
-	}
-	if feed := runList("rel-window", "--from", "-1h"); feed.Total != 2 {
-		t.Fatalf("relative wider window = %+v", feed)
-	}
-
-	stdout, _, code = runCLI(t, home, "search", "请查看", "--data", dataDir, "--format", "text")
-	if code != 0 || !strings.Contains(stdout, "[#13]") || !strings.Contains(stdout, "cid=g1") {
-		t.Fatalf("search text mid exit=%d out=%s", code, stdout)
-	}
-	stdout, _, code = runCLI(t, home, "search", "消息", "--data", dataDir)
-	if code != 0 {
-		t.Fatalf("search json exit=%d", code)
-	}
-	if !strings.Contains(stdout, `"mid": 10`) {
-		t.Fatalf("search json mid missing: %s", stdout)
-	}
-}
-
-func TestCLIHelpAndValidation(t *testing.T) {
-	home, dataDir := setupFeature(t)
-	single := testUID + ":77777777"
-
-	for _, tc := range []struct {
-		args []string
-		want []string
-	}{
-		{[]string{"--help"}, []string{"命令:", "contacts", "时间格式 T", "--format json|text"}},
-		{[]string{"messages", "--help"}, []string{"--around", "--group-by-conv", "时间格式 T", "--context N"}},
-		{[]string{"search", "--help"}, []string{"引号", "AND", "--sender", "--mentions-me"}},
-		{[]string{"conversations", "--help"}, []string{"--awaiting-reply", "--include-archived", "--no-top"}},
-		{[]string{"unread", "--help"}, []string{"--max-messages", "未读"}},
-		{[]string{"contacts", "--help"}, []string{"QUERY", "共同群"}},
-		{[]string{"members", "--help"}, []string{"群昵称", "发言次数"}},
-		{[]string{"status", "--help"}, []string{"快照路径", "同步时间"}},
-		{[]string{"version", "--help"}, []string{"用法:", "输出版本号"}},
-		{[]string{"help", "version"}, []string{"用法:", "输出版本号"}},
-		{[]string{"sync", "--help"}, []string{"--force", "指纹"}},
-		{[]string{"help", "search"}, []string{"引号", "时间格式 T"}},
-	} {
-		stdout, stderr, code := runCLI(t, home, tc.args...)
-		if code != 0 {
-			t.Fatalf("%v exit=%d stderr=%s", tc.args, code, stderr)
-		}
-		for _, want := range tc.want {
-			if !strings.Contains(stdout, want) {
-				t.Fatalf("%v help missing %q: %s", tc.args, want, stdout)
-			}
-		}
-	}
-
-	bad := [][]string{
-		{"messages", "--data", dataDir, "--around", "12"},
-		{"messages", "--data", dataDir, "--around", "12", "--date", "today"},
-		{"messages", "--data", dataDir, "--date", todayArg(), "--from", "today"},
-		{"messages", "--data", dataDir, "--context", "-1", single},
-		{"members", "--data", dataDir},
-		{"contacts", "--data", dataDir, "a", "b"},
-		{"unread", "--data", dataDir, "--max-messages", "-2"},
-		{"search", "--data", dataDir, "--type", "all", "x"},
-		{"search", "--data", dataDir, "--from", "nonsense", "x"},
-		{"conversations", "--data", dataDir, "--type", "all"},
-	}
-	for _, args := range bad {
-		_, stderr, code := runCLI(t, home, args...)
-		if code != 2 {
-			t.Fatalf("%v exit=%d stderr=%s", args, code, stderr)
-		}
-	}
-	_, stderr, code := runCLI(t, home, "messages", "g1", "--data", dataDir, "--around", "999", "--context", "1")
-	if code != 1 || !strings.Contains(stderr, "未找到") {
-		t.Fatalf("missing mid exit=%d stderr=%s", code, stderr)
-	}
-	fresh := filepath.Join(t.TempDir(), "fresh")
-	_, stderr, code = runCLI(t, home, "status", "--data", fresh)
-	if code != 3 || !strings.Contains(stderr, "尚未同步") {
-		t.Fatalf("status no snapshot exit=%d stderr=%s", code, stderr)
-	}
-	if _, err := os.Stat(fresh); !os.IsNotExist(err) {
-		t.Fatalf("status created data dir: %v", err)
-	}
-}
-
-func TestCLITextCardAndActionLinks(t *testing.T) {
-	home := t.TempDir()
-	createLinksV3(t, home)
-	dataDir := filepath.Join(t.TempDir(), "data")
-	if _, stderr, code := runCLI(t, home, "sync", "--data", dataDir); code != 0 {
-		t.Fatalf("sync exit=%d stderr=%s", code, stderr)
-	}
-	stdout, stderr, code := runCLI(t, home, "messages", "g1", "--data", dataDir, "--format", "text")
-	if code != 0 {
-		t.Fatalf("text messages exit=%d stderr=%s", code, stderr)
-	}
-	for _, want := range []string{
-		"【互动卡片】投票卡片",
-		"[链接: https://example.com/poll]",
-		"【小程序卡片】周报卡片",
-		"[链接: https://example.com/card]",
-		"待办",
-		"处理审批",
-		"[链接: https://example.com/single]",
-		"按钮操作",
-		"[链接: https://example.com/button]",
-	} {
-		if !strings.Contains(stdout, want) {
-			t.Fatalf("text messages missing %q: %s", want, stdout)
-		}
-	}
-	stdout, stderr, code = runCLI(t, home, "messages", "g1", "--data", dataDir)
-	if code != 0 {
-		t.Fatalf("json messages exit=%d stderr=%s", code, stderr)
-	}
-	var msgs struct {
-		Messages []struct {
-			Text string `json:"text"`
-		} `json:"messages"`
-	}
-	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil {
-		t.Fatal(err)
-	}
-	for _, m := range msgs.Messages {
-		if strings.Contains(m.Text, "[链接:") || strings.Contains(m.Text, "https://example.com/") {
-			t.Fatalf("json text unexpectedly contains link: %q", m.Text)
-		}
-	}
-}
-
-func todayArg() string {
-	return time.Now().Format("2006-01-02")
-}
-
-func TestCLINewFlagsHelpAndValidation(t *testing.T) {
-	home, dataDir := setupFeature(t)
-	for _, tc := range []struct {
-		args []string
-		want []string
-	}{
-		{[]string{"messages", "--help"}, []string{"--include-recalled"}},
-		{[]string{"search", "--help"}, []string{"--include-recalled"}},
-		{[]string{"conversations", "--help"}, []string{"--awaiting-since"}},
-	} {
-		stdout, stderr, code := runCLI(t, home, tc.args...)
-		if code != 0 {
-			t.Fatalf("%v exit=%d stderr=%s", tc.args, code, stderr)
-		}
-		for _, want := range tc.want {
-			if !strings.Contains(stdout, want) {
-				t.Fatalf("%v help missing %q: %s", tc.args, want, stdout)
-			}
-		}
-	}
-	if _, stderr, code := runCLI(t, home, "conversations", "--data", dataDir, "--awaiting-reply", "--awaiting-since", "nonsense"); code != 2 {
-		t.Fatalf("invalid awaiting-since exit=%d stderr=%s", code, stderr)
 	}
 }
 
@@ -2169,11 +2369,16 @@ func TestCLIAwaitingSinceValidationBeforeSnapshot(t *testing.T) {
 		{"conversations", "--data", dataDir, "--awaiting-since", "nonsense"},
 		{"conversations", "--data", dataDir, "--awaiting-since", ""},
 		{"conversations", "--data", dataDir, "--awaiting-since", "nonsense", "--sync"},
+		{"conversations", "--data", dataDir, "--active-since", "nonsense"},
+		{"messages", "g1", "--data", dataDir, "--date", "nonsense"},
+		{"messages", "g1", "--data", dataDir, "--from", "nonsense"},
+		{"search", "x", "--data", dataDir, "--from", "nonsense"},
+		{"messages", "--data", dataDir, "--around", "1"},
+		{"conversations", "--data", dataDir, "--fields", "bogus"},
+		{"conversations", "--data", dataDir, "--unknown"},
 	} {
-		_, stderr, code := runCLI(t, home, args...)
-		if code != 2 {
-			t.Fatalf("%v exit=%d stderr=%s", args, code, stderr)
-		}
+		m, _ := runCLIError(t, home, 2, args...)
+		assertError(t, m, "VALIDATION_ERROR", "")
 	}
 	if _, err := os.Stat(dataDir); !os.IsNotExist(err) {
 		t.Fatalf("validation created data dir: %v", err)
@@ -2184,82 +2389,42 @@ func TestCLIRecalledFlag(t *testing.T) {
 	home := t.TempDir()
 	createV3(t, home)
 	dataDir := filepath.Join(t.TempDir(), "data")
-	if _, stderr, code := runCLI(t, home, "sync", "--data", dataDir); code != 0 {
-		t.Fatalf("sync exit=%d stderr=%s", code, stderr)
-	}
-	var msgs struct {
-		Messages []struct {
-			ID           int64  `json:"mid"`
-			RecallStatus int    `json:"recall_status"`
-			Text         string `json:"text"`
-		} `json:"messages"`
-	}
-	stdout, stderr, code := runCLI(t, home, "messages", "g1", "--data", dataDir)
-	if code != 0 {
-		t.Fatalf("messages exit=%d stderr=%s", code, stderr)
-	}
-	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil {
-		t.Fatal(err)
-	}
-	for _, m := range msgs.Messages {
-		if m.ID == 4 || m.RecallStatus != 0 {
-			t.Fatalf("default messages exposed recalled: %+v", msgs.Messages)
+	runCLIObject(t, home, "sync", "--data", dataDir)
+	m := runCLIObject(t, home, "messages", "g1", "--data", dataDir)
+	for _, row := range asObjects(t, fieldOf(t, m, "messages")) {
+		if numField(t, row, "mid") == 4 {
+			t.Fatalf("default messages exposed recalled: %v", row)
 		}
 	}
-	stdout, stderr, code = runCLI(t, home, "messages", "g1", "--data", dataDir, "--include-recalled")
-	if code != 0 {
-		t.Fatalf("messages --include-recalled exit=%d stderr=%s", code, stderr)
-	}
-	msgs.Messages = nil
-	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil {
-		t.Fatal(err)
-	}
+	m = runCLIObject(t, home, "messages", "g1", "--data", dataDir, "--include-recalled", "--fields", "flags")
 	found := false
-	for _, m := range msgs.Messages {
-		if m.ID == 4 && m.RecallStatus == 1 && m.Text == "这条已撤回" {
-			found = true
+	for _, row := range asObjects(t, fieldOf(t, m, "messages")) {
+		if numField(t, row, "mid") == 4 {
+			found = strings.Contains(strField(t, row, "flags"), "已撤回") && strField(t, row, "text") == "这条已撤回"
 		}
 	}
 	if !found {
-		t.Fatalf("include-recalled messages missing recalled row: %+v", msgs.Messages)
+		t.Fatalf("include-recalled missing recalled row: %v", m)
 	}
-	stdout, stderr, code = runCLI(t, home, "messages", "g1", "--data", dataDir, "--include-recalled", "--format", "text")
-	if code != 0 || !strings.Contains(stdout, "[已撤回]") || !strings.Contains(stdout, "这条已撤回") {
-		t.Fatalf("text recalled message exit=%d out=%s stderr=%s", code, stdout, stderr)
+	m = runCLIObject(t, home, "search", "这条已撤回", "--data", dataDir)
+	if numField(t, m, "count") != 0 {
+		t.Fatalf("default search leaked recalled: %v", m)
 	}
-	var search struct {
-		Total int `json:"total"`
+	m = runCLIObject(t, home, "search", "这条已撤回", "--data", dataDir, "--include-recalled")
+	if numField(t, m, "count") != 1 {
+		t.Fatalf("include-recalled search = %v", m)
 	}
-	stdout, stderr, code = runCLI(t, home, "search", "这条已撤回", "--data", dataDir)
-	if code != 0 || json.Unmarshal([]byte(stdout), &search) != nil || search.Total != 0 {
-		t.Fatalf("default search exit=%d out=%s stderr=%s", code, stdout, stderr)
-	}
-	stdout, stderr, code = runCLI(t, home, "search", "这条已撤回", "--data", dataDir, "--include-recalled")
-	if code != 0 || json.Unmarshal([]byte(stdout), &search) != nil || search.Total != 1 {
-		t.Fatalf("include-recalled search exit=%d out=%s stderr=%s", code, stdout, stderr)
-	}
-	if _, stderr, code = runCLI(t, home, "messages", "g1", "--data", dataDir, "--around", "4", "--context", "1"); code != 1 || !strings.Contains(stderr, "未找到") {
-		t.Fatalf("default around recalled exit=%d stderr=%s", code, stderr)
-	}
-	stdout, stderr, code = runCLI(t, home, "messages", "g1", "--data", dataDir, "--around", "4", "--context", "1", "--include-recalled")
-	if code != 0 || !strings.Contains(stdout, "这条已撤回") {
-		t.Fatalf("include-recalled around exit=%d out=%s stderr=%s", code, stdout, stderr)
+	m, _ = runCLIError(t, home, 1, "messages", "g1", "--data", dataDir, "--around", "4", "--context", "1")
+	assertError(t, m, "NOT_FOUND", "未找到")
+	m = runCLIObject(t, home, "messages", "g1", "--data", dataDir, "--around", "4", "--context", "1", "--include-recalled")
+	if !strings.Contains(strField(t, asObjects(t, fieldOf(t, m, "messages"))[1], "text"), "这条已撤回") {
+		t.Fatalf("include-recalled around = %v", m)
 	}
 }
 
 func TestCLIRichTextQuoteFullOriginal(t *testing.T) {
 	home, dataDir := setupFeature(t)
-	stdout, stderr, code := runCLI(t, home, "status", "--data", dataDir)
-	if code != 0 {
-		t.Fatalf("status exit=%d stderr=%s", code, stderr)
-	}
-	var snap struct {
-		Snapshot string `json:"snapshot"`
-	}
-	if err := json.Unmarshal([]byte(stdout), &snap); err != nil {
-		t.Fatal(err)
-	}
-	db, err := sqlitex.Open(snap.Snapshot, "mode=rw")
+	db, err := sqlitex.Open(snapshotPath(t, dataDir), "mode=rw")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2275,153 +2440,117 @@ func TestCLIRichTextQuoteFullOriginal(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	stdout, stderr, code = runCLI(t, home, "messages", "g1", "--data", dataDir)
-	if code != 0 {
-		t.Fatalf("messages exit=%d stderr=%s", code, stderr)
-	}
-	var msgs struct {
-		Messages []struct {
-			ID   int64  `json:"mid"`
-			Text string `json:"text"`
-		} `json:"messages"`
-	}
-	if err := json.Unmarshal([]byte(stdout), &msgs); err != nil {
-		t.Fatal(err)
-	}
-	want := "> 要上线的数据集：\n> Varisk：/mnt/genos100-new/integrated_expansion_20261109_v1/dataset.parquet\n\n#### 请核对列表"
+	m := runCLIObject(t, home, "messages", "g1", "--data", dataDir)
+	want := "> 要上线的数据集： > Varisk：/mnt/genos100-new/integrated_expansion_20261109_v1/dataset.parquet #### 请核对列表"
 	found := false
-	for _, m := range msgs.Messages {
-		if m.ID == 41 {
-			found = m.Text == want
+	for _, row := range asObjects(t, fieldOf(t, m, "messages")) {
+		if numField(t, row, "mid") == 41 {
+			found = strField(t, row, "text") == want
 		}
 	}
 	if !found {
-		t.Fatalf("rich text quote full original missing: %+v", msgs.Messages)
+		t.Fatalf("rich text quote full original missing: %v", asObjects(t, fieldOf(t, m, "messages")))
 	}
-	var search struct {
-		Total int `json:"total"`
-	}
-	stdout, stderr, code = runCLI(t, home, "search", "integrated_expansion_20261109_v1", "--data", dataDir)
-	if code != 0 || json.Unmarshal([]byte(stdout), &search) != nil || search.Total != 2 {
-		t.Fatalf("search full rich quote exit=%d out=%s stderr=%s", code, stdout, stderr)
+	m = runCLIObject(t, home, "search", "integrated_expansion_20261109_v1", "--data", dataDir)
+	if numField(t, m, "count") != 2 {
+		t.Fatalf("search full rich quote = %v", m)
 	}
 }
 
-func TestCLISnapshotStaleWarningWithDingTalkDir(t *testing.T) {
+func TestCLISnapshotStaleSignal(t *testing.T) {
 	home := t.TempDir()
 	acct := filepath.Join(t.TempDir(), testUID+"_v2")
 	plain := filepath.Join(t.TempDir(), "plain.db")
 	rawDB, _, _ := buildPlain(t, plain, false, testUID)
 	mustWrite(t, filepath.Join(acct, "DBFiles", "dingtalk.db"), encryptPages([]byte(testV2Key), rawDB))
 	dataDir := filepath.Join(t.TempDir(), "data")
-	stdout, stderr, code := runCLI(t, home, "sync", "--data", dataDir, "--dingtalk-dir", acct)
-	if code != 0 {
-		t.Fatalf("sync exit=%d stderr=%s", code, stderr)
+	out, stderr, code := runCLI(t, home, "sync", "--data", dataDir, "--dingtalk-dir", acct)
+	if code != 0 || stderr != "" {
+		t.Fatalf("sync exit=%d stderr=%s out=%s", code, stderr, out)
 	}
-	if strings.Contains(stdout, acct) || strings.Contains(stderr, acct) {
-		t.Fatalf("sync leaked source path out=%s stderr=%s", stdout, stderr)
+	syncOut := decodeTOON(t, out)
+	if help := helpList(t, syncOut); len(help) == 0 || !strings.Contains(strings.Join(help, " "), "--dingtalk-dir") {
+		t.Fatalf("sync help did not pass through explicit --dingtalk-dir: %v", help)
 	}
-	statePath := filepath.Join(dataDir, "sync_state.json")
-	b, err := os.ReadFile(statePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var legacy map[string]any
-	if err := json.Unmarshal(b, &legacy); err != nil {
-		t.Fatal(err)
-	}
-	for k, v := range legacy {
-		if s, ok := v.(string); ok && filepath.Clean(s) == filepath.Clean(acct) {
-			delete(legacy, k)
-		}
-	}
-	if legacy["fingerprint"] == nil {
-		t.Fatalf("legacy state lost fingerprint: %s", b)
-	}
-	b, err = json.MarshalIndent(legacy, "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(statePath, b, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	stdout, stderr, code = runCLI(t, home, "sync", "--data", dataDir, "--dingtalk-dir", acct)
-	if code != 0 {
-		t.Fatalf("second sync exit=%d stderr=%s", code, stderr)
-	}
-	var res struct {
-		Skipped bool `json:"skipped"`
-	}
-	if err := json.Unmarshal([]byte(stdout), &res); err != nil || !res.Skipped {
-		t.Fatalf("second sync not skipped: out=%s err=%v", stdout, err)
-	}
-	if strings.Contains(stdout, acct) || strings.Contains(stderr, acct) {
-		t.Fatalf("skipped sync leaked source path out=%s stderr=%s", stdout, stderr)
-	}
-	if _, stderr, code = runCLI(t, home, "conversations", "--data", dataDir); code != 0 || strings.Contains(stderr, "提示") {
-		t.Fatalf("fresh conversations exit=%d stderr=%s", code, stderr)
+	m := runCLIObject(t, home, "conversations", "--data", dataDir)
+	if hasKey(m, "stale") {
+		t.Fatalf("fresh conversations has stale: %v", m)
 	}
 	source := filepath.Join(acct, "DBFiles", "dingtalk.db")
 	future := time.Now().Add(time.Hour)
 	if err := os.Chtimes(source, future, future); err != nil {
 		t.Fatal(err)
 	}
-	stdout, stderr, code = runCLI(t, home, "conversations", "--data", dataDir)
-	if code != 0 || !strings.Contains(stderr, "提示") {
-		t.Fatalf("stale conversations exit=%d out=%s stderr=%s", code, stdout, stderr)
+	out, stderr, code = runCLI(t, home, "conversations", "--data", dataDir)
+	if code != 0 || stderr != "" {
+		t.Fatalf("stale conversations exit=%d stderr=%s out=%s", code, stderr, out)
 	}
-	if strings.Contains(stdout, acct) || strings.Contains(stderr, acct) {
-		t.Fatalf("stale conversations leaked source path out=%s stderr=%s", stdout, stderr)
+	if strings.Contains(out, acct) {
+		t.Fatalf("stale conversations leaked recorded source path: %s", out)
 	}
-	var tmp struct {
-		Conversations []json.RawMessage `json:"conversations"`
+	m = decodeTOON(t, out)
+	if !boolField(t, m, "stale") {
+		t.Fatalf("stale conversations = %v", m)
 	}
-	if err := json.Unmarshal([]byte(stdout), &tmp); err != nil {
-		t.Fatalf("stale stdout is not pure JSON: %v: %s", err, stdout)
+	assertHelpContains(t, m, "dingtalk-reader sync --data "+dataDir)
+	out, stderr, code = runCLI(t, home, "status", "--data", dataDir)
+	if code != 0 || stderr != "" || strings.Contains(out, acct) {
+		t.Fatalf("stale status exit=%d stderr=%s out=%s", code, stderr, out)
 	}
-	stdout, stderr, code = runCLI(t, home, "status", "--data", dataDir)
-	if code != 0 || strings.Contains(stderr, "提示") || strings.Contains(stdout, acct) || strings.Contains(stderr, acct) {
-		t.Fatalf("status exit=%d out=%s stderr=%s", code, stdout, stderr)
+	m = decodeTOON(t, out)
+	if !boolField(t, m, "stale") {
+		t.Fatalf("stale status = %v", m)
 	}
-	stdout, stderr, code = runCLI(t, home, "sync", "--data", dataDir, "--dingtalk-dir", acct)
-	if code != 0 {
-		t.Fatalf("refresh sync exit=%d stderr=%s", code, stderr)
+	assertHelpContains(t, m, "dingtalk-reader sync --data "+dataDir)
+	m = runCLIObject(t, home, "conversations", "--data", dataDir, "--sync", "--dingtalk-dir", acct)
+	if hasKey(m, "stale") {
+		t.Fatalf("refreshed conversations has stale: %v", m)
 	}
-	if strings.Contains(stdout, acct) || strings.Contains(stderr, acct) {
-		t.Fatalf("refresh sync leaked source path out=%s stderr=%s", stdout, stderr)
-	}
-	if _, stderr, code = runCLI(t, home, "conversations", "--data", dataDir); code != 0 || strings.Contains(stderr, "提示") {
-		t.Fatalf("refreshed conversations exit=%d stderr=%s", code, stderr)
+	m = runCLIObject(t, home, "status", "--data", dataDir)
+	if hasKey(m, "stale") || hasKey(m, "help") {
+		t.Fatalf("refreshed status = %v", m)
 	}
 }
 
-func TestCLISnapshotStaleWarning(t *testing.T) {
+func TestCLISnapshotStaleWithRecordedSource(t *testing.T) {
 	home, dataDir := setupFeature(t)
-	if _, stderr, code := runCLI(t, home, "conversations", "--data", dataDir); code != 0 || strings.Contains(stderr, "提示") {
-		t.Fatalf("fresh conversations exit=%d stderr=%s", code, stderr)
-	}
 	source := filepath.Join(home, ".config", "DingTalk", testUID+"_v2", "DBFiles", "dingtalk.db")
 	future := time.Now().Add(time.Hour)
 	if err := os.Chtimes(source, future, future); err != nil {
 		t.Fatal(err)
 	}
-	stdout, stderr, code := runCLI(t, home, "conversations", "--data", dataDir)
-	if code != 0 || !strings.Contains(stderr, "提示") {
-		t.Fatalf("stale conversations exit=%d out=%s stderr=%s", code, stdout, stderr)
+	out, stderr, code := runCLI(t, home, "conversations", "--data", dataDir)
+	if code != 0 || stderr != "" {
+		t.Fatalf("stale conversations exit=%d stderr=%s out=%s", code, stderr, out)
 	}
-	var tmp struct {
-		Conversations []json.RawMessage `json:"conversations"`
+	if strings.Contains(out, filepath.Dir(source)) {
+		t.Fatalf("stale output leaked source dir: %s", out)
 	}
-	if err := json.Unmarshal([]byte(stdout), &tmp); err != nil {
-		t.Fatalf("stale stdout is not pure JSON: %v: %s", err, stdout)
+	m := decodeTOON(t, out)
+	if !boolField(t, m, "stale") {
+		t.Fatalf("stale = %v", m)
 	}
-	if _, stderr, code = runCLI(t, home, "status", "--data", dataDir); code != 0 || strings.Contains(stderr, "提示") {
-		t.Fatalf("status warned exit=%d stderr=%s", code, stderr)
+	m = runCLIObject(t, home, "conversations", "--data", dataDir, "--sync")
+	if hasKey(m, "stale") {
+		t.Fatalf("sync refresh still stale: %v", m)
 	}
-	if _, stderr, code = runCLI(t, home, "conversations", "--data", dataDir, "--sync"); code != 0 || strings.Contains(stderr, "提示") {
-		t.Fatalf("sync conversations exit=%d stderr=%s", code, stderr)
+}
+
+func TestCLIHelpAndValidationExtra(t *testing.T) {
+	home, dataDir := setupFeature(t)
+	m := runCLIObject(t, home, "messages", "g1", "--data", dataDir, "--fields", "all", "--limit", "2")
+	row := asObjects(t, fieldOf(t, m, "messages"))[0]
+	for _, key := range []string{"mid", "at", "sender", "text", "sender_id", "content_type", "created_at", "quote", "card", "attachments", "images", "reactions", "at_ids", "flags"} {
+		if !hasKey(row, key) {
+			t.Fatalf("--fields all missing %s: %v", key, row)
+		}
 	}
-	if _, stderr, code = runCLI(t, home, "conversations", "--data", dataDir); code != 0 || strings.Contains(stderr, "提示") {
-		t.Fatalf("refreshed conversations exit=%d stderr=%s", code, stderr)
+	m = runCLIObject(t, home, "unread", "--data", dataDir, "--full")
+	if _, ok := m["conversations"].([]any); !ok {
+		t.Fatalf("unread --full = %v", m)
 	}
+}
+
+func todayArg() string {
+	return time.Now().Format("2006-01-02")
 }

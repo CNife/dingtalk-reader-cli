@@ -24,7 +24,7 @@ type ContactItem struct {
 	last      int64
 }
 
-func (r *Reader) Contacts(query string, noBots bool, limit int) []ContactItem {
+func (r *Reader) Contacts(query string, noBots bool, limit int) (int, []ContactItem) {
 	single := map[int64]*Conversation{}
 	for i := range r.convs {
 		c := &r.convs[i]
@@ -97,10 +97,11 @@ func (r *Reader) Contacts(query string, noBots bool, limit int) []ContactItem {
 		}
 		return a.UID < b.UID
 	})
+	total := len(out)
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]
 	}
-	return out
+	return total, out
 }
 
 func matchAnyField(fields []string, q string) bool {
@@ -124,20 +125,20 @@ type Member struct {
 	Messages  int64    `json:"messages"`
 }
 
-func (r *Reader) Members(cid, keyword string, limit int) ([]Member, error) {
+func (r *Reader) Members(cid, keyword string, limit int) (int, []Member, error) {
 	c := r.convByID[cid]
 	if c == nil {
-		return []Member{}, nil
+		return 0, []Member{}, nil
 	}
 	if c.Type != "group" {
-		return nil, fmt.Errorf("%w：members 仅支持群聊会话", ErrInvalidQuery)
+		return 0, nil, fmt.Errorf("%w：members 仅支持群聊会话", ErrInvalidQuery)
 	}
 	table := r.cidTable[cid]
 	counts := map[int64]int64{}
 	if table != "" {
 		rows, err := r.db.Query(`SELECT senderId, COUNT(*) FROM "`+table+`" WHERE cid = ? AND recallStatus = 0 AND NOT (`+systemMsgCond+`) GROUP BY senderId`, cid)
 		if err != nil {
-			return nil, err
+			return 0, nil, err
 		}
 		for rows.Next() {
 			var uid, n any
@@ -197,8 +198,9 @@ func (r *Reader) Members(cid, keyword string, limit int) ([]Member, error) {
 		}
 		return a.UID < b.UID
 	})
+	total := len(out)
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]
 	}
-	return out, nil
+	return total, out, nil
 }
