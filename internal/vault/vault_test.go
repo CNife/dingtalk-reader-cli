@@ -1,10 +1,38 @@
 package vault
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
+
+func TestWriterLeaseBlocksConcurrentWriterAndReleases(t *testing.T) {
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, "writer.lock.sqlite")
+	release, err := acquireWriterLease(context.Background(), lockPath, time.Second, 10*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acquireWriterLease(context.Background(), lockPath, 80*time.Millisecond, 10*time.Millisecond); !errors.Is(err, ErrBusy) {
+		t.Fatalf("second writer err = %v, want ErrBusy", err)
+	}
+	release()
+	release2, err := acquireWriterLease(context.Background(), lockPath, time.Second, 10*time.Millisecond)
+	if err != nil {
+		t.Fatalf("reacquire after release: %v", err)
+	}
+	release2()
+	info, err := os.Stat(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("lock mode = %#o, want 0600", info.Mode().Perm())
+	}
+}
 
 func TestOpenReadOnlyLeavesDataDirUntouched(t *testing.T) {
 	root := t.TempDir()
@@ -73,5 +101,53 @@ func TestSourceChangedPrefersSyncedSourceDir(t *testing.T) {
 	}
 	if !v.SourceChanged() {
 		t.Fatal("changed synced source not detected with other override dir")
+	}
+}
+
+func TestCleanupWithoutCurrentRemovesUnpublishedFiles(t *testing.T) {
+	dir := t.TempDir()
+	dec := filepath.Join(dir, "decrypted")
+	if err := os.MkdirAll(dec, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"raw_1.db", "dingtalk_1.db", "dingtalk_1.db-wal"} {
+		if err := os.WriteFile(filepath.Join(dec, p), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	v := &Vault{dataDir: dir}
+	v.cleanup()
+	for _, p := range []string{"raw_1.db", "dingtalk_1.db", "dingtalk_1.db-wal"} {
+		if _, err := os.Stat(filepath.Join(dec, p)); !os.IsNotExist(err) {
+			t.Fatalf("unpublished file survived cleanup: %s", p)
+		}
+	}
+}
+
+func TestCleanupKeepsCurrentSnapshotOnly(t *testing.T) {
+	dir := t.TempDir()
+	dec := filepath.Join(dir, "decrypted")
+	if err := os.MkdirAll(dec, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"dingtalk_2.db", "dingtalk_2.db-wal", "dingtalk_1.db", "raw_3.db"} {
+		if err := os.WriteFile(filepath.Join(dec, p), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dec, "current"), []byte(`{"snapshot":"dingtalk_2.db","uid":"123"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	v := &Vault{dataDir: dir}
+	v.cleanup()
+	for _, p := range []string{"dingtalk_2.db", "dingtalk_2.db-wal"} {
+		if _, err := os.Stat(filepath.Join(dec, p)); err != nil {
+			t.Fatalf("current snapshot file removed: %s: %v", p, err)
+		}
+	}
+	for _, p := range []string{"dingtalk_1.db", "raw_3.db"} {
+		if _, err := os.Stat(filepath.Join(dec, p)); !os.IsNotExist(err) {
+			t.Fatalf("stale file survived cleanup: %s", p)
+		}
 	}
 }

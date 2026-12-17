@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/CNife/dingtalk-reader-cli/internal/snapshot"
 	"github.com/CNife/dingtalk-reader-cli/internal/sqlitex"
 )
 
@@ -27,6 +28,7 @@ type buildResult struct {
 	size        int64
 	duration    time.Duration
 	fingerprint string
+	syncedAt    int64
 }
 
 func ecbDecrypt(b cipher.Block, data []byte) {
@@ -305,6 +307,21 @@ func uniqueSnapshotPath(outDir string) string {
 	}
 }
 
+func uniqueRawPath(outDir string) string {
+	base := time.Now().UnixMilli()
+	for i := 0; ; i++ {
+		name := fmt.Sprintf("raw_%d.db", base)
+		if i > 0 {
+			name = fmt.Sprintf("raw_%d_%d.db", base, i)
+		}
+		p := filepath.Join(outDir, name)
+		if _, err := os.Stat(p); os.IsNotExist(err) {
+			return p
+		}
+		base++
+	}
+}
+
 func removeSnapshot(p string) {
 	for _, s := range []string{"", "-wal", "-shm", "-journal"} {
 		os.Remove(p + s)
@@ -326,6 +343,7 @@ func buildSnapshot(accountDir, uid, outDir string) (*buildResult, error) {
 		return nil, errNoSource
 	}
 	out := uniqueSnapshotPath(outDir)
+	raw := uniqueRawPath(outDir)
 	var frames int
 	var lastErr error
 	for attempt := 1; attempt <= 3; attempt++ {
@@ -333,14 +351,14 @@ func buildSnapshot(accountDir, uid, outDir string) (*buildResult, error) {
 		if before == "" {
 			return nil, errNoSource
 		}
-		if err := decryptPages(src, out, block); err != nil {
+		if err := decryptPages(src, raw, block); err != nil {
 			lastErr = errDecryptIO
 		} else {
 			lastErr = nil
 			frames = 0
-			dbPageSize, perr := sqlitePageSize(out)
+			dbPageSize, perr := sqlitePageSize(raw)
 			if perr == nil {
-				perr = checkPageAligned(out, dbPageSize)
+				perr = checkPageAligned(raw, dbPageSize)
 			}
 			if perr != nil {
 				lastErr = errDecryptIO
@@ -352,27 +370,34 @@ func buildSnapshot(accountDir, uid, outDir string) (*buildResult, error) {
 				case werr == nil && st.Size() > 0 && st.Size() < walHeaderSize:
 					lastErr = errWALIO
 				case werr == nil && st.Size() >= walHeaderSize:
-					if frames, werr = decryptWAL(src+"-wal", out+"-wal", block, dbPageSize); werr != nil {
+					if frames, werr = decryptWAL(src+"-wal", raw+"-wal", block, dbPageSize); werr != nil {
 						lastErr = errWALIO
 					}
 				}
 			}
 		}
 		if lastErr == nil {
-			lastErr = finalize(out, "tbconversation")
+			lastErr = finalize(raw, "tbconversation")
 		}
 		if lastErr == nil && fingerprint(accountDir, uid) != before {
 			lastErr = errors.New("同步期间源数据发生变化，请重试")
 		}
 		if lastErr == nil {
 			for _, s := range []string{"-wal", "-shm"} {
-				if st, err := os.Stat(out + s); err == nil && st.Size() == 0 {
-					os.Remove(out + s)
+				if st, err := os.Stat(raw + s); err == nil && st.Size() == 0 {
+					os.Remove(raw + s)
 				}
 			}
-			st, _ := os.Stat(out)
-			return &buildResult{path: out, walFrames: frames, size: st.Size(), duration: time.Since(start), fingerprint: before}, nil
+			built, berr := snapshot.Build(raw, out, uid, filepath.Clean(accountDir), before)
+			removeSnapshot(raw)
+			if berr != nil {
+				lastErr = berr
+			} else {
+				st, _ := os.Stat(out)
+				return &buildResult{path: out, walFrames: frames, size: st.Size(), duration: time.Since(start), fingerprint: before, syncedAt: built.SyncedAtMS}, nil
+			}
 		}
+		removeSnapshot(raw)
 		removeSnapshot(out)
 		slog.Debug("解密尝试失败", "attempt", attempt)
 		time.Sleep(time.Duration(attempt) * time.Second)

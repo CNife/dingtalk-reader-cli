@@ -32,7 +32,7 @@
         "e2e::cli_test::TestCLIMessageFlow": {
           "file": "e2e/cli_test.go",
           "signature_hash": "2c7dd7807432d3e9eba9a275f9a4241af87b8ca72facff389f834696238b6ae9",
-          "body_hash": "4953d363c1e714d0a13f8ffae3bddb171858e7ec21d6c19ac9cea86b086bbdc9"
+          "body_hash": "19021ff71345ec0753eb9e7df072e351fcebcb6cddb6438760c9c21aa0bbf88c"
         },
         "internal::reader::reader_test::TestNonPositiveDateBounds": {
           "file": "internal/reader/reader_test.go",
@@ -52,6 +52,29 @@
           "file": "e2e/cli_test.go",
           "signature_hash": "4bc60bb4a167988503111bb62a95511ed10fbb2adf21d3d46f3e3ab92bd6e48a",
           "body_hash": "40ab2af8ca69c66c4f78682a2e97ec5b06837a95cc35acdc5ed9888d29a51bf8"
+        }
+      }
+    },
+    "invariant.single_sync": {
+      "verifier_symbols": {
+        "e2e::phase1_test::TestCLIWriterLeaseBusyAndCrashRelease": {
+          "file": "e2e/phase1_test.go",
+          "signature_hash": "1dbe877178d2ad7db098107bd31977db4c30ac1c8585e0e2cc81217732c373ae",
+          "body_hash": "b50f328fd2194147d72cfdff03421cd5a5996f0253bedfa51349f4d9e995df5a"
+        },
+        "internal::vault::vault_test::TestWriterLeaseBlocksConcurrentWriterAndReleases": {
+          "file": "internal/vault/vault_test.go",
+          "signature_hash": "35a29860f4dfbe0bc06174c48ccd33cbe589b6c3a9418dc44c44c77e8857b035",
+          "body_hash": "17cdca7f15cc3cd2eb126d86bef578759743bff12e3d2aeeffe52445fe62b0ea"
+        }
+      }
+    },
+    "invariant.snapshot_metadata": {
+      "verifier_symbols": {
+        "e2e::phase1_test::TestCLINormalizedSnapshotSchema": {
+          "file": "e2e/phase1_test.go",
+          "signature_hash": "502ac64945bfb348f10adad98c43017a50b1093232a75a81c140787c1efbc889",
+          "body_hash": "645314c959fc3fd030e91df33033d3d73b26625f541683f2acc71a5a4f03f119"
         }
       }
     },
@@ -83,7 +106,7 @@
         "internal::vault::decrypt_test::TestBuildSnapshotBindsWALToMainDBPageSize": {
           "file": "internal/vault/decrypt_test.go",
           "signature_hash": "23ecea66d19b51f66634894ec2f46377ead5abaf2aa486e1319dd6db332bf125",
-          "body_hash": "ada4c9bccaa84c7b267e839b500c2c3ae2f573e2a2dfc0be8bc72bc9f0fef336"
+          "body_hash": "5e7a886fe52d462a8af47102edd1508c57f1c50e74a5e1e0cc130609c63d470e"
         },
         "internal::vault::decrypt_test::TestDecryptWALRejectsInvalidPageSize": {
           "file": "internal/vault/decrypt_test.go",
@@ -221,6 +244,26 @@
         "internal::reader::unread::Reader::Unread": {
           "file": "internal/reader/unread.go",
           "signature_hash": "a4a71eb3e9fd405d1405c49ce301cd32b438242e41f6a3bfc6185628adfd7661"
+        }
+      }
+    },
+    "operation.snapshot::build": {
+      "signatures": {
+        "internal::snapshot::project::Build": {
+          "file": "internal/snapshot/project.go",
+          "signature_hash": "eb8b3ca6da9fe11eeade2fc45b0246e5c6a48d592635ac0036c9426b64c1a8db"
+        }
+      }
+    },
+    "operation.snapshot::read_meta": {
+      "signatures": {
+        "internal::snapshot::schema::ReadMeta": {
+          "file": "internal/snapshot/schema.go",
+          "signature_hash": "52c0770ad36f2785b69d30866b16cdd934943ddb6427b8700441616422a58add"
+        },
+        "internal::snapshot::schema::ValidateMeta": {
+          "file": "internal/snapshot/schema.go",
+          "signature_hash": "a278644692a45816f0873b2cad6dbfaa5d6f880175191b75164ca0eadd144bab"
         }
       }
     },

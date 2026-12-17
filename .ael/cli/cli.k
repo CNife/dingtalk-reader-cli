@@ -85,12 +85,13 @@ ael.Operation(ref.component("cli"), "query") {
     ]
     post = [
         "输出包含全量 count（受 limit/offset 截断时为 N of M total）、当前页数据与上下文 help[]。"
-        "列表默认 300 rune、单条与上下文默认 1000 rune 截断；--full 输出完整原文与完整结构化元数据并保留原始空白与 @ 原文；仅实际截断时附保留原查询具体条件的 --full 提示。"
+        "列表默认 300 rune、单条与上下文默认 1000 rune 截断；search 未传 --full 时围绕首个命中位置居中截取 --snippet-chars 窗口（默认 300，范围 1–2000，前后按需补 ... 并保留总字数提示）；--full 输出完整原文与完整结构化元数据并保留原始空白与 @ 原文；仅实际截断时附保留原查询具体条件的 --full 提示。"
+        "--from 晚于 --to 返回 VALIDATION_ERROR（退出码 2）；--around 显式锚点存在且可见时始终保留，--no-bots 仅过滤前后邻近消息。"
         "0 命中输出带生效过滤条件的中文零结果说明；快照过期输出顶层 stale: true。"
     ]
     errors = {
         NoSnapshot = "当前指针缺失时输出 stdout TOON NO_SNAPSHOT 与退出码 3，并提示先运行 sync。"
-        QueryError = "查询参数非法时返回 2；NOT_FOUND 与 SQLite 等运行错误返回 1。"
+        QueryError = "查询参数非法（含时间倒置与 --snippet-chars 越界）时返回 2；旧格式快照、NOT_FOUND 与 SQLite 等运行错误返回 1。"
     }
     preserves = [ref.invariant("exit_code_contract")]
 }

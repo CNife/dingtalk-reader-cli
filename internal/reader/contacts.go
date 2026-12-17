@@ -5,8 +5,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-
-	"github.com/CNife/dingtalk-reader-cli/internal/sqlitex"
 )
 
 type ContactGroup struct {
@@ -25,20 +23,6 @@ type ContactItem struct {
 }
 
 func (r *Reader) Contacts(query string, noBots bool, limit, offset int) (int, []ContactItem) {
-	single := map[int64]*Conversation{}
-	for i := range r.convs {
-		c := &r.convs[i]
-		if c.Type != "single" || c.IsArchived {
-			continue
-		}
-		id, err := strconv.ParseInt(c.OtherUID, 10, 64)
-		if err != nil {
-			continue
-		}
-		if old := single[id]; old == nil || c.LastModify > old.LastModify {
-			single[id] = c
-		}
-	}
 	membership := r.groupMembership()
 	kw := strings.ToLower(strings.TrimSpace(query))
 
@@ -61,9 +45,11 @@ func (r *Reader) Contacts(query string, noBots bool, limit, offset int) (int, []
 		item := ContactItem{
 			UID: uid, Name: name, Alias: u.Alias, Aliases: u.Aliases,
 		}
-		if c := single[uid]; c != nil {
-			item.SingleCID = c.CID
-			item.last = c.LastModify
+		if cid := r.singleCID[uid]; cid != "" {
+			if c := r.convByID[cid]; c != nil && c.Type == "single" && !c.IsArchived {
+				item.SingleCID = c.CID
+				item.last = c.LastModify
+			}
 		}
 		for _, cid := range membership[uid] {
 			if c := r.convByID[cid]; c != nil && c.Type == "group" && !c.IsArchived {
@@ -132,6 +118,13 @@ type Member struct {
 	Messages  int64    `json:"messages"`
 }
 
+type memberRow struct {
+	nick     string
+	role     string
+	isOwner  bool
+	messages int64
+}
+
 func (r *Reader) Members(cid, keyword string, limit, offset int) (int, []Member, error) {
 	c := r.convByID[cid]
 	if c == nil {
@@ -140,56 +133,58 @@ func (r *Reader) Members(cid, keyword string, limit, offset int) (int, []Member,
 	if c.Type != "group" {
 		return 0, nil, fmt.Errorf("%w：members 仅支持群聊会话", ErrInvalidQuery)
 	}
-	table := r.cidTable[cid]
-	counts := map[int64]int64{}
-	if table != "" {
-		rows, err := r.db.Query(`SELECT senderId, COUNT(*) FROM "`+table+`" WHERE cid = ? AND recallStatus = 0 AND NOT (`+systemMsgCond+`) GROUP BY senderId`, cid)
-		if err != nil {
+	rows, err := r.db.Query(`SELECT uid, COALESCE(group_nick, ''), COALESCE(role, ''),
+		COALESCE(is_owner, 0), COALESCE(message_count, 0) FROM group_members WHERE cid = ?`, cid)
+	if err != nil {
+		return 0, nil, err
+	}
+	byUID := map[int64]memberRow{}
+	for rows.Next() {
+		var uid, isOwner, messages int64
+		var nick, role string
+		if err := rows.Scan(&uid, &nick, &role, &isOwner, &messages); err != nil {
+			rows.Close()
 			return 0, nil, err
 		}
-		for rows.Next() {
-			var uid, n any
-			rows.Scan(&uid, &n)
-			counts[sqlitex.Int(uid)] = sqlitex.Int(n)
+		if uid == 0 {
+			continue
 		}
+		byUID[uid] = memberRow{nick: nick, role: role, isOwner: isOwner != 0, messages: messages}
+	}
+	if err := rows.Err(); err != nil {
 		rows.Close()
+		return 0, nil, err
 	}
-	seen := map[int64]bool{}
-	var uids []int64
-	add := func(uid int64) {
-		if uid == 0 || seen[uid] {
-			return
+	rows.Close()
+	if c.OwnerID != 0 {
+		if _, ok := byUID[c.OwnerID]; !ok {
+			byUID[c.OwnerID] = memberRow{isOwner: true}
 		}
-		seen[uid] = true
+	}
+	uids := make([]int64, 0, len(byUID))
+	for uid := range byUID {
 		uids = append(uids, uid)
-	}
-	for uid := range r.seats[cid] {
-		add(uid)
-	}
-	add(c.OwnerID)
-	for uid := range counts {
-		add(uid)
 	}
 	kw := strings.ToLower(strings.TrimSpace(keyword))
 	out := []Member{}
 	for _, uid := range uids {
 		u := r.users[uid]
-		seat := r.seats[cid][uid]
+		mr := byUID[uid]
 		name := u.Name()
 		if name == "" {
-			name = seat.nick
+			name = mr.nick
 		}
 		if name == "" {
 			name = strconv.FormatInt(uid, 10)
 		}
-		fields := append(u.matchFields(), name, seat.nick, strconv.FormatInt(uid, 10))
+		fields := append(u.matchFields(), name, mr.nick, strconv.FormatInt(uid, 10))
 		if kw != "" && !matchAnyField(fields, kw) {
 			continue
 		}
 		out = append(out, Member{
-			UID: uid, Name: name, GroupNick: seat.nick, Role: seat.role,
-			Alias: u.Alias, Aliases: u.Aliases, IsOwner: uid == c.OwnerID,
-			IsBot: u.IsBot(), Messages: counts[uid],
+			UID: uid, Name: name, GroupNick: mr.nick, Role: mr.role,
+			Alias: u.Alias, Aliases: u.Aliases, IsOwner: mr.isOwner || uid == c.OwnerID,
+			IsBot: u.IsBot(), Messages: mr.messages,
 		})
 	}
 	sort.SliceStable(out, func(i, j int) bool {

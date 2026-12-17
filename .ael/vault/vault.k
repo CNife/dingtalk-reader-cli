@@ -10,6 +10,9 @@ ael.Component("vault") {
         ael.Use(ref.component("sqlitex")) {
             purpose = "打开生成的明文快照并读取库内统计。"
         }
+        ael.Use(ref.component("snapshot")) {
+            purpose = "把解密后的原库投影为规范化只读快照并读取快照 meta。"
+        }
     ]
     forbids = [
         ael.Forbid(ref.component("reader")) {
@@ -26,6 +29,7 @@ ael.Component("vault") {
         ref.invariant("failed_snapshot_cleanup")
         ref.invariant("atomic_publish")
         ref.invariant("single_sync")
+        ref.invariant("snapshot_metadata")
     ]
 }
 
@@ -70,16 +74,22 @@ ael.Invariant("atomic_publish") {
     scope = [ref.component("vault")]
     title = "原子发布快照"
     statement = "快照写入全新文件名，current 指针先写临时文件再 rename，读取方只命中已发布的完整快照。"
-    description = "快照文件从不覆盖已发布文件；并发读者可能看到旧指针或新指针，但不会看到写了一半的指针文件。当前没有并发进程测试。"
+    description = "快照文件从不覆盖已发布文件；并发读者可能看到旧指针或新指针，但不会看到写了一半的指针文件。"
 }
 
 ael.Invariant("single_sync") {
     category = "consistency"
     scope = [ref.component("vault")]
     title = "同步单写者"
-    statement = "同一数据目录用 O_EXCL 锁串行化同步，十分钟未释放的锁视为崩溃残留。"
-    assumes = [ref.assumption("stale_sync_lock")]
-    description = "锁只覆盖本机同一数据目录；当前没有并发同步测试。"
+    statement = "同一数据目录使用独立 writer.lock.sqlite 跨进程写租约，以 busy_timeout=0 与 BEGIN IMMEDIATE 获取，短时退避重试默认最多 3 秒，超时返回 ErrBusy。"
+    description = "进程崩溃时锁由操作系统或 SQLite 立即释放，不依赖超时删锁；锁只覆盖本机同一数据目录。"
+}
+
+ael.Invariant("snapshot_metadata") {
+    category = "consistency"
+    scope = [ref.component("vault")]
+    title = "快照元数据自描述"
+    statement = "每次同步在快照内 meta 表写入 schema_version、uid、source_fingerprint、source_dir、synced_at_ms 与 latest_message_ms，current 原子 rename 生效后快照与元数据严格一致。"
 }
 
 ael.State(ref.component("vault"), "snapshot") {
@@ -93,6 +103,7 @@ ael.State(ref.component("vault"), "snapshot") {
     preserves = [
         ref.invariant("wal_page_size_bound")
         ref.invariant("wal_checksum_verified")
+        ref.invariant("snapshot_metadata")
     ]
 }
 
@@ -121,7 +132,7 @@ ael.State(ref.component("vault"), "sync_lock") {
     access = "owner_only"
     concurrency = "atomic"
     title = "同步锁"
-    statement = "sync.lock 文件标记正在同步的数据目录，正常退出时删除。"
+    statement = "writer.lock.sqlite 以 SQLite BEGIN IMMEDIATE 事务持有跨进程写租约，事务结束或进程退出即释放。"
     preserves = [ref.invariant("single_sync")]
 }
 
@@ -152,7 +163,7 @@ ael.Operation(ref.component("vault"), "open_read_only") {
 
 ael.Operation(ref.component("vault"), "sync") {
     title = "同步快照"
-    statement = "在单写锁内比较指纹，解密主库与 WAL 生成新快照，再发布 current 与 state。"
+    statement = "在 writer.lock.sqlite 写租约内比较指纹，解密主库与 WAL，投影为规范化不可变快照，再原子发布 current 与 state。"
     writes = [
         ref.component("vault").state("snapshot")
         ref.component("vault").state("current_pointer")
@@ -162,12 +173,12 @@ ael.Operation(ref.component("vault"), "sync") {
     effects = { has = ["io", "blocking"] }
     pre = ["钉钉账号目录可读，且至少存在一个可识别的账号与 UID。"]
     post = [
-        "成功后 current 指向本轮发布的完整快照，state 记录对应指纹与统计。"
-        "源库大小与修改时间未变化且未加 --force 时跳过解密，只刷新 SyncedAt。"
-        "任何失败都删除本轮快照并保持旧 current 不变。"
+        "成功后 current 指向本轮发布的完整快照，快照 meta 与 state 都记录对应指纹与统计。"
+        "源库大小、修改时间与 meta.source_fingerprint 未变化且未加 --force 时跳过解密，只刷新 SyncedAt。"
+        "任何失败都删除本轮临时解密库与半成品快照并保持旧 current 不变。"
     ]
     errors = {
-        Busy = "同一数据目录已有同步持锁时返回，不等待也不写文件。"
+        Busy = "同一数据目录已有同步持锁、等待 3 秒仍未获得写租约时返回 ErrBusy。"
         NoSource = "找不到钉钉库或无法识别 UID 时返回，数据目录保持原样。"
         DecryptError = "主库页解密或页对齐校验失败时返回，删除临时快照。"
         WALError = "WAL 页大小或逐帧校验失败时返回，删除临时快照。"
@@ -180,6 +191,7 @@ ael.Operation(ref.component("vault"), "sync") {
         ref.invariant("failed_snapshot_cleanup")
         ref.invariant("atomic_publish")
         ref.invariant("single_sync")
+        ref.invariant("snapshot_metadata")
     ]
 }
 
@@ -197,13 +209,14 @@ ael.Operation(ref.component("vault"), "current") {
 
 ael.Operation(ref.component("vault"), "build_snapshot") {
     title = "生成快照"
-    statement = "解密主库页与 WAL 帧，校验页大小与 checksum 后写出临时快照。"
+    statement = "解密主库页与 WAL 帧，校验页大小与 checksum 并回放后一次性解析 tbmsg_* 与元表，投影写入不可变规范化快照并验证完整性与消息计数。"
     writes = [ref.component("vault").state("snapshot")]
     effects = { has = ["io", "blocking"] }
     pre = ["调用方已持有同步锁并解析出账号目录与 UID。"]
     post = [
-        "返回的快照路径指向完整文件，所有已校验 WAL 帧都已回放。"
-        "页对齐、页大小或 checksum 任一项不通过时不发布文件。"
+        "返回的快照路径指向完整文件，所有已校验 WAL 帧都已回放，临时解密原库在投影后被删除。"
+        "快照只包含 7 张公开规范化表与基础索引，meta 携带 schema_version、uid、fingerprint、source_dir、synced_at_ms 与 latest_message_ms。"
+        "页对齐、页大小、checksum 或快照完整性任一项不通过时不发布文件。"
     ]
     errors = {
         DecryptError = "AES 块或 SQLite 页结构不合法时返回，删除临时文件。"
@@ -213,13 +226,14 @@ ael.Operation(ref.component("vault"), "build_snapshot") {
         ref.invariant("wal_page_size_bound")
         ref.invariant("wal_checksum_verified")
         ref.invariant("failed_snapshot_cleanup")
+        ref.invariant("snapshot_metadata")
     ]
 }
 
 ael.Decision("immutable_snapshot") {
     title = "不可变明文快照"
-    statement = "每次同步发布新的明文快照，读取方以只读方式打开，旧快照随后清理。"
-    rationale = "查询不重复解密，读取层与密钥材料隔离；不可变文件也避免了读写并发损坏。"
+    statement = "每次同步发布新的规范化不可变只读快照（7 张公开表 + meta），读取方直接查询规范化表，旧快照随后清理。"
+    rationale = "查询不重复解密，读取层与密钥材料隔离；规范化表为二期 SQL/查询接口提供单一稳定模型，不可变文件避免读写并发损坏。"
     governs = [ref.component("vault"), ref.component("reader")]
     rejected_alternatives = {
         decrypt_per_query = "每次查询现场解密会重复计算，并让读取进程长期持有密钥和源库句柄。"
@@ -293,5 +307,18 @@ impl.Bind(ref.invariant("failed_snapshot_cleanup")) {
     verified_by = [
         impl.symbol("TestBuildSnapshotBindsWALToMainDBPageSize::mismatch")
         impl.symbol("TestBuildSnapshotRejectsAESAlignedButPageMisalignedDatabase")
+    ]
+}
+
+impl.Bind(ref.invariant("single_sync")) {
+    verified_by = [
+        impl.symbol("TestWriterLeaseBlocksConcurrentWriterAndReleases")
+        impl.symbol("TestCLIWriterLeaseBusyAndCrashRelease")
+    ]
+}
+
+impl.Bind(ref.invariant("snapshot_metadata")) {
+    verified_by = [
+        impl.symbol("TestCLINormalizedSnapshotSchema")
     ]
 }

@@ -344,7 +344,7 @@ func TestBuildSnapshotBindsWALToMainDBPageSize(t *testing.T) {
 				t.Fatal(err)
 			}
 			var mids int
-			if err := db.QueryRow(`SELECT count(*) FROM tbmsg_000 WHERE mid IN (1, 999)`).Scan(&mids); err != nil {
+			if err := db.QueryRow(`SELECT count(*) FROM messages WHERE mid IN (1, 999)`).Scan(&mids); err != nil {
 				db.Close()
 				t.Fatal(err)
 			}

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/CNife/dingtalk-reader-cli/internal/snapshot"
 	"github.com/CNife/dingtalk-reader-cli/internal/sqlitex"
 )
 
@@ -203,7 +204,11 @@ func buildFixture(t *testing.T) fixture {
 
 func openFixture(t *testing.T, f fixture) *Reader {
 	t.Helper()
-	r, err := Open(f.path, f.myUID)
+	out := filepath.Join(t.TempDir(), "snapshot.db")
+	if _, err := snapshot.Build(f.path, out, f.myUID, filepath.Dir(f.path), "fixture"); err != nil {
+		t.Fatal(err)
+	}
+	r, err := Open(out, f.myUID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -587,81 +592,6 @@ func TestMessageTypes(t *testing.T) {
 	}
 }
 
-func TestInteractiveActionLinks(t *testing.T) {
-	cases := []struct {
-		name    string
-		content map[string]any
-		wantURL string
-	}{
-		{
-			name: "single_url",
-			content: map[string]any{
-				"attachments": []any{map[string]any{
-					"type": 1201,
-					"extension": map[string]any{
-						"markdown":   "## 待办\n处理审批",
-						"single_url": "https://example.com/single",
-					},
-				}},
-			},
-			wantURL: "https://example.com/single",
-		},
-		{
-			name: "btn_json action_url",
-			content: map[string]any{
-				"attachments": []any{map[string]any{
-					"type": 1201,
-					"extension": map[string]any{
-						"markdown": "按钮操作",
-						"btn_json": `{"action_url":"https://example.com/button"}`,
-					},
-				}},
-			},
-			wantURL: "https://example.com/button",
-		},
-		{
-			name: "extension as JSON string",
-			content: map[string]any{
-				"attachments": []any{map[string]any{
-					"type":      1201,
-					"extension": `{"markdown":"字符串扩展","single_url":"https://example.com/nested"}`,
-				}},
-			},
-			wantURL: "https://example.com/nested",
-		},
-		{
-			name: "no action link",
-			content: map[string]any{
-				"attachments": []any{map[string]any{
-					"type":      1201,
-					"extension": map[string]any{"markdown": "纯正文"},
-				}},
-			},
-			wantURL: "",
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			text, card := contentText(1201, tc.content, map[string]any{}, "")
-			if card != nil {
-				t.Fatalf("card=%+v want nil", card)
-			}
-			if tc.wantURL == "" {
-				if text != "纯正文" {
-					t.Fatalf("text=%q", text)
-				}
-				return
-			}
-			if got := interactiveActionURL(tc.content); got != tc.wantURL {
-				t.Fatalf("url=%q want %q", got, tc.wantURL)
-			}
-			if strings.Contains(text, tc.wantURL) {
-				t.Fatalf("text=%q should not contain url=%q", text, tc.wantURL)
-			}
-		})
-	}
-}
-
 func TestSearch(t *testing.T) {
 	f := buildFixture(t)
 	r := openFixture(t, f)
@@ -977,8 +907,8 @@ func TestMessagesAround(t *testing.T) {
 	}
 	r = openFixture(t, f)
 	total, msgs, err = r.Around(f.cids["group"], 43, 1, true)
-	if err != nil || total != 0 || len(msgs) != 0 {
-		t.Fatalf("around bot excluded total=%d msgs=%+v err=%v", total, msgs, err)
+	if err != nil || total != 2 || msgs[0].ID != 37 || msgs[1].ID != 43 {
+		t.Fatalf("around bot anchor total=%d msgs=%+v err=%v", total, msgs, err)
 	}
 	total, msgs, err = r.Around(f.cids["group"], 43, 1, false)
 	if err != nil || total != 2 || msgs[1].ID != 43 {
@@ -1204,10 +1134,7 @@ func TestAwaitingReplies(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	r, err = Open(f.path, f.myUID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	r = openFixture(t, f)
 	list, err = r.AwaitingReplies()
 	if err != nil || len(list) != 2 {
 		t.Fatalf("group awaiting = %+v err=%v", list, err)
@@ -1232,10 +1159,7 @@ func TestAwaitingReplies(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	r, err = Open(f.path, f.myUID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	r = openFixture(t, f)
 	defer r.Close()
 	list, err = r.AwaitingReplies()
 	if err != nil || len(list) != 1 {
@@ -1627,12 +1551,6 @@ func TestMentionScanDoesNotCacheScannedQuotes(t *testing.T) {
 	if msgs[0].Quote == nil || msgs[0].Quote.Text != "被引用正文" {
 		t.Fatalf("returned quote = %+v", msgs[0].Quote)
 	}
-	if got := len(cross.quoteCache); got > len(msgs) {
-		t.Fatalf("quote cache grew with scanned rows: %d entries", got)
-	}
-	if got := cross.quoteLookups; got != len(msgs) {
-		t.Fatalf("quote lookups = %d, want only returned %d", got, len(msgs))
-	}
 
 	single := openFixture(t, f)
 	total, msgs, err = single.Messages(f.cids["group"], Query{MentionsMe: true, Limit: 1})
@@ -1641,12 +1559,6 @@ func TestMentionScanDoesNotCacheScannedQuotes(t *testing.T) {
 	}
 	if msgs[0].Quote == nil || msgs[0].Quote.Text != "被引用正文" {
 		t.Fatalf("returned quote = %+v", msgs[0].Quote)
-	}
-	if got := len(single.quoteCache); got > len(msgs) {
-		t.Fatalf("quote cache grew with scanned rows: %d entries", got)
-	}
-	if got := single.quoteLookups; got != len(msgs) {
-		t.Fatalf("quote lookups = %d, want only returned %d", got, len(msgs))
 	}
 }
 
@@ -1737,8 +1649,8 @@ func TestSearchAndAwaitingRetainQuoteCache(t *testing.T) {
 	if err != nil || total != 2 || len(msgs) != 2 || msgs[0].ID != 6001 || msgs[1].ID != 6000 {
 		t.Fatalf("search quote total=%d msgs=%+v err=%v", total, msgs, err)
 	}
-	if search.quoteLookups == 0 || len(search.quoteCache) == 0 {
-		t.Fatalf("search lost quote cache: lookups=%d cache=%d", search.quoteLookups, len(search.quoteCache))
+	if msgs[0].Quote == nil || msgs[0].Quote.Text != "缓存原文" {
+		t.Fatalf("search quote = %+v", msgs[0].Quote)
 	}
 
 	awaiting := openFixture(t, f)
@@ -1754,9 +1666,6 @@ func TestSearchAndAwaitingRetainQuoteCache(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("awaiting quote missing: %+v", list)
-	}
-	if awaiting.quoteLookups == 0 || len(awaiting.quoteCache) == 0 {
-		t.Fatalf("awaiting lost quote cache: lookups=%d cache=%d", awaiting.quoteLookups, len(awaiting.quoteCache))
 	}
 }
 

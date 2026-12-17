@@ -297,6 +297,57 @@ func snapshotPath(t *testing.T, dataDir string) string {
 	return filepath.Join(dataDir, "decrypted", p.Snapshot)
 }
 
+func mutateSource(t *testing.T, home, dataDir string, mutate func(db *sql.DB)) {
+	t.Helper()
+	source := filepath.Join(home, ".config", "DingTalk", testUID+"_v2", "DBFiles", "dingtalk.db")
+	enc, err := os.ReadFile(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := bytes.Clone(enc)
+	block, err := aes.NewCipher([]byte(testV2Key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i+4096 <= len(plain); i += 4096 {
+		for j := 0; j < 4096; j += 16 {
+			block.Decrypt(plain[i+j:i+j+16], plain[i+j:i+j+16])
+		}
+	}
+	plainPath := filepath.Join(t.TempDir(), "plain.db")
+	if err := os.WriteFile(plainPath, plain, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sqlitex.Open(plainPath, "mode=rw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mutate(db)
+	var mode string
+	if _, err := db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`PRAGMA journal_mode=DELETE`).Scan(&mode); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(plainPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(source, encryptPages([]byte(testV2Key), raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		os.Remove(source + suffix)
+	}
+	runCLIObject(t, home, "sync", "--data", dataDir, "--force")
+}
+
 func buildPlain(t *testing.T, path string, withWAL bool, myUID string) ([]byte, []byte, int64) {
 	t.Helper()
 	cid := myUID + ":" + testPeer
@@ -842,14 +893,9 @@ func TestHome(t *testing.T) {
 	assertHelpContains(t, m, "sync")
 
 	home3, dataDir3 := setupFeature(t)
-	db, err := sqlitex.Open(snapshotPath(t, dataDir3), "mode=rw")
-	if err != nil {
-		t.Fatal(err)
-	}
-	execSQL(t, db, `UPDATE tbconversation SET unreadCount = 0`)
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
+	mutateSource(t, home3, dataDir3, func(db *sql.DB) {
+		execSQL(t, db, `UPDATE tbconversation SET unreadCount = 0`)
+	})
 	m = runCLIObject(t, home3, "--data", dataDir3)
 	snap = mapField(t, m, "snapshot")
 	if numField(t, snap, "unread_conversations") != 0 || numField(t, snap, "unread_messages") != 0 {
@@ -1641,8 +1687,8 @@ func TestCLIMessageFlow(t *testing.T) {
 		t.Fatalf("around rows = %v", aroundRows)
 	}
 	m, _ = feed(testUID+":88888888", "--around", "30", "--no-bots")
-	if numField(t, m, "count") != 0 {
-		t.Fatalf("around bot with --no-bots = %v", m)
+	if numField(t, m, "count") != 1 || numField(t, asObjects(t, fieldOf(t, m, "messages"))[0], "mid") != 30 {
+		t.Fatalf("around bot anchor with --no-bots = %v", m)
 	}
 
 	m = runCLIObject(t, home, "messages", "g1", "--data", dataDir, "--fields", "sender_id,content_type,created_at,flags")
@@ -2177,24 +2223,18 @@ func TestCLITruncation(t *testing.T) {
 	single := testUID + ":77777777"
 	longText := strings.Repeat("长", 350)
 	longerText := strings.Repeat("更", 1200)
-	db, err := sqlitex.Open(snapshotPath(t, dataDir), "mode=rw")
-	if err != nil {
-		t.Fatal(err)
-	}
 	base := time.Date(time.Now().Year(), time.Now().Month(), time.Now().Day(), 10, 0, 0, 0, time.Local).UnixMilli()
-	insertLong := func(mid int64, cid, sender, text string) {
-		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
-			mid, cid, sender, base+int64(mid)*1000, `{"text":"`+text+`"}`)
-	}
-	insertLong(200, "g1", "77777777", longText)
-	insertLong(201, "g1", "77777777", longerText)
-	execSQL(t, db, `INSERT INTO tbmsg_000 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
-		202, single, "77777777", base+400000, `{"text":"`+longText+`"}`)
-	execSQL(t, db, `UPDATE tbconversation SET unreadCount = 4 WHERE cid = ?`, single)
-	execSQL(t, db, "PRAGMA wal_checkpoint(TRUNCATE)")
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
+	mutateSource(t, home, dataDir, func(db *sql.DB) {
+		insertLong := func(mid int64, cid, sender, text string) {
+			execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+				mid, cid, sender, base+int64(mid)*1000, `{"text":"`+text+`"}`)
+		}
+		insertLong(200, "g1", "77777777", longText)
+		insertLong(201, "g1", "77777777", longerText)
+		execSQL(t, db, `INSERT INTO tbmsg_000 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+			202, single, "77777777", base+400000, `{"text":"`+longText+`"}`)
+		execSQL(t, db, `UPDATE tbconversation SET unreadCount = 4 WHERE cid = ?`, single)
+	})
 
 	m := runCLIObject(t, home, "messages", "g1", "--data", dataDir)
 	var row200 map[string]any
@@ -2287,51 +2327,45 @@ func TestCLITruncation(t *testing.T) {
 
 func TestCLIReviewRegressions(t *testing.T) {
 	home, dataDir := setupFeature(t)
-	db, err := sqlitex.Open(snapshotPath(t, dataDir), "mode=rw")
-	if err != nil {
-		t.Fatal(err)
-	}
 	now := time.Now().UnixMilli()
 	multiline := "第一行\n 第二行  末尾"
 	quoteText := strings.Repeat("原", 1300)
 	attachText := strings.Repeat("附", 1300)
 	descText := strings.Repeat("述", 1300)
-	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
-		300, "g1", "77777777", now+300000, `{"text":`+strconv.Quote(multiline)+`}`)
-	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
-		301, "g1", "77777777", now+301000, `{"text":`+strconv.Quote(quoteText)+`}`)
-	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 3100, ?, 0, '', '', 0, ?)`,
-		302, "g1", "77777777", now+302000,
-		`{"attachments":[{"type":3100,"extension":{"payloadV2":{"contents":[{"type":"markdown","text":{"items":[{"type":"text","data":{"text":"回复长引用"}}]}}]}}}]}`,
-		`{"topicSourceMsgId":"301","topicSourceCid":"g1"}`)
-	content := `{"text":"附件消息","attachments":[{"type":501,"extension":{"markdown":` + strconv.Quote(attachText) + `,"desc":` + strconv.Quote(descText) + `}}]}`
-	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
-		303, "g1", "77777777", now+303000, content)
-	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
-		304, "g1", "77777777", now+304000, `{"text":`+strconv.Quote("   ")+`}`)
-	colAtt := `[{"type":501,"url":"u","size":1,"extension":{"f_name":"col.pdf","markdown":"列MD","desc":"列描述"}}]`
-	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', ?, 0, '')`,
-		305, "g1", "77777777", now+305000, `{"text":"列附件"}`, colAtt)
-	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
-		306, "g1", "77777777", now+306000, `{"text":`+strconv.Quote(strings.Repeat("部署失败 ", 120))+`}`)
-	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, ?, '', 0, '')`,
-		307, "g1", "77777777", now+307000, `{"text":"@77777777 请看"}`, `{"77777777":"张三"}`)
-	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, ?)`,
-		308, "g1", "77777777", now+308000, `{"text":" "}`,
-		`{"interaction":{"emotionCount":1,"sampleEmotions":[{"name":"OK","count":1}]}}`)
-	fallbackContent := `{"attachments":[{"type":501,"extension":{"markdown":"内容MD","desc":"内容描述"}}]}`
-	fallbackCol := `[{"type":501,"url":"u","size":1,"extension":{"f_name":"fallback.pdf"}}]`
-	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', ?, 0, '')`,
-		309, "g1", "77777777", now-100000, fallbackContent, fallbackCol)
-	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
-		310, "g1", "77777777", now-101000, `{"text":`+strconv.Quote("[图片]"+strings.Repeat("长", 1320))+`}`)
-	fileCol := `[{"type":501,"extension":{"f_name":"f.pdf"}}]`
-	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', ?, 0, '')`,
-		311, "g1", "77777777", now-102000, `{"text":`+strconv.Quote("[文件]"+strings.Repeat("长", 1320))+`}`, fileCol)
-	execSQL(t, db, "PRAGMA wal_checkpoint(TRUNCATE)")
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
+	mutateSource(t, home, dataDir, func(db *sql.DB) {
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+			300, "g1", "77777777", now+300000, `{"text":`+strconv.Quote(multiline)+`}`)
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+			301, "g1", "77777777", now+301000, `{"text":`+strconv.Quote(quoteText)+`}`)
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 3100, ?, 0, '', '', 0, ?)`,
+			302, "g1", "77777777", now+302000,
+			`{"attachments":[{"type":3100,"extension":{"payloadV2":{"contents":[{"type":"markdown","text":{"items":[{"type":"text","data":{"text":"回复长引用"}}]}}]}}}]}`,
+			`{"topicSourceMsgId":"301","topicSourceCid":"g1"}`)
+		content := `{"text":"附件消息","attachments":[{"type":501,"extension":{"markdown":` + strconv.Quote(attachText) + `,"desc":` + strconv.Quote(descText) + `}}]}`
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+			303, "g1", "77777777", now+303000, content)
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+			304, "g1", "77777777", now+304000, `{"text":`+strconv.Quote("   ")+`}`)
+		colAtt := `[{"type":501,"url":"u","size":1,"extension":{"f_name":"col.pdf","markdown":"列MD","desc":"列描述"}}]`
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', ?, 0, '')`,
+			305, "g1", "77777777", now+305000, `{"text":"列附件"}`, colAtt)
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+			306, "g1", "77777777", now+306000, `{"text":`+strconv.Quote(strings.Repeat("部署失败 ", 120))+`}`)
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, ?, '', 0, '')`,
+			307, "g1", "77777777", now+307000, `{"text":"@77777777 请看"}`, `{"77777777":"张三"}`)
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, ?)`,
+			308, "g1", "77777777", now+308000, `{"text":" "}`,
+			`{"interaction":{"emotionCount":1,"sampleEmotions":[{"name":"OK","count":1}]}}`)
+		fallbackContent := `{"attachments":[{"type":501,"extension":{"markdown":"内容MD","desc":"内容描述"}}]}`
+		fallbackCol := `[{"type":501,"url":"u","size":1,"extension":{"f_name":"fallback.pdf"}}]`
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', ?, 0, '')`,
+			309, "g1", "77777777", now-100000, fallbackContent, fallbackCol)
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+			310, "g1", "77777777", now-101000, `{"text":`+strconv.Quote("[图片]"+strings.Repeat("长", 1320))+`}`)
+		fileCol := `[{"type":501,"extension":{"f_name":"f.pdf"}}]`
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', ?, 0, '')`,
+			311, "g1", "77777777", now-102000, `{"text":`+strconv.Quote("[文件]"+strings.Repeat("长", 1320))+`}`, fileCol)
+	})
 
 	m := runCLIObject(t, home, "message", "g1", "300", "--data", dataDir, "--full")
 	if got := strField(t, m, "text"); got != multiline {
@@ -2527,39 +2561,33 @@ func TestCLIReviewRegressions(t *testing.T) {
 
 func TestCLIAwaitingFilters(t *testing.T) {
 	home, dataDir := setupFeature(t)
-	db, err := sqlitex.Open(snapshotPath(t, dataDir), "mode=rw")
-	if err != nil {
-		t.Fatal(err)
-	}
 	base := time.Date(time.Now().Year(), time.Now().Month(), time.Now().Day(), 10, 0, 0, 0, time.Local)
 	ms := func(seconds int64) int64 { return base.UnixMilli() + seconds*1000 }
 	at := `{"` + testUID + `":"我"}`
-	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, ?, '', 0, '')`,
-		80, "g4", "66666666", ms(1000), `{"text":"归档群 @你"}`, at)
-	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, ?, '', 0, '')`,
-		81, "g2", "66666666", ms(1100), `{"text":"项目二群 @你 请回复"}`, at)
-	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 102, ?, 0, '', '', 2, '')`,
-		82, "g2", testUID, ms(1200), `{"text":"系统记录"}`)
-	old := ms(-8 * 24 * 3600)
-	execSQL(t, db, `INSERT INTO tbconversation VALUES (?, 2, ?, 2, ?, ?, 0, 0, 0, 0, '', 1)`,
-		"g5", "旧群", ms(0), old)
-	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, ?, '', 0, '')`,
-		83, "g5", "66666666", old, `{"text":"旧群 @你"}`, at)
-	execSQL(t, db, `INSERT INTO tbconversation VALUES (?, 2, ?, 2, ?, ?, 0, 0, 0, 0, '', 1)`,
-		"g6", "日程群", ms(0), ms(1300))
-	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 2950, ?, 0, ?, '', 0, ?)`,
-		84, "g6", "66666666", ms(1300),
-		`{"attachments":[{"type":2950,"extension":{"LastMessageI18n":{"zh_CN":"日程提醒"}}}]}`, at,
-		`{"biz_custom_title":"日程提醒"}`)
-	execSQL(t, db, `INSERT INTO tbconversation VALUES (?, 2, ?, 2, ?, ?, 0, 0, 0, 0, '', 1)`,
-		"g7", "已读群", ms(0), ms(1400))
-	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, ?, '', 0, ?)`,
-		85, "g7", "66666666", ms(1400), `{"text":"@你 请确认"}`, at,
-		`{"interaction":{"emotionCount":1,"sampleEmotions":[{"name":"OK","count":1,"uids":[`+testUID+`]}]}}`)
-	execSQL(t, db, "PRAGMA wal_checkpoint(TRUNCATE)")
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
+	mutateSource(t, home, dataDir, func(db *sql.DB) {
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, ?, '', 0, '')`,
+			80, "g4", "66666666", ms(1000), `{"text":"归档群 @你"}`, at)
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, ?, '', 0, '')`,
+			81, "g2", "66666666", ms(1100), `{"text":"项目二群 @你 请回复"}`, at)
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 102, ?, 0, '', '', 2, '')`,
+			82, "g2", testUID, ms(1200), `{"text":"系统记录"}`)
+		old := ms(-8 * 24 * 3600)
+		execSQL(t, db, `INSERT INTO tbconversation VALUES (?, 2, ?, 2, ?, ?, 0, 0, 0, 0, '', 1)`,
+			"g5", "旧群", ms(0), old)
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, ?, '', 0, '')`,
+			83, "g5", "66666666", old, `{"text":"旧群 @你"}`, at)
+		execSQL(t, db, `INSERT INTO tbconversation VALUES (?, 2, ?, 2, ?, ?, 0, 0, 0, 0, '', 1)`,
+			"g6", "日程群", ms(0), ms(1300))
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 2950, ?, 0, ?, '', 0, ?)`,
+			84, "g6", "66666666", ms(1300),
+			`{"attachments":[{"type":2950,"extension":{"LastMessageI18n":{"zh_CN":"日程提醒"}}}]}`, at,
+			`{"biz_custom_title":"日程提醒"}`)
+		execSQL(t, db, `INSERT INTO tbconversation VALUES (?, 2, ?, 2, ?, ?, 0, 0, 0, 0, '', 1)`,
+			"g7", "已读群", ms(0), ms(1400))
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, ?, '', 0, ?)`,
+			85, "g7", "66666666", ms(1400), `{"text":"@你 请确认"}`, at,
+			`{"interaction":{"emotionCount":1,"sampleEmotions":[{"name":"OK","count":1,"uids":[`+testUID+`]}]}}`)
+	})
 
 	list := func(args ...string) (int64, map[string]map[string]any) {
 		t.Helper()
@@ -2695,22 +2723,16 @@ func TestCLIRecalledFlag(t *testing.T) {
 
 func TestCLIRichTextQuoteFullOriginal(t *testing.T) {
 	home, dataDir := setupFeature(t)
-	db, err := sqlitex.Open(snapshotPath(t, dataDir), "mode=rw")
-	if err != nil {
-		t.Fatal(err)
-	}
 	orig := "要上线的数据集：\nVarisk：/mnt/genos100-new/integrated_expansion_20261109_v1/dataset.parquet"
 	now := time.Now().UnixMilli()
-	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
-		40, "g1", "77777777", now, `{"text":`+strconv.Quote(orig)+`}`)
-	md := "> ###### 张三\n> 要上线的数据集：\n> Varisk：...\n\n---------------\n#### 请核对列表"
-	ext := `{"markdown":` + strconv.Quote(md) + `,"md_original_mid":"40","md_original_cid":"g1"}`
-	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1200, ?, 0, '', '', 0, '')`,
-		41, "g1", "77777777", now+1000, `{"attachments":[{"type":1200,"extension":`+strconv.Quote(ext)+`}]}`)
-	execSQL(t, db, "PRAGMA wal_checkpoint(TRUNCATE)")
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
+	mutateSource(t, home, dataDir, func(db *sql.DB) {
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+			40, "g1", "77777777", now, `{"text":`+strconv.Quote(orig)+`}`)
+		md := "> ###### 张三\n> 要上线的数据集：\n> Varisk：...\n\n---------------\n#### 请核对列表"
+		ext := `{"markdown":` + strconv.Quote(md) + `,"md_original_mid":"40","md_original_cid":"g1"}`
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1200, ?, 0, '', '', 0, '')`,
+			41, "g1", "77777777", now+1000, `{"attachments":[{"type":1200,"extension":`+strconv.Quote(ext)+`}]}`)
+	})
 	m := runCLIObject(t, home, "messages", "g1", "--data", dataDir)
 	want := "> 要上线的数据集：\n> Varisk：/mnt/genos100-new/integrated_expansion_20261109_v1/dataset.parquet\n\n#### 请核对列表"
 	found := false

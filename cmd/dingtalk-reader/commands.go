@@ -30,32 +30,44 @@ type querySession struct {
 	a     *app
 	v     *vault.Vault
 	r     *reader.Reader
-	path  string
-	uid   string
+	snap  *vault.Snapshot
 	stale bool
 }
 
-func (a *app) openSnapshotReader(v *vault.Vault) (string, string, *reader.Reader, int, bool) {
+var errSnapshotUIDMismatch = errors.New("指定的 UID 与现有快照不一致")
+
+func acquireSnapshotReader(v *vault.Vault) (*vault.Snapshot, *reader.Reader, error) {
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
-		path, uid, err := v.Current()
+	for attempt := 0; attempt < 5; attempt++ {
+		snap, err := v.CurrentSnapshot()
 		if err != nil {
-			if os.IsNotExist(err) {
-				return "", "", nil, emitError(codeNoSnapshot, "尚未同步：请先运行 dingtalk-reader sync，或为本次命令加 --sync", []string{a.cmd("sync")}), true
-			}
 			lastErr = err
 			continue
 		}
-		if explicit := v.ExplicitUID(); explicit != "" && explicit != uid {
-			return "", "", nil, emitError(codeUIDMismatch, "指定的 UID 与现有快照不一致，请先运行 sync", []string{a.cmd("sync")}), true
+		if explicit := v.ExplicitUID(); explicit != "" && explicit != snap.UID {
+			return nil, nil, errSnapshotUIDMismatch
 		}
-		r, err := reader.Open(path, uid)
+		r, err := reader.Open(snap.Path, snap.UID)
 		if err == nil {
-			return path, uid, r, 0, false
+			return snap, r, nil
 		}
 		lastErr = err
 	}
-	return "", "", nil, a.runtimeError(lastErr, []string{a.cmd("status"), a.cmd("sync")}), true
+	return nil, nil, lastErr
+}
+
+func (a *app) openSnapshotReader(v *vault.Vault) (*vault.Snapshot, *reader.Reader, int, bool) {
+	snap, r, err := acquireSnapshotReader(v)
+	if err == nil {
+		return snap, r, 0, false
+	}
+	if errors.Is(err, errSnapshotUIDMismatch) {
+		return nil, nil, emitError(codeUIDMismatch, "指定的 UID 与现有快照不一致，请先运行 sync", []string{a.cmd("sync")}), true
+	}
+	if os.IsNotExist(err) {
+		return nil, nil, emitError(codeNoSnapshot, "尚未同步：请先运行 dingtalk-reader sync，或为本次命令加 --sync", []string{a.cmd("sync")}), true
+	}
+	return nil, nil, a.runtimeError(err, []string{a.cmd("status"), a.cmd("sync")}), true
 }
 
 func (a *app) openSession(refresh, readOnly bool) (*querySession, int, bool) {
@@ -68,13 +80,13 @@ func (a *app) openSession(refresh, readOnly bool) (*querySession, int, bool) {
 			return nil, a.syncError(err), true
 		}
 	}
-	path, uid, r, code, done := a.openSnapshotReader(v)
+	snap, r, code, done := a.openSnapshotReader(v)
 	if done {
 		return nil, code, true
 	}
-	s := &querySession{a: a, v: v, r: r, path: path, uid: uid}
+	s := &querySession{a: a, v: v, r: r, snap: snap}
 	if !refresh {
-		s.stale = v.SourceChanged()
+		s.stale = v.SnapshotSourceChanged(snap)
 	}
 	return s, 0, false
 }
@@ -162,10 +174,10 @@ func commandStatus(args []string) int {
 
 	st := s.r.Stats()
 	unreadConvs, unreadMsgs := s.r.UnreadSummary()
-	synced := s.v.SyncedAt()
+	synced := s.v.SnapshotSyncedAt(s.snap)
 	values := map[string]any{
-		"snapshot":             s.path,
-		"uid":                  s.uid,
+		"snapshot":             s.snap.Path,
+		"uid":                  s.snap.UID,
 		"synced_at":            formatMS(synced),
 		"latest_message_at":    st.LatestMessageAt,
 		"conversations":        st.Conversations,
@@ -351,6 +363,7 @@ type searchFilter struct {
 	noBots, mentionsMe, includeRecalled bool
 	terms                               []string
 	fields                              string
+	snippetChars                        int
 }
 
 func (a *app) searchCommand(f searchFilter, limit, offset int, full bool) string {
@@ -391,6 +404,9 @@ func (a *app) searchCommand(f searchFilter, limit, offset int, full bool) string
 	}
 	if full {
 		parts = append(parts, "--full")
+	}
+	if f.snippetChars > 0 && f.snippetChars != listTextLimit {
+		parts = append(parts, "--snippet-chars", strconv.Itoa(f.snippetChars))
 	}
 	parts = append(parts, "--limit", strconv.Itoa(limit), "--offset", strconv.Itoa(offset))
 	return a.cmd(strings.Join(parts, " "))
@@ -1121,6 +1137,18 @@ func messageColumns(single bool, sel map[string]bool, all bool) []string {
 }
 
 func messageRow(m reader.Message, cols []string, limit int, full bool) (toon.Object, bool) {
+	return messageRowWithText(m, cols, limit, full, func() (string, bool) {
+		return messageText(m, full, limit)
+	})
+}
+
+func searchMessageRow(m reader.Message, cols []string, limit int, full bool, terms []string) (toon.Object, bool) {
+	return messageRowWithText(m, cols, limit, full, func() (string, bool) {
+		return searchMessageText(m, full, limit, terms)
+	})
+}
+
+func messageRowWithText(m reader.Message, cols []string, limit int, full bool, textFn func() (string, bool)) (toon.Object, bool) {
 	fields := make([]toon.Field, 0, len(cols))
 	truncated := false
 	for _, col := range cols {
@@ -1137,7 +1165,7 @@ func messageRow(m reader.Message, cols []string, limit int, full bool) (toon.Obj
 		case "sender":
 			v = messageSender(m)
 		case "text":
-			text, t := messageText(m, full, limit)
+			text, t := textFn()
 			if t {
 				truncated = true
 			}
@@ -1516,6 +1544,7 @@ func commandSearch(args []string) int {
 	var cid, typ, from, to, sender, fieldsRaw string
 	var noBots, mentionsMe, includeRecalled, full, refresh bool
 	limit, offset := 50, 0
+	snippetChars := listTextLimit
 	fs, positionals, code, done := parseCommand("search", searchUsage, args, func(fs *pflag.FlagSet) {
 		fs.StringVar(&cid, "cid", "", "")
 		fs.StringVar(&typ, "type", "", "")
@@ -1527,6 +1556,7 @@ func commandSearch(args []string) int {
 		fs.BoolVar(&includeRecalled, "include-recalled", false, "")
 		fs.IntVar(&limit, "limit", 50, "")
 		fs.IntVar(&offset, "offset", 0, "")
+		fs.IntVar(&snippetChars, "snippet-chars", listTextLimit, "")
 		fs.StringVar(&fieldsRaw, "fields", "", "")
 		fs.BoolVar(&full, "full", false, "")
 		fs.BoolVar(&refresh, "sync", false, "")
@@ -1546,6 +1576,9 @@ func commandSearch(args []string) int {
 	}
 	if limit < 0 || offset < 0 {
 		return emitError(codeValidation, "--limit 和 --offset 不能为负数", subErrorHelp("search", fs))
+	}
+	if snippetChars < 1 || snippetChars > 2000 {
+		return emitError(codeValidation, "--snippet-chars 必须在 1 到 2000 之间", subErrorHelp("search", fs))
 	}
 	if err := reader.ValidateQuery(reader.Query{From: from, To: to}); err != nil {
 		return emitError(codeValidation, err.Error(), subErrorHelp("search", fs))
@@ -1572,7 +1605,7 @@ func commandSearch(args []string) int {
 	rows := make([]toon.Object, 0, len(msgs))
 	truncated := false
 	for _, m := range msgs {
-		row, trunc := messageRow(m, cols, listTextLimit, full)
+		row, trunc := searchMessageRow(m, cols, snippetChars, full, terms)
 		if trunc {
 			truncated = true
 		}
@@ -1581,7 +1614,7 @@ func commandSearch(args []string) int {
 	filter := searchFilter{
 		cid: cid, typ: typ, from: from, to: to, sender: sender,
 		noBots: noBots, mentionsMe: mentionsMe, includeRecalled: includeRecalled,
-		terms: terms, fields: fieldsRaw,
+		terms: terms, fields: fieldsRaw, snippetChars: snippetChars,
 	}
 	o := obj(field("count", countValue(total, len(rows))))
 	if s.stale {
@@ -1734,51 +1767,61 @@ func commandMessage(args []string) int {
 	return emitTOON(toon.Object{Fields: fields})
 }
 
-func renderOwnText(m reader.Message, own string, files []string) string {
-	rendered := own
-	if m.ImageInfo != nil {
-		rendered = renderImages(rendered, m.ImageInfo.Images)
+func renderOwnWindow(m reader.Message, own string, start, end int, files []string) string {
+	runes := []rune(own)
+	if start < 0 {
+		start = 0
 	}
+	if end > len(runes) {
+		end = len(runes)
+	}
+	if start > end {
+		start = end
+	}
+	visible := string(runes[start:end])
 	if len(files) > 0 {
-		rendered = strings.Replace(rendered, "[文件]", strings.Join(files, " "), 1)
+		if idx := strings.Index(own, "[文件]"); idx >= 0 {
+			fileRune := utf8.RuneCountInString(own[:idx])
+			markerLen := utf8.RuneCountInString("[文件]")
+			if fileRune >= start && fileRune+markerLen <= end {
+				visible = string(runes[start:fileRune]) + strings.Join(files, " ") + string(runes[fileRune+markerLen:end])
+			}
+		}
 	}
-	return rendered
+	if m.ImageInfo != nil {
+		offset := 0
+		for i := 0; ; {
+			j := strings.Index(own[i:], "[图片]")
+			if j < 0 {
+				break
+			}
+			markerByte := i + j
+			if utf8.RuneCountInString(own[:markerByte]) >= start {
+				break
+			}
+			offset++
+			i = markerByte + len("[图片]")
+		}
+		var images []reader.Image
+		if offset < len(m.ImageInfo.Images) {
+			images = m.ImageInfo.Images[offset:]
+		}
+		visible = renderImages(visible, images)
+	}
+	return visible
 }
 
-func renderMessageTextLimit(m reader.Message, full bool, limit int) string {
-	t := m.Text
-	own := m.OwnText()
+func attachmentFiles(m reader.Message) []string {
 	var files []string
 	for _, a := range m.Attachments {
 		if a.Filename != "" {
 			files = append(files, fileText(a))
 		}
 	}
-	if limit > 0 && utf8.RuneCountInString(t) > limit {
-		visible := string([]rune(t)[:limit])
-		if own != "" {
-			if i := strings.LastIndex(t, own); i >= 0 && i < len(visible) {
-				end := i + len(own)
-				if end > len(visible) {
-					end = len(visible)
-				}
-				rendered := renderOwnText(m, t[i:end], files)
-				visible = visible[:i] + rendered + visible[end:]
-			}
-		} else if len(files) > 0 {
-			visible = appendFilesText(visible, files)
-		}
-		t = visible
-	} else if own != "" {
-		rendered := renderOwnText(m, own, files)
-		if rendered != own {
-			if i := strings.LastIndex(t, own); i >= 0 {
-				t = t[:i] + rendered + t[i+len(own):]
-			}
-		}
-	} else if len(files) > 0 {
-		t = appendFilesText(t, files)
-	}
+	return files
+}
+
+func decorateMessageText(m reader.Message, t string, full bool) string {
 	if !full {
 		uids := make([]string, 0, len(m.AtIDs))
 		for uid := range m.AtIDs {
@@ -1810,6 +1853,52 @@ func renderMessageTextLimit(m reader.Message, full bool, limit int) string {
 	return t
 }
 
+func renderMessageRunes(m reader.Message, start, end int, full bool) string {
+	runes := []rune(m.Text)
+	if start < 0 {
+		start = 0
+	}
+	if end > len(runes) {
+		end = len(runes)
+	}
+	if start > end {
+		start = end
+	}
+	t := string(runes[start:end])
+	own := m.OwnText()
+	files := attachmentFiles(m)
+	if own != "" {
+		if idx := strings.LastIndex(m.Text, own); idx >= 0 {
+			ownStart := utf8.RuneCountInString(m.Text[:idx])
+			ownEnd := ownStart + utf8.RuneCountInString(own)
+			s := start
+			if s < ownStart {
+				s = ownStart
+			}
+			e := end
+			if e > ownEnd {
+				e = ownEnd
+			}
+			if s < e {
+				rendered := renderOwnWindow(m, own, s-ownStart, e-ownStart, files)
+				t = string(runes[start:s]) + rendered + string(runes[e:end])
+			}
+		}
+	} else if len(files) > 0 {
+		t = appendFilesText(t, files)
+	}
+	return decorateMessageText(m, t, full)
+}
+
+func renderMessageTextLimit(m reader.Message, full bool, limit int) string {
+	runes := []rune(m.Text)
+	end := len(runes)
+	if limit > 0 && end > limit {
+		end = limit
+	}
+	return renderMessageRunes(m, 0, end, full)
+}
+
 func appendFilesText(t string, files []string) string {
 	if t == "" {
 		return strings.Join(files, " ")
@@ -1829,6 +1918,132 @@ func messageText(m reader.Message, full bool, limit int) (string, bool) {
 		return renderMessageTextLimit(m, false, 0), false
 	}
 	return renderMessageTextLimit(m, false, limit) + fmt.Sprintf("... (已截断，共 %d 字)", total), true
+}
+
+func firstHitRune(text string, terms []string) (int, int) {
+	lower := strings.ToLower(text)
+	best, bestLen := -1, 0
+	for _, term := range terms {
+		t := strings.ToLower(strings.TrimSpace(term))
+		if t == "" {
+			continue
+		}
+		idx := strings.Index(lower, t)
+		if idx < 0 {
+			continue
+		}
+		r := utf8.RuneCountInString(lower[:idx])
+		if best < 0 || r < best {
+			best = r
+			bestLen = utf8.RuneCountInString(t)
+		}
+	}
+	return best, bestLen
+}
+
+func snippetRange(total, hit, hitLen, limit int) (int, int) {
+	if total <= limit {
+		return 0, total
+	}
+	start := 0
+	if hit >= 0 {
+		start = hit - limit/2
+		if start < 0 {
+			start = 0
+		}
+		if hitLen <= limit && hit+hitLen > start+limit {
+			start = hit + hitLen - limit
+		}
+		if maxStart := total - limit; start > maxStart {
+			start = maxStart
+		}
+		if start < 0 {
+			start = 0
+		}
+	}
+	return start, start + limit
+}
+
+func snippetResult(window string, start, end, total int) (string, bool) {
+	var b strings.Builder
+	if start > 0 {
+		b.WriteString("...")
+	}
+	b.WriteString(window)
+	if end < total {
+		b.WriteString("...")
+	}
+	b.WriteString(fmt.Sprintf(" (已截断，共 %d 字)", total))
+	return b.String(), true
+}
+
+func searchFallbackText(m reader.Message) string {
+	var parts []string
+	add := func(s string) {
+		if s != "" {
+			parts = append(parts, s)
+		}
+	}
+	for _, a := range m.Attachments {
+		add(a.Filename)
+		add(a.Description)
+		add(a.Markdown)
+	}
+	if m.Card != nil {
+		add(m.Card.App)
+		add(m.Card.Kind)
+		add(m.Card.Title)
+		add(m.Card.Body)
+		add(m.Card.URL)
+		add(m.Card.Author)
+		for _, f := range m.Card.Fields {
+			add(f.Name)
+			add(f.Value)
+		}
+	}
+	if m.Contact != nil {
+		add(m.Contact.Name)
+		add(m.Contact.Phone)
+	}
+	if m.Ding != nil {
+		add(m.Ding.Content)
+	}
+	return strings.Join(parts, "\n")
+}
+
+func searchMessageText(m reader.Message, full bool, limit int, terms []string) (string, bool) {
+	if full {
+		return renderMessageTextLimit(m, true, 0), false
+	}
+	hit, hitLen := firstHitRune(m.Text, terms)
+	if hit >= 0 {
+		total := utf8.RuneCountInString(m.Text)
+		if total <= limit {
+			return renderMessageTextLimit(m, false, 0), false
+		}
+		start, end := snippetRange(total, hit, hitLen, limit)
+		return snippetResult(renderMessageRunes(m, start, end, false), start, end, total)
+	}
+	fallback := searchFallbackText(m)
+	hit, hitLen = firstHitRune(fallback, terms)
+	if hit < 0 {
+		fallback = m.SearchText()
+		hit, hitLen = firstHitRune(fallback, terms)
+	}
+	if hit < 0 {
+		total := utf8.RuneCountInString(m.Text)
+		if total <= limit {
+			return renderMessageTextLimit(m, false, 0), false
+		}
+		return snippetResult(renderMessageRunes(m, 0, limit, false), 0, limit, total)
+	}
+	total := utf8.RuneCountInString(fallback)
+	if total <= limit {
+		return decorateMessageText(m, fallback, false), false
+	}
+	start, end := snippetRange(total, hit, hitLen, limit)
+	window := string([]rune(fallback)[start:end])
+	return snippetResult(decorateMessageText(m, window, false), start, end, total)
 }
 
 func renderImages(text string, images []reader.Image) string {
