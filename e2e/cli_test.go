@@ -1446,7 +1446,24 @@ func TestCLIQueryOverview(t *testing.T) {
 	if strField(t, m, "count") != "1 of 3 total" || len(asObjects(t, fieldOf(t, m, "contacts"))) != 1 {
 		t.Fatalf("contacts limit = %v", m)
 	}
-	assertHelpContains(t, m, "--limit 0")
+	assertHelpContains(t, m, "contacts --limit 1 --offset 1")
+	if strings.Contains(strings.Join(helpList(t, m), " "), "<关键词>") {
+		t.Fatalf("contacts pagination help invented keyword: %v", helpList(t, m))
+	}
+	m = runCLIObject(t, home, "contacts", "--data", dataDir, "--limit", "1", "--offset", "1")
+	if strField(t, m, "count") != "1 of 3 total" || len(asObjects(t, fieldOf(t, m, "contacts"))) != 1 {
+		t.Fatalf("contacts offset = %v", m)
+	}
+	assertHelpContains(t, m, "contacts --limit 1 --offset 2")
+	m = runCLIObject(t, home, "contacts", "--data", dataDir, "--limit", "1", "--offset", "9")
+	if strField(t, m, "count") != "0 of 3 total" {
+		t.Fatalf("contacts empty page count = %v", m)
+	}
+	if arr, ok := m["contacts"].([]any); !ok || len(arr) != 0 {
+		t.Fatalf("contacts empty page should be empty array: %v", m)
+	}
+	m, _ = runCLIError(t, home, 2, "contacts", "--data", dataDir, "--offset", "-1")
+	assertError(t, m, "VALIDATION_ERROR", "--offset")
 	m = runCLIObject(t, home, "contacts", "不存在的人", "--data", dataDir)
 	if numField(t, m, "count") != 0 {
 		t.Fatalf("contacts empty count = %v", m)
@@ -1488,7 +1505,21 @@ func TestCLIQueryOverview(t *testing.T) {
 	if strField(t, m, "count") != "1 of 3 total" || len(asObjects(t, fieldOf(t, m, "members"))) != 1 {
 		t.Fatalf("members limit = %v", m)
 	}
-	assertHelpContains(t, m, "members <cid> --limit 0")
+	assertHelpContains(t, m, "members g1 --limit 1 --offset 1")
+	m = runCLIObject(t, home, "members", "g1", "--data", dataDir, "--limit", "1", "--offset", "1")
+	if strField(t, m, "count") != "1 of 3 total" || len(asObjects(t, fieldOf(t, m, "members"))) != 1 {
+		t.Fatalf("members offset = %v", m)
+	}
+	assertHelpContains(t, m, "members g1 --limit 1 --offset 2")
+	m = runCLIObject(t, home, "members", "g1", "--data", dataDir, "--limit", "1", "--offset", "9")
+	if strField(t, m, "count") != "0 of 3 total" {
+		t.Fatalf("members empty page count = %v", m)
+	}
+	if arr, ok := m["members"].([]any); !ok || len(arr) != 0 {
+		t.Fatalf("members empty page should be empty array: %v", m)
+	}
+	m, _ = runCLIError(t, home, 2, "members", "g1", "--data", dataDir, "--offset", "-1")
+	assertError(t, m, "VALIDATION_ERROR", "--offset")
 	m, _ = runCLIError(t, home, 2, "members", single, "--data", dataDir)
 	assertError(t, m, "VALIDATION_ERROR", "群聊")
 	m = runCLIObject(t, home, "members", "missing", "--data", dataDir)
@@ -2179,7 +2210,7 @@ func TestCLITruncation(t *testing.T) {
 	if !strings.HasSuffix(text, "... (已截断，共 350 字)") || len([]rune(strings.TrimSuffix(text, "... (已截断，共 350 字)"))) != 300 {
 		t.Fatalf("truncated list text = %q", text)
 	}
-	assertHelpContains(t, m, "messages <cid> --full")
+	assertHelpContains(t, m, "messages g1 --full --limit 50 --offset 0")
 
 	m = runCLIObject(t, home, "messages", "g1", "--data", dataDir, "--full")
 	for _, row := range asObjects(t, fieldOf(t, m, "messages")) {
@@ -2198,13 +2229,13 @@ func TestCLITruncation(t *testing.T) {
 	if searchRow == nil || !strings.HasSuffix(strField(t, searchRow, "text"), "... (已截断，共 350 字)") {
 		t.Fatalf("search truncation = %v", searchRow)
 	}
-	assertHelpContains(t, m, `search "<关键词>" --full`)
+	assertHelpContains(t, m, "search 长 --full --limit 50 --offset 0")
 
 	m = runCLIObject(t, home, "message", "g1", "201", "--data", dataDir)
 	if text := strField(t, m, "text"); !strings.HasSuffix(text, "... (已截断，共 1200 字)") {
 		t.Fatalf("detail truncation = %q", text[len(text)-40:])
 	}
-	assertHelpContains(t, m, "message <cid> <mid> --full")
+	assertHelpContains(t, m, "message g1 201 --full")
 	m = runCLIObject(t, home, "message", "g1", "201", "--data", dataDir, "--full")
 	if strField(t, m, "text") != longerText || hasKey(m, "help") {
 		t.Fatalf("detail --full self-contained = %v", m)
@@ -2245,7 +2276,7 @@ func TestCLITruncation(t *testing.T) {
 	if awaitingSingle == nil || !strings.HasSuffix(strField(t, awaitingSingle, "awaiting_text"), "... (已截断，共 350 字)") {
 		t.Fatalf("awaiting truncation = %v", awaitingSingle)
 	}
-	assertHelpContains(t, m, "conversations --awaiting-reply --full")
+	assertHelpContains(t, m, "conversations --awaiting-reply --full --limit 50 --offset 0")
 	m = runCLIObject(t, home, "conversations", "--data", dataDir, "--awaiting-reply", "--full")
 	for _, row := range asObjects(t, fieldOf(t, m, "conversations")) {
 		if strField(t, row, "cid") == single && strField(t, row, "awaiting_text") != longText {
@@ -2283,6 +2314,11 @@ func TestCLIReviewRegressions(t *testing.T) {
 		305, "g1", "77777777", now+305000, `{"text":"列附件"}`, colAtt)
 	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
 		306, "g1", "77777777", now+306000, `{"text":`+strconv.Quote(strings.Repeat("部署失败 ", 120))+`}`)
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, ?, '', 0, '')`,
+		307, "g1", "77777777", now+307000, `{"text":"@77777777 请看"}`, `{"77777777":"张三"}`)
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, ?)`,
+		308, "g1", "77777777", now+308000, `{"text":" "}`,
+		`{"interaction":{"emotionCount":1,"sampleEmotions":[{"name":"OK","count":1}]}}`)
 	execSQL(t, db, "PRAGMA wal_checkpoint(TRUNCATE)")
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
@@ -2321,6 +2357,48 @@ func TestCLIReviewRegressions(t *testing.T) {
 	if len(colAtts) != 1 || strField(t, colAtts[0], "markdown") != "列MD" || strField(t, colAtts[0], "description") != "列描述" {
 		t.Fatalf("column attachment metadata = %v", colAtts)
 	}
+	m = runCLIObject(t, home, "message", "g1", "307", "--data", dataDir, "--full")
+	if got := strField(t, m, "text"); got != "@77777777 请看" {
+		t.Fatalf("full @ mention text rewritten: %q", got)
+	}
+	m = runCLIObject(t, home, "message", "g1", "307", "--data", dataDir)
+	if got := strField(t, m, "text"); got != "@张三 请看" {
+		t.Fatalf("default @ mention text = %q", got)
+	}
+	m = runCLIObject(t, home, "messages", "g1", "--data", dataDir, "--full")
+	foundRawMention := false
+	for _, row := range asObjects(t, fieldOf(t, m, "messages")) {
+		if numField(t, row, "mid") == 307 && strField(t, row, "text") == "@77777777 请看" {
+			foundRawMention = true
+		}
+	}
+	if !foundRawMention {
+		t.Fatalf("messages --full rewrote @ mention: %v", m)
+	}
+	m = runCLIObject(t, home, "search", "请看", "--data", dataDir, "--full")
+	foundRawSearchMention := false
+	for _, row := range asObjects(t, fieldOf(t, m, "messages")) {
+		if numField(t, row, "mid") == 307 && strField(t, row, "text") == "@77777777 请看" {
+			foundRawSearchMention = true
+		}
+	}
+	if !foundRawSearchMention {
+		t.Fatalf("search --full rewrote @ mention: %v", m)
+	}
+	m = runCLIObject(t, home, "message", "g1", "308", "--data", dataDir, "--full")
+	if got := strField(t, m, "text"); got != " \n[回应: OK×1]" {
+		t.Fatalf("whitespace message with reaction = %q", got)
+	}
+	m = runCLIObject(t, home, "messages", "g1", "--data", dataDir, "--full")
+	foundWhitespaceReaction := false
+	for _, row := range asObjects(t, fieldOf(t, m, "messages")) {
+		if numField(t, row, "mid") == 308 && strField(t, row, "text") == " \n[回应: OK×1]" {
+			foundWhitespaceReaction = true
+		}
+	}
+	if !foundWhitespaceReaction {
+		t.Fatalf("messages --full lost whitespace around reaction: %v", m)
+	}
 
 	m = runCLIObject(t, home, "message", "g1", "302", "--data", dataDir, "--full")
 	quote := mapField(t, m, "quote")
@@ -2332,7 +2410,7 @@ func TestCLIReviewRegressions(t *testing.T) {
 	if !strings.HasSuffix(strField(t, quote, "text"), "... (已截断，共 1300 字)") {
 		t.Fatalf("quote truncation marker missing: %v", quote)
 	}
-	assertHelpContains(t, m, "message <cid> <mid> --full")
+	assertHelpContains(t, m, "message g1 302 --full")
 
 	m = runCLIObject(t, home, "message", "g1", "303", "--data", dataDir, "--full")
 	atts := asObjects(t, fieldOf(t, m, "attachments"))
@@ -2344,7 +2422,7 @@ func TestCLIReviewRegressions(t *testing.T) {
 	if !strings.HasSuffix(strField(t, atts[0], "markdown"), "... (已截断，共 1300 字)") || !strings.HasSuffix(strField(t, atts[0], "description"), "... (已截断，共 1300 字)") {
 		t.Fatalf("attachment truncation marker missing: %v", atts)
 	}
-	assertHelpContains(t, m, "message <cid> <mid> --full")
+	assertHelpContains(t, m, "message g1 303 --full")
 
 	m = runCLIObject(t, home, "messages", "--sender", "张三", "--data", dataDir)
 	foundTruncated := false
@@ -2382,7 +2460,7 @@ func TestCLIReviewRegressions(t *testing.T) {
 	}
 	m = runCLIObject(t, home, "search", "部署", "失败", "--data", dataDir, "--fields", "text")
 	h = strings.Join(helpList(t, m), " ")
-	if !strings.Contains(h, `search "<关键词>" "<关键词>" --fields text --full`) {
+	if !strings.Contains(h, "search 部署 失败 --fields text --full --limit 50 --offset 0") {
 		t.Fatalf("search help lost terms/fields/full: %v", h)
 	}
 	m, _ = runCLIError(t, home, 2, "messages", "g1", "--data", dataDir, "--limit", "张三")

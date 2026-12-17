@@ -24,7 +24,7 @@ type ContactItem struct {
 	last      int64
 }
 
-func (r *Reader) Contacts(query string, noBots bool, limit int) (int, []ContactItem) {
+func (r *Reader) Contacts(query string, noBots bool, limit, offset int) (int, []ContactItem) {
 	single := map[int64]*Conversation{}
 	for i := range r.convs {
 		c := &r.convs[i]
@@ -98,10 +98,17 @@ func (r *Reader) Contacts(query string, noBots bool, limit int) (int, []ContactI
 		return a.UID < b.UID
 	})
 	total := len(out)
-	if limit > 0 && len(out) > limit {
-		out = out[:limit]
+	if offset < 0 {
+		offset = 0
 	}
-	return total, out
+	if offset >= total {
+		return total, []ContactItem{}
+	}
+	end := total
+	if limit > 0 && offset+limit < end {
+		end = offset + limit
+	}
+	return total, out[offset:end]
 }
 
 func matchAnyField(fields []string, q string) bool {
@@ -125,7 +132,7 @@ type Member struct {
 	Messages  int64    `json:"messages"`
 }
 
-func (r *Reader) Members(cid, keyword string, limit int) (int, []Member, error) {
+func (r *Reader) Members(cid, keyword string, limit, offset int) (int, []Member, error) {
 	c := r.convByID[cid]
 	if c == nil {
 		return 0, []Member{}, nil
@@ -199,8 +206,15 @@ func (r *Reader) Members(cid, keyword string, limit int) (int, []Member, error) 
 		return a.UID < b.UID
 	})
 	total := len(out)
-	if limit > 0 && len(out) > limit {
-		out = out[:limit]
+	if offset < 0 {
+		offset = 0
 	}
-	return total, out, nil
+	if offset >= total {
+		return total, []Member{}, nil
+	}
+	end := total
+	if limit > 0 && offset+limit < end {
+		end = offset + limit
+	}
+	return total, out[offset:end], nil
 }

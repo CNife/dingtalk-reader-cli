@@ -85,7 +85,7 @@ ael.Operation(ref.component("cli"), "query") {
     ]
     post = [
         "输出包含全量 count（受 limit/offset 截断时为 N of M total）、当前页数据与上下文 help[]。"
-        "列表默认 300 rune、单条与上下文默认 1000 rune 截断，--full 关闭；仅实际截断时附 --full 提示。"
+        "列表默认 300 rune、单条与上下文默认 1000 rune 截断；--full 输出完整原文与完整结构化元数据并保留原始空白与 @ 原文；仅实际截断时附保留原查询具体条件的 --full 提示。"
         "0 命中输出带生效过滤条件的中文零结果说明；快照过期输出顶层 stale: true。"
     ]
     errors = {

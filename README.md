@@ -10,7 +10,7 @@
 - 纯 TOON 输出面：所有命令成功与失败都向 stdout 输出 TOON；只有版本号与 `--help` 为纯文本。`stderr` 仅保留 `--verbose` 调试日志。
 - 无参首页：裸跑 `dingtalk-reader`（可附带 `--data` 等全局参数）输出 `bin`、中文 `description`、快照概览、未读会话速览（最多 8 条；0 未读时明确输出 `0 个未读会话` 与最近活跃 5 条 `recent[]`）和 `help[]`；无快照时优雅降级为 `snapshot: none`，仍退出 0。
 - 极简默认 Schema：列表默认只输出 4–6 个标量列，通过 `--fields` 追加元数据或 `all`；非法字段退出码 2 并列出全部合法字段。动态字段用 `toon.Object` 有序输出。
-- 正文按 Unicode rune 截断：列表默认 300 字，单条与上下文默认 1000 字，截断附 `... (已截断，共 N 字)`；`--full` 关闭截断，仅实际截断时才在 `help[]` 给出对应重跑命令。
+- 正文按 Unicode rune 截断：列表默认 300 字，单条与上下文默认 1000 字，截断附 `... (已截断，共 N 字)`；`--full` 输出完整原文与完整结构化元数据（保留原始空白与 @ 提及原文，不按 at_ids 改写），非 full 视图按原文 rune 计数，仅实际截断时才在 `help[]` 给出保留原查询条件的重跑命令。
 - 预计算计数与过期信号：列表与查询顶部输出全量 `count`（受 `--limit`/`--offset` 截断时为 `"50 of 312 total"`）；`status` 与首页带未读会话数/未读消息数聚合；源库变化时 stdout 顶层输出 `stale: true` 并附刷新提示。
 - 明确空态：0 命中输出带生效过滤条件的中文说明（如 `0 条匹配消息 (cid=g1, from=2026-12-17)`）与上下文 `help[]`。
 - 大声拒绝未知参数：在触碰 vault/SQLite 前校验全部参数；未知 flag 退出码 2，stdout 输出 TOON 错误并在 `help[]` 内联列出该子命令合法参数与全局参数。
@@ -101,10 +101,10 @@ dingtalk-reader --data /path/to/data
 - **结构化错误**：错误输出到 stdout，字段为 `error`、`code`、`help[]`。错误码全英文：`VALIDATION_ERROR`、`NO_SNAPSHOT`、`UID_MISMATCH`、`NOT_FOUND`、`SYNC_BUSY`、`DECRYPT_ERROR`、`RUNTIME_ERROR`；说明与 `help[]` 为简明中文。
 - **退出码**：`0` 成功；`1` 运行错误；`2` 参数错误；`3` 尚无快照。`NO_SNAPSHOT` 返回退出码 3 并在 `help[]` 给出 `dingtalk-reader sync`。
 - **stderr**：默认不输出任何内容；仅 `--verbose` 时输出调试日志到 stderr，且日志与错误不泄露 UID、盐值、联系人姓名、会话名、消息正文或源目录路径。
-- **截断**：按 Unicode rune 计数。列表视图（`messages`、`search`、`unread`、`conversations --awaiting-reply`）默认 300 字；单条/上下文视图（`message`、`messages --around`）默认 1000 字。超长时追加 `... (已截断，共 N 字)`，且仅实际截断时在 `help[]` 给出对应 `--full` 重跑命令；`--full` 输出全文。
+- **截断**：按 Unicode rune 计数。列表视图（`messages`、`search`、`unread`、`conversations --awaiting-reply`）默认 300 字；单条/上下文视图（`message`、`messages --around`）默认 1000 字。超长时追加 `... (已截断，共 N 字)`，且仅实际截断时在 `help[]` 给出保留原查询条件的 `--full` 重跑命令；`--full` 输出完整原文与完整结构化元数据，保留原始空白与 @ 提及原文，不按 at_ids 改写。
 - **计数**：列表顶部 `count` 输出全量匹配总数；受 `--limit`/`--offset` 截断时为 `"打印数 of 总数 total"`（如 `"50 of 312 total"`）。`Contacts` 与 `Members` 返回截断前真实匹配总数。
 - **空态**：0 命中输出带生效过滤条件的中文说明（如 `messages: "0 条匹配消息 (cid=g1, from=2026-12-17)"`、`conversations: "0 个匹配会话 (..."`、`contacts: "0 个匹配联系人 (...)"`、`members: "0 个匹配成员 (...)"`）并附上下文 `help[]`。
-- **上下文 `help[]`**：命令模板使用 `<cid>`、`<mid>`、`"<关键词>"` 占位，并透传显式 `--data`/`--dingtalk-dir`/`--uid`；分页截断时提示 `--offset N`。自包含输出（新鲜 `status`、未截断且新鲜的 `message --full`、`version`）省略 `help[]`。
+- **上下文 `help[]`**：默认命令模板使用 `<cid>`、`<mid>`、`"<关键词>"` 占位，并透传显式 `--data`/`--dingtalk-dir`/`--uid`；完整视图与分页提示保留原查询的具体条件（cid、mid、搜索词、字段选择等）与 `--offset N`。自包含输出（新鲜 `status`、未截断且新鲜的 `message --full`、`version`）省略 `help[]`。
 - **参数校验**：所有参数在触碰 vault/SQLite 前完成校验；未知 flag 退出码 2，stdout 结构化错误并在 `help[]` 内联列出该子命令合法参数与全局参数。
 
 ### sync
@@ -183,6 +183,7 @@ dingtalk-reader contacts [QUERY] [参数]
 |---|---|
 | `--no-bots` | 排除机器人 |
 | `--limit N` | 默认 50；`0` 表示不限制 |
+| `--offset N` | 默认 `0` |
 | `--fields LIST` | 追加字段：`groups`（共同群）、`alias`、`aliases`、`all` |
 | `--sync` | 先同步再读 |
 
@@ -198,6 +199,7 @@ dingtalk-reader members <cid> [参数]
 |---|---|
 | `--keyword K` | 过滤姓名、昵称、别名、群昵称或 UID |
 | `--limit N` | 默认 100；`0` 表示不限制 |
+| `--offset N` | 默认 `0` |
 | `--fields LIST` | 追加字段：`group_nick, alias, aliases, is_owner, is_bot, all` |
 | `--sync` | 先同步再读 |
 

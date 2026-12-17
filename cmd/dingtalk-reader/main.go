@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/CNife/dingtalk-reader-cli/internal/reader"
 	"github.com/CNife/dingtalk-reader-cli/internal/vault"
@@ -151,7 +152,7 @@ func shellQuote(s string) string {
 	}
 	safe := true
 	for _, r := range s {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || strings.ContainsRune("/._:@+-,", r) {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || strings.ContainsRune("/._:@+-, ", r) || unicode.IsLetter(r) || unicode.IsDigit(r) {
 			continue
 		}
 		safe = false

@@ -241,7 +241,7 @@ func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, 
 	}
 	reactions := parseReactions(rowExt)
 	if line := reactionsLine(reactions); line != "" {
-		if strings.TrimSpace(text) != "" {
+		if text != "" {
 			text += "\n" + line
 		} else {
 			text = line
@@ -904,7 +904,7 @@ func (r *Reader) resolveMessageQuote(m *Message) {
 		m.ownText = expanded
 		text := expanded
 		if line := reactionsLine(m.Reactions); line != "" {
-			if strings.TrimSpace(text) != "" {
+			if text != "" {
 				text += "\n" + line
 			} else {
 				text = line

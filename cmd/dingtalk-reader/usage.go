@@ -173,6 +173,7 @@ QUERY 匹配姓名、昵称、拼音、别名或 uid；省略时列出联系人�
 参数:
   --no-bots          排除机器人
   --limit N          默认 50，0 表示不限制
+  --offset N         默认 0
   --fields LIST      追加字段：groups（共同群）, alias, aliases, all
   --sync             先同步再读
 
@@ -192,6 +193,7 @@ const membersUsage = `用法:
 参数:
   --keyword K        过滤姓名、昵称、别名、群昵称或 uid
   --limit N          默认 100，0 表示不限制
+  --offset N         默认 0
   --fields LIST      追加字段：group_nick, alias, aliases, is_owner, is_bot, all
   --sync             先同步再读
 

@@ -103,9 +103,9 @@ ael.Operation(ref.component("reader"), "unread") {
 
 ael.Operation(ref.component("reader"), "contacts") {
     title = "搜索联系人"
-    statement = "按姓名、昵称、拼音、别名或 UID 过滤联系人，返回 limit 截断前的真实匹配总数与当前页列表。"
+    statement = "按姓名、昵称、拼音、别名或 UID 过滤联系人，返回 limit/offset 截断前的真实匹配总数与当前页列表。"
     post = [
-        "total 在应用 limit 前统计，受关键词与机器人过滤影响。"
+        "total 在应用 limit/offset 前统计，受关键词与机器人过滤影响。"
         "结果包含共同群、别名与别名列表。"
     ]
     errors = {
@@ -115,10 +115,10 @@ ael.Operation(ref.component("reader"), "contacts") {
 
 ael.Operation(ref.component("reader"), "members") {
     title = "列出群成员"
-    statement = "按群 cid 与关键词过滤群成员，返回 limit 截断前的真实匹配总数、群昵称、角色与发言次数。"
+    statement = "按群 cid 与关键词过滤群成员，返回 limit/offset 截断前的真实匹配总数、群昵称、角色与发言次数。"
     pre = ["仅群聊会话支持成员查询。"]
     post = [
-        "total 在应用 limit 前统计，受关键词过滤影响。"
+        "total 在应用 limit/offset 前统计，受关键词过滤影响。"
         "发言次数忽略已撤回与系统消息。"
     ]
     errors = {
