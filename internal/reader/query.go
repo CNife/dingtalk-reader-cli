@@ -677,7 +677,7 @@ func (r *Reader) Message(cid string, mid int64) (*Message, error) {
 			return nil, err
 		}
 		if rows.Next() {
-			m, err := r.scanMessageMode(rows, true, true, true)
+			m, err := r.scanMessage(rows, true, true)
 			rows.Close()
 			if err != nil {
 				return nil, err

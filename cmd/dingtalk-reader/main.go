@@ -119,7 +119,7 @@ func run(args []string) int {
 	case "message":
 		return commandMessage(cmdArgs)
 	default:
-		return emitError(codeValidation, "未知命令: "+cmdName, rootErrorHelp())
+		return emitError(codeValidation, "未知命令", rootErrorHelp())
 	}
 }
 
@@ -151,7 +151,7 @@ func shellQuote(s string) string {
 	}
 	safe := true
 	for _, r := range s {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || strings.ContainsRune("/._:@+-", r) {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || strings.ContainsRune("/._:@+-,", r) {
 			continue
 		}
 		safe = false
@@ -235,10 +235,26 @@ func classifyParseError(msg string) string {
 	case strings.HasPrefix(msg, "flag needs an argument: "):
 		return "参数缺少值: --" + strings.TrimPrefix(msg, "flag needs an argument: ")
 	case strings.HasPrefix(msg, "invalid argument "):
-		return "参数值无效: " + msg
+		if name := invalidArgumentFlag(msg); name != "" {
+			return "参数值无效: " + name
+		}
+		return "参数值无效"
 	default:
 		return "参数错误: " + msg
 	}
+}
+
+func invalidArgumentFlag(msg string) string {
+	i := strings.LastIndex(msg, `" flag: `)
+	if i < 0 {
+		return ""
+	}
+	prefix := msg[:i]
+	j := strings.LastIndex(prefix, ` for "`)
+	if j < 0 {
+		return ""
+	}
+	return prefix[j+len(` for "`):]
 }
 
 func rootErrorHelp() []string {
@@ -399,7 +415,7 @@ func commandHelp(args []string) int {
 		fmt.Print(usage)
 		return exitOK
 	}
-	return emitError(codeValidation, "未知命令: "+args[0], rootErrorHelp())
+	return emitError(codeValidation, "未知命令", rootErrorHelp())
 }
 
 func commandVersion(args []string) int {
@@ -409,7 +425,7 @@ func commandVersion(args []string) int {
 		return code
 	}
 	if len(positionals) > 0 {
-		return emitError(codeValidation, "version 不接受位置参数: "+strings.Join(positionals, " "), subErrorHelp("version", fs))
+		return emitError(codeValidation, "version 不接受位置参数", subErrorHelp("version", fs))
 	}
 	info := currentVersion()
 	if a.g.verbose {
@@ -570,7 +586,7 @@ func parseFieldSet(raw string, legal []string) (map[string]bool, bool, error) {
 			continue
 		}
 		if !legalSet[tok] {
-			return nil, false, fmt.Errorf("--fields 不支持字段 %q；合法字段: %s, all", tok, strings.Join(legal, ", "))
+			return nil, false, fmt.Errorf("--fields 包含不支持的字段；合法字段: %s, all", strings.Join(legal, ", "))
 		}
 		sel[tok] = true
 	}

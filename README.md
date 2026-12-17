@@ -17,7 +17,7 @@
 - 会话与消息查询：`conversations` 支持关键词、类型、项目群、机器人、未读、待回复、置顶、活跃时间与归档过滤；`unread` 提供未读正文速览；`messages` 支持省略 cid 的跨会话消息流、`--group-by-conv` 分组与 `--around` 上下文跳转；`message <cid> <mid>` 读取单条详情（含撤回标注与完整结构化元数据）。
 - 联系人检索：`contacts` 按姓名、昵称、拼音、别名或 UID 查询联系人及共同群；`members` 列出群成员、群昵称与历史发言次数；两者返回截断前真实匹配总数；`messages` / `search` 的 `--sender` 支持同样的匹配。
 - 全库搜索：多个词按 AND 匹配，引号包裹为精确短语；结果可再按会话、类型、时间、发送者与提及过滤。
-- `status` 只读查看快照路径、账号 UID、同步时间、最新消息时间、未读聚合与会话/用户/消息计数。
+- `status` 只读查看快照路径、账号 UID、同步时间、最新消息时间、未读聚合与会话/用户/消息计数，并只读检查源目录数据库/WAL 文件元数据以判断快照是否过期。
 - 保留已验证的富文本、图片缓存状态、文件、卡片与交互卡片链接渲染；已撤回状态在 `flags` 标注。`--format` 已移除，显式误传会返回退出码 2 并提示改用纯 TOON。
 - 不联网，不解密 `calendar_v2.db`；刻意不实现 `update` 自更新命令。
 
@@ -123,7 +123,7 @@ dingtalk-reader sync [--force]
 dingtalk-reader status [--fields LIST]
 ```
 
-只读查看当前快照，不访问钉钉源库、不创建或改动数据目录。
+只读查看当前快照，不读取钉钉源库内容、不创建或改动数据目录；仅查看已记录源目录中数据库与 WAL 的文件元数据以判断快照是否过期。
 
 默认字段：`snapshot`、`uid`、`synced_at`、`latest_message_at`、`conversations`、`unread_conversations`、`unread_messages`、`users`、`messages`。`--fields` 可选 `synced_at_ms`、`latest_message_time`、`all`。新鲜快照自包含并省略 `help[]`；快照过期时在顶层输出 `stale: true` 并附刷新命令。
 
@@ -339,9 +339,9 @@ dingtalk-reader message g123 12345 --full
 
 读取命令（`conversations` / `unread` / `contacts` / `members` / `messages` / `search` / `message`）默认只读打开已有快照与数据目录，不创建数据目录，也不触发解密；需要实时数据时显式加 `--sync`。尚无快照且未加 `--sync` 时，命令向 stdout 输出 `NO_SNAPSHOT` 并以退出码 3 结束，`help[]` 提示先执行 `dingtalk-reader sync`。
 
-不加 `--sync` 的读取命令会轻量检查钉钉源库的大小与修改时间；若源库在快照同步后发生变化，在 stdout 顶层输出 `stale: true` 并在 `help[]` 附刷新命令，stderr 保持空。
+不加 `--sync` 的读取命令（含 `status`）会只读检查已记录源目录中数据库与 WAL 的文件元数据（大小与修改时间），不读取数据库内容也不修改文件；若源库在快照同步后发生变化，在 stdout 顶层输出 `stale: true` 并在 `help[]` 附刷新命令，stderr 保持空。
 
-`status` 始终只读：不访问钉钉源库，不创建或改动数据目录。
+`status` 始终只读：只查看源目录数据库与 WAL 的文件元数据，不读取数据库内容、不创建或改动数据目录。
 
 快照会记录同步时的账号 UID；显式指定 `--uid`（或 `DINGTALK_UID`）且与快照不一致时，读取命令以退出码 1 结束，输出 `UID_MISMATCH` 并提示先重新 `sync`。
 

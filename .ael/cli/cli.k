@@ -97,7 +97,7 @@ ael.Operation(ref.component("cli"), "query") {
 
 ael.Operation(ref.component("cli"), "status") {
     title = "状态命令"
-    statement = "只读展示当前快照路径、账号、同步时间、最新消息时间、未读聚合与库内会话、用户、消息计数。"
+    statement = "只读展示当前快照路径、账号、同步时间、最新消息时间、未读聚合与库内会话、用户、消息计数，并只读检查源目录数据库/WAL 文件元数据以判断过期。"
     calls = [
         ref.component("vault").operation("open_read_only")
         ref.component("vault").operation("current")
@@ -105,7 +105,7 @@ ael.Operation(ref.component("cli"), "status") {
     ]
     effects = { has = ["io"] }
     post = [
-        "不加 --sync 时不访问钉钉源库，也不创建数据目录。"
+        "不加 --sync 时不读取钉钉源库内容，也不创建数据目录；仅对已记录源目录的数据库/WAL 文件做只读 stat 以判断快照是否过期。"
         "新鲜快照输出自包含并省略 help[]；过期时输出顶层 stale: true 与 sync 提示；无快照时返回 3。"
     ]
     errors = {

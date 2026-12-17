@@ -2352,21 +2352,18 @@ func TestNestedNormalQuoteExpandsThroughRichText(t *testing.T) {
 			t.Fatalf("nested normal quote missing %q: %q", want, target.Text)
 		}
 	}
-	if normal.Quote == nil || !strings.HasSuffix(normal.Quote.Text, "…") || strings.Contains(normal.Quote.Text, tail) {
-		t.Fatalf("normal quote preview should stay truncated: %+v", normal.Quote)
-	}
-	if strings.Contains(normal.Text, tail) {
-		t.Fatalf("normal quote display leaked full tail: %q", normal.Text)
+	if normal.Quote == nil || normal.Quote.Text != orig || !strings.Contains(normal.Text, tail) {
+		t.Fatalf("normal quote should keep full text: %+v text=%q", normal.Quote, normal.Text)
 	}
 	total, hits, err := r.Search(tail, Query{Limit: 50})
-	if err != nil || total != 2 || len(hits) != 2 {
+	if err != nil || total != 3 || len(hits) != 3 {
 		t.Fatalf("nested normal quote search total=%d hits=%+v err=%v", total, hits, err)
 	}
 	seen := map[int64]bool{}
 	for _, h := range hits {
 		seen[h.ID] = true
 	}
-	for _, id := range []int64{700, 702} {
+	for _, id := range []int64{700, 701, 702} {
 		if !seen[id] {
 			t.Fatalf("nested normal quote search missing %d: %+v", id, hits)
 		}

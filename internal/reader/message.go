@@ -188,16 +188,12 @@ type rowsScanner interface {
 }
 
 func (r *Reader) scanMessage(rows rowsScanner, withQuote, withImages bool) (Message, error) {
-	return r.scanMessageMode(rows, withQuote, withImages, false)
-}
-
-func (r *Reader) scanMessageMode(rows rowsScanner, withQuote, withImages, full bool) (Message, error) {
 	var mid, cid, sender, created, ct, content, recall, atIDs, atts, creator, ext any
 	if err := rows.Scan(&mid, &cid, &sender, &created, &ct, &content, &recall, &atIDs, &atts, &creator, &ext); err != nil {
 		return Message{}, err
 	}
 	m := r.parseMessage(sqlitex.Int(mid), sqlitex.Str(cid), sqlitex.Int(sender), sqlitex.Int(created),
-		sqlitex.Int(ct), sqlitex.Str(content), sqlitex.Int(recall), sqlitex.Str(atIDs), sqlitex.Str(atts), sqlitex.Str(ext), withQuote, withImages, full)
+		sqlitex.Int(ct), sqlitex.Str(content), sqlitex.Int(recall), sqlitex.Str(atIDs), sqlitex.Str(atts), sqlitex.Str(ext), withQuote, withImages)
 	if sqlitex.Int(creator) == 2 || m.ContentType == 102 || m.ContentType == 104 || m.ContentType == 1202 {
 		m.IsSystem, m.IsMine, m.MentionsMe = true, false, false
 	}
@@ -218,7 +214,7 @@ func (r *Reader) scanMessages(rows rowsScanner, withQuote, withImages bool) ([]M
 }
 
 func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, contentRaw string,
-	recall int64, atRaw, attRaw, extRaw string, withQuote, withImages, full bool) Message {
+	recall int64, atRaw, attRaw, extRaw string, withQuote, withImages bool) Message {
 
 	content := jsonObject(contentRaw)
 	rowExt := jsonObject(extRaw)
@@ -238,7 +234,7 @@ func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, 
 	ownText := text
 	var quote *Quote
 	if withQuote {
-		quote = r.resolveQuote(ct, cid, rowExt, full)
+		quote = r.resolveQuote(ct, cid, rowExt)
 		if quote != nil {
 			text = quoteLine(quote) + "\n" + text
 		}
@@ -296,7 +292,7 @@ func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, 
 		m.MentionsAll = true
 	}
 
-	m.Attachments = parseAttachments(attRaw, content, rowExt, full)
+	m.Attachments = parseAttachments(attRaw, content, rowExt)
 	skipMarkdownSearch := ct == CTRichText && sqlitex.Int(firstAttachmentExt(content)["md_original_mid"]) != 0
 	m.searchText = buildSearchText(content, rowExt, attRaw, m.Text, card, skipMarkdownSearch)
 	m.blurredPath = sqlitex.Str(content["blurredPath"])
@@ -851,7 +847,7 @@ func (r *Reader) quoteSource(cid string, rowExt map[string]any) (string, string,
 	return table, sourceCID, sourceMid
 }
 
-func (r *Reader) resolveQuote(ct int64, cid string, rowExt map[string]any, full bool) *Quote {
+func (r *Reader) resolveQuote(ct int64, cid string, rowExt map[string]any) *Quote {
 	if ct != CTQuote {
 		return nil
 	}
@@ -863,12 +859,7 @@ func (r *Reader) resolveQuote(ct int64, cid string, rowExt map[string]any, full 
 	if hit == nil || hit.quote == nil {
 		return nil
 	}
-	if !full || hit.full == "" {
-		return hit.quote
-	}
-	q := *hit.quote
-	q.Text = hit.full
-	return &q
+	return hit.quote
 }
 
 func (r *Reader) lookupQuoteCached(table, sourceCID string, sourceMid int64) *Quote {
@@ -966,15 +957,13 @@ func (r *Reader) lookupQuote(table string, mid int64, sourceCID string, visiting
 	}
 	text = cleanText(text)
 	full = cleanText(full)
-	if text == "" {
-		text = "[" + typeName(ctInt, contentMap, rowExt, sqlitex.Str(atts)) + "]"
-		full = text
-	} else if full == "" {
+	if full == "" {
 		full = text
 	}
-	if truncated := truncRunes(text, 100); truncated != text {
-		text = truncated + "…"
+	if full == "" {
+		full = "[" + typeName(ctInt, contentMap, rowExt, sqlitex.Str(atts)) + "]"
 	}
+	text = full
 	return &Quote{
 		Mid: mid, CID: resultCID, SenderID: sqlitex.Int(sender),
 		SenderName:   cleanText(r.UserName(resultCID, sqlitex.Int(sender))),
@@ -1084,10 +1073,16 @@ func decodeAttachment(att, ext, rowExt map[string]any, fromColumn bool, byName m
 		a.FileType = firstNonEmpty(sqlitex.Str(ext["f_type"]), sqlitex.Str(ext["content_type"]), sqlitex.Str(ext["type"]))
 		resolveLocal(&a, sqlitex.Str(ext["path"]), sqlitex.Str(att["filepath"]), byName[a.Filename])
 	}
+	if md := sqlitex.Str(ext["markdown"]); md != "" {
+		a.Markdown = md
+	}
+	if d := sqlitex.Str(ext["desc"]); d != "" {
+		a.Description = d
+	}
 	return a
 }
 
-func parseAttachments(raw string, content, rowExt map[string]any, full bool) []Attachment {
+func parseAttachments(raw string, content, rowExt map[string]any) []Attachment {
 	out := []Attachment{}
 	contentAtts, _ := content["attachments"].([]any)
 	byName := map[string]string{}
@@ -1118,22 +1113,7 @@ func parseAttachments(raw string, content, rowExt map[string]any, full bool) []A
 		for _, item := range contentAtts {
 			att := asMap(item)
 			ext := asMap(att["extension"])
-			a := decodeAttachment(att, ext, rowExt, false, nil)
-			if md := sqlitex.Str(ext["markdown"]); md != "" {
-				if full {
-					a.Markdown = md
-				} else {
-					a.Markdown = truncRunes(md, 500)
-				}
-			}
-			if d := sqlitex.Str(ext["desc"]); d != "" {
-				if full {
-					a.Description = d
-				} else {
-					a.Description = truncRunes(d, 500)
-				}
-			}
-			out = append(out, a)
+			out = append(out, decodeAttachment(att, ext, rowExt, false, nil))
 		}
 	}
 	return out

@@ -100,7 +100,7 @@ func commandSync(args []string) int {
 		return code
 	}
 	if len(positionals) > 0 {
-		return emitError(codeValidation, "sync 不接受位置参数: "+strings.Join(positionals, " "), subErrorHelp("sync", fs))
+		return emitError(codeValidation, "sync 不接受位置参数", subErrorHelp("sync", fs))
 	}
 	v, err := openVaultMode(a.g, false)
 	if err != nil {
@@ -137,7 +137,7 @@ func commandStatus(args []string) int {
 		return code
 	}
 	if len(positionals) > 0 {
-		return emitError(codeValidation, "status 不接受位置参数: "+strings.Join(positionals, " "), subErrorHelp("status", fs))
+		return emitError(codeValidation, "status 不接受位置参数", subErrorHelp("status", fs))
 	}
 	base := []string{"snapshot", "uid", "synced_at", "latest_message_at", "conversations", "unread_conversations", "unread_messages", "users", "messages"}
 	optional := []string{"synced_at_ms", "latest_message_time"}
@@ -244,6 +244,7 @@ type conversationFilter struct {
 	awaitingSinceSet, noTop         bool
 	activeSince                     string
 	includeArchived                 bool
+	fields                          string
 }
 
 func (a *app) conversationsCommand(f conversationFilter, limit, offset int, full bool) string {
@@ -278,6 +279,9 @@ func (a *app) conversationsCommand(f conversationFilter, limit, offset int, full
 	if f.includeArchived {
 		parts = append(parts, "--include-archived")
 	}
+	if f.fields != "" {
+		parts = append(parts, "--fields", shellQuote(f.fields))
+	}
 	if full {
 		parts = append(parts, "--full")
 	}
@@ -289,6 +293,7 @@ type messageFilter struct {
 	cid, date, from, to, sender                  string
 	mentionsMe, mentionsAll, noBots, groupByConv bool
 	includeRecalled                              bool
+	fields                                       string
 	around                                       int64
 	context                                      int
 }
@@ -328,6 +333,9 @@ func (a *app) messagesCommand(f messageFilter, limit, offset int, full bool) str
 	if f.includeRecalled {
 		parts = append(parts, "--include-recalled")
 	}
+	if f.fields != "" {
+		parts = append(parts, "--fields", shellQuote(f.fields))
+	}
 	if full {
 		parts = append(parts, "--full")
 	}
@@ -340,10 +348,19 @@ func (a *app) messagesCommand(f messageFilter, limit, offset int, full bool) str
 type searchFilter struct {
 	cid, typ, from, to, sender          string
 	noBots, mentionsMe, includeRecalled bool
+	termCount                           int
+	fields                              string
 }
 
 func (a *app) searchCommand(f searchFilter, limit, offset int, full bool) string {
-	parts := []string{"search", `"<关键词>"`}
+	parts := []string{"search"}
+	n := f.termCount
+	if n < 1 {
+		n = 1
+	}
+	for i := 0; i < n; i++ {
+		parts = append(parts, `"<关键词>"`)
+	}
 	if f.cid != "" {
 		parts = append(parts, "--cid", shellQuote(f.cid))
 	}
@@ -367,6 +384,9 @@ func (a *app) searchCommand(f searchFilter, limit, offset int, full bool) string
 	}
 	if f.includeRecalled {
 		parts = append(parts, "--include-recalled")
+	}
+	if f.fields != "" {
+		parts = append(parts, "--fields", shellQuote(f.fields))
 	}
 	if full {
 		parts = append(parts, "--full")
@@ -451,7 +471,7 @@ func commandConversations(args []string) int {
 		return code
 	}
 	if len(positionals) > 0 {
-		return emitError(codeValidation, "conversations 不接受位置参数: "+strings.Join(positionals, " "), subErrorHelp("conversations", fs))
+		return emitError(codeValidation, "conversations 不接受位置参数", subErrorHelp("conversations", fs))
 	}
 	awaitingSinceSet := fs.Changed("awaiting-since")
 	if awaitingSinceSet {
@@ -507,7 +527,7 @@ func commandConversations(args []string) int {
 		keyword: keyword, typ: typ, projectOnly: projectOnly, noBots: noBots,
 		unreadOnly: unreadOnly, awaiting: awaiting, awaitingSince: awaitingSince,
 		awaitingSinceSet: awaitingSinceSet, noTop: noTop, activeSince: activeSince,
-		includeArchived: includeArchived,
+		includeArchived: includeArchived, fields: fieldsRaw,
 	}
 	rows := make([]toon.Object, 0, len(convs))
 	awaitingTruncated := false
@@ -543,7 +563,7 @@ func commandConversations(args []string) int {
 	if len(rows) > 0 {
 		next := offset + len(rows)
 		if next < total {
-			help = append(help, a.conversationsCommand(filter, limit, next, false))
+			help = append(help, a.conversationsCommand(filter, limit, next, full))
 		}
 	}
 	if total == 0 {
@@ -584,7 +604,7 @@ func commandUnread(args []string) int {
 		return code
 	}
 	if len(positionals) > 0 {
-		return emitError(codeValidation, "unread 不接受位置参数: "+strings.Join(positionals, " "), subErrorHelp("unread", fs))
+		return emitError(codeValidation, "unread 不接受位置参数", subErrorHelp("unread", fs))
 	}
 	if maxMessages < 0 {
 		return emitError(codeValidation, "--max-messages 不能为负数", subErrorHelp("unread", fs))
@@ -768,6 +788,9 @@ func commandContacts(args []string) int {
 		if noBots {
 			parts = append(parts, "--no-bots")
 		}
+		if fieldsRaw != "" {
+			parts = append(parts, "--fields", shellQuote(fieldsRaw))
+		}
 		parts = append(parts, "--limit", "0")
 		help = append(help, a.cmd(strings.Join(parts, " ")))
 	}
@@ -778,6 +801,9 @@ func commandContacts(args []string) int {
 		parts := []string{"contacts", `"<关键词>"`}
 		if noBots {
 			parts = append(parts, "--no-bots")
+		}
+		if fieldsRaw != "" {
+			parts = append(parts, "--fields", shellQuote(fieldsRaw))
 		}
 		parts = append(parts, "--sync")
 		help = append(help, a.cmd(strings.Join(parts, " ")))
@@ -890,6 +916,9 @@ func commandMembers(args []string) int {
 		if keyword != "" {
 			parts = append(parts, "--keyword", shellQuote(keyword))
 		}
+		if fieldsRaw != "" {
+			parts = append(parts, "--fields", shellQuote(fieldsRaw))
+		}
 		parts = append(parts, "--limit", "0")
 		help = append(help, a.cmd(strings.Join(parts, " ")))
 	}
@@ -900,6 +929,9 @@ func commandMembers(args []string) int {
 		parts := []string{"members", "<cid>"}
 		if keyword != "" {
 			parts = append(parts, "--keyword", shellQuote(keyword))
+		}
+		if fieldsRaw != "" {
+			parts = append(parts, "--fields", shellQuote(fieldsRaw))
 		}
 		parts = append(parts, "--sync")
 		help = append(help, a.cmd(strings.Join(parts, " ")))
@@ -943,17 +975,6 @@ func messageFlags(m reader.Message) string {
 
 func compactText(s string) string {
 	return strings.Join(strings.Fields(s), " ")
-}
-
-func compactQuote(q *reader.Quote) string {
-	if q == nil {
-		return ""
-	}
-	text := compactText(q.Text)
-	if q.SenderName != "" {
-		return q.SenderName + ": " + text
-	}
-	return text
 }
 
 func compactCard(c *reader.WorkCard) string {
@@ -1018,30 +1039,41 @@ func compactAtIDs(at map[string]string) string {
 	return strings.Join(parts, ", ")
 }
 
-func messageOptionalValue(m reader.Message, col string) any {
+func messageOptionalValue(m reader.Message, col string, limit int, full bool) (any, bool) {
 	switch col {
 	case "sender_id":
-		return m.SenderID
+		return m.SenderID, false
 	case "content_type":
-		return m.ContentType
+		return m.ContentType, false
 	case "created_at":
-		return m.CreatedAt
+		return m.CreatedAt, false
 	case "quote":
-		return compactQuote(m.Quote)
+		if m.Quote == nil {
+			return "", false
+		}
+		text := m.Quote.Text
+		truncated := false
+		if !full {
+			text, truncated = truncateRunes(text, limit)
+		}
+		if m.Quote.SenderName != "" {
+			return m.Quote.SenderName + ": " + text, truncated
+		}
+		return text, truncated
 	case "card":
-		return compactCard(m.Card)
+		return compactCard(m.Card), false
 	case "attachments":
-		return compactAttachments(m.Attachments)
+		return compactAttachments(m.Attachments), false
 	case "images":
-		return compactImages(m.ImageInfo)
+		return compactImages(m.ImageInfo), false
 	case "reactions":
-		return compactReactions(m.Reactions)
+		return compactReactions(m.Reactions), false
 	case "at_ids":
-		return compactAtIDs(m.AtIDs)
+		return compactAtIDs(m.AtIDs), false
 	case "flags":
-		return messageFlags(m)
+		return messageFlags(m), false
 	}
-	return ""
+	return "", false
 }
 
 func messageColumns(single bool, sel map[string]bool, all bool) []string {
@@ -1090,7 +1122,11 @@ func messageRow(m reader.Message, cols []string, limit int, full bool) (toon.Obj
 			}
 			v = text
 		default:
-			v = messageOptionalValue(m, col)
+			var t bool
+			v, t = messageOptionalValue(m, col, limit, full)
+			if t {
+				truncated = true
+			}
 		}
 		fields = append(fields, field(col, v))
 	}
@@ -1349,7 +1385,7 @@ func commandMessages(args []string) int {
 		}
 		aroundFilter := messageFilter{
 			cid: cid, from: from, to: to, noBots: noBots, includeRecalled: includeRecalled,
-			around: around, context: context,
+			fields: fieldsRaw, around: around, context: context,
 		}
 		help := []string{}
 		if truncated {
@@ -1383,7 +1419,7 @@ func commandMessages(args []string) int {
 	filter := messageFilter{
 		cid: cid, date: date, from: from, to: to, sender: sender,
 		mentionsMe: mentionsMe, mentionsAll: mentionsAll, noBots: noBots,
-		groupByConv: groupByConv, includeRecalled: includeRecalled,
+		groupByConv: groupByConv, includeRecalled: includeRecalled, fields: fieldsRaw,
 	}
 	truncated := false
 	if groupByConv && total > 0 {
@@ -1437,7 +1473,7 @@ func commandMessages(args []string) int {
 	if len(msgs) > 0 {
 		next := offset + len(msgs)
 		if next < total {
-			help = append(help, a.messagesCommand(filter, limit, next, false))
+			help = append(help, a.messagesCommand(filter, limit, next, full))
 		}
 	}
 	if total == 0 {
@@ -1524,6 +1560,7 @@ func commandSearch(args []string) int {
 	filter := searchFilter{
 		cid: cid, typ: typ, from: from, to: to, sender: sender,
 		noBots: noBots, mentionsMe: mentionsMe, includeRecalled: includeRecalled,
+		termCount: len(terms), fields: fieldsRaw,
 	}
 	o := obj(field("count", countValue(total, len(rows))))
 	if s.stale {
@@ -1546,7 +1583,7 @@ func commandSearch(args []string) int {
 	if len(rows) > 0 {
 		next := offset + len(rows)
 		if next < total {
-			help = append(help, a.searchCommand(filter, limit, next, false))
+			help = append(help, a.searchCommand(filter, limit, next, full))
 		}
 	}
 	if total == 0 {
@@ -1702,7 +1739,7 @@ func displayText(m reader.Message) string {
 			}
 		}
 	} else if len(files) > 0 {
-		if strings.TrimSpace(t) == "" {
+		if t == "" {
 			t = strings.Join(files, " ")
 		} else {
 			t += "\n" + strings.Join(files, " ")
@@ -1726,7 +1763,7 @@ func displayText(m reader.Message) string {
 		}
 		t += "[链接: " + link + "]"
 	}
-	if strings.TrimSpace(t) == "" {
+	if t == "" {
 		t = "[" + m.ContentTypeName + "]"
 	}
 	return t

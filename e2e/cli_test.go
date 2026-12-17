@@ -2276,6 +2276,13 @@ func TestCLIReviewRegressions(t *testing.T) {
 	content := `{"text":"附件消息","attachments":[{"type":501,"extension":{"markdown":` + strconv.Quote(attachText) + `,"desc":` + strconv.Quote(descText) + `}}]}`
 	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
 		303, "g1", "77777777", now+303000, content)
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+		304, "g1", "77777777", now+304000, `{"text":`+strconv.Quote("   ")+`}`)
+	colAtt := `[{"type":501,"url":"u","size":1,"extension":{"f_name":"col.pdf","markdown":"列MD","desc":"列描述"}}]`
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', ?, 0, '')`,
+		305, "g1", "77777777", now+305000, `{"text":"列附件"}`, colAtt)
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+		306, "g1", "77777777", now+306000, `{"text":`+strconv.Quote(strings.Repeat("部署失败 ", 120))+`}`)
 	execSQL(t, db, "PRAGMA wal_checkpoint(TRUNCATE)")
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
@@ -2294,6 +2301,25 @@ func TestCLIReviewRegressions(t *testing.T) {
 	}
 	if !foundMultiline {
 		t.Fatalf("multiline list text lost whitespace: %v", m)
+	}
+	m = runCLIObject(t, home, "message", "g1", "304", "--data", dataDir, "--full")
+	if got := strField(t, m, "text"); got != "   " {
+		t.Fatalf("whitespace detail text = %q", got)
+	}
+	m = runCLIObject(t, home, "messages", "g1", "--data", dataDir, "--full")
+	foundWhitespace := false
+	for _, row := range asObjects(t, fieldOf(t, m, "messages")) {
+		if numField(t, row, "mid") == 304 && strField(t, row, "text") == "   " {
+			foundWhitespace = true
+		}
+	}
+	if !foundWhitespace {
+		t.Fatalf("whitespace list text lost: %v", m)
+	}
+	m = runCLIObject(t, home, "message", "g1", "305", "--data", dataDir, "--full")
+	colAtts := asObjects(t, fieldOf(t, m, "attachments"))
+	if len(colAtts) != 1 || strField(t, colAtts[0], "markdown") != "列MD" || strField(t, colAtts[0], "description") != "列描述" {
+		t.Fatalf("column attachment metadata = %v", colAtts)
 	}
 
 	m = runCLIObject(t, home, "message", "g1", "302", "--data", dataDir, "--full")
@@ -2333,6 +2359,39 @@ func TestCLIReviewRegressions(t *testing.T) {
 	h := strings.Join(helpList(t, m), " ")
 	if !strings.Contains(h, "--sender") || !strings.Contains(h, "--full") || !strings.Contains(h, "--limit 50") || !strings.Contains(h, "--offset 0") {
 		t.Fatalf("messages full help lost filters/paging: %v", h)
+	}
+	m = runCLIObject(t, home, "messages", "g1", "--data", dataDir, "--full")
+	foundFullQuote := false
+	for _, row := range asObjects(t, fieldOf(t, m, "messages")) {
+		if numField(t, row, "mid") == 302 && strings.Contains(strField(t, row, "text"), quoteText) {
+			foundFullQuote = true
+		}
+	}
+	if !foundFullQuote {
+		t.Fatalf("messages --full lost full quote: %v", m)
+	}
+	m = runCLIObject(t, home, "messages", "g1", "--data", dataDir, "--fields", "quote", "--full", "--limit", "1")
+	h = strings.Join(helpList(t, m), " ")
+	if !strings.Contains(h, "--fields quote") || !strings.Contains(h, "--full") || !strings.Contains(h, "--offset 1") {
+		t.Fatalf("messages full continuation lost fields/full: %v", h)
+	}
+	m = runCLIObject(t, home, "messages", "g1", "--data", dataDir, "--fields", "text", "--limit", "1")
+	h = strings.Join(helpList(t, m), " ")
+	if !strings.Contains(h, "--fields text") || !strings.Contains(h, "--offset 1") {
+		t.Fatalf("messages continuation lost fields: %v", h)
+	}
+	m = runCLIObject(t, home, "search", "部署", "失败", "--data", dataDir, "--fields", "text")
+	h = strings.Join(helpList(t, m), " ")
+	if !strings.Contains(h, `search "<关键词>" "<关键词>" --fields text --full`) {
+		t.Fatalf("search help lost terms/fields/full: %v", h)
+	}
+	m, _ = runCLIError(t, home, 2, "messages", "g1", "--data", dataDir, "--limit", "张三")
+	if errText := strField(t, m, "error"); !strings.Contains(errText, "参数值无效") || strings.Contains(errText, "张三") {
+		t.Fatalf("invalid numeric error leaked value: %v", m)
+	}
+	m, _ = runCLIError(t, home, 2, "search", "x", "--data", dataDir, "--from", "联系人张三")
+	if errText := strField(t, m, "error"); !strings.Contains(errText, "无效的时间") || strings.Contains(errText, "联系人张三") {
+		t.Fatalf("invalid time error leaked value: %v", m)
 	}
 
 	m = runCLIObject(t, home, "conversations", "--type", "group", "--limit", "1", "--data", dataDir)
