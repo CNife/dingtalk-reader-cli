@@ -156,7 +156,7 @@
       "signatures": {
         "internal::reader::contacts::Reader::Contacts": {
           "file": "internal/reader/contacts.go",
-          "signature_hash": "9790e33aded557d5724e92378aee4ec8db4cc51eb568645496dc055dd0b9f215"
+          "signature_hash": "b9317ca3d57fc5389b9dfbbd7663c31a4565d44fafea88d32ba55a63ac217592"
         }
       }
     },
@@ -172,7 +172,7 @@
       "signatures": {
         "internal::reader::contacts::Reader::Members": {
           "file": "internal/reader/contacts.go",
-          "signature_hash": "4e41f9730a4036660d545c14f465451c4f72eff5c24e4760d92ae59f05c384f0"
+          "signature_hash": "9b23fc8345bd98a3f2399b56231cb9d940c7510088dc4040c7dcaa35788a36b5"
         }
       }
     },
