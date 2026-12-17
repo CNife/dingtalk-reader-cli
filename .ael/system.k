@@ -30,9 +30,9 @@ ael.Interface("cli_api") {
 
 ael.Interface("snapshot_format") {
     mechanism = "format"
-    compatibility = "schema_version=1；每次同步生成全新规范化快照，current 指针只引用已完整发布且 meta 自描述的那一个；旧格式快照要求重新 sync"
+    compatibility = "schema_version=1、projection_version=1；每次同步生成全新规范化快照，current 指针只引用已完整发布且 meta 自描述的那一个；旧格式快照要求重新 sync，缺少当前 projection_version 的旧投影在普通 sync 时重建"
     title = "明文快照格式"
-    statement = "数据目录中的 dingtalk_<时间戳>.db 快照与 current 指针构成读取层使用的单一规范化明文格式：7 张公开表（meta、conversations、users、group_members、messages、message_mentions、message_links）与 4 个基础索引；meta 记录 schema_version、uid、source_fingerprint、source_dir、synced_at_ms、latest_message_ms。"
+    statement = "数据目录中的 dingtalk_<时间戳>.db 快照与 current 指针构成读取层使用的单一规范化明文格式：7 张公开表（meta、conversations、users、group_members、messages、message_mentions、message_links）与 4 个基础索引；meta 记录 schema_version、projection_version、uid、source_fingerprint、source_dir、synced_at_ms、latest_message_ms。"
     preserves = [
         ref.invariant("atomic_publish")
         ref.invariant("wal_page_size_bound")

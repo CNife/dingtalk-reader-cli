@@ -1088,6 +1088,7 @@ func Build(rawPath, outPath, uid, sourceDir, fingerprint string) (*BuildResult, 
 	syncedAt := time.Now().UnixMilli()
 	meta := map[string]string{
 		MetaSchemaVersion:     SchemaVersion,
+		MetaProjectionVersion: ProjectionVersion,
 		MetaUID:               uid,
 		MetaSourceFingerprint: fingerprint,
 		MetaSourceDir:         sourceDir,

@@ -450,6 +450,7 @@ func (v *Vault) Sync(force bool) (*SyncResult, error) {
 	curPath, curUID, curErr := v.Current()
 	if !force && curErr == nil && curUID == uid {
 		if meta, merr := snapshot.ReadMeta(curPath); merr == nil && snapshot.ValidateMeta(meta) == nil &&
+			meta[snapshot.MetaProjectionVersion] == snapshot.ProjectionVersion &&
 			meta[snapshot.MetaSourceFingerprint] == fp && meta[snapshot.MetaUID] == uid {
 			if v.state.Fingerprint != fp || v.state.Snapshot != filepath.Base(curPath) {
 				if stats, serr := inspectSnapshot(curPath); serr == nil {

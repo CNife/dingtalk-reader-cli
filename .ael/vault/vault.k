@@ -89,7 +89,7 @@ ael.Invariant("snapshot_metadata") {
     category = "consistency"
     scope = [ref.component("vault")]
     title = "快照元数据自描述"
-    statement = "每次同步在快照内 meta 表写入 schema_version、uid、source_fingerprint、source_dir、synced_at_ms 与 latest_message_ms，current 原子 rename 生效后快照与元数据严格一致。"
+    statement = "每次同步在快照内 meta 表写入 schema_version、projection_version、uid、source_fingerprint、source_dir、synced_at_ms 与 latest_message_ms，current 原子 rename 生效后快照与元数据严格一致。"
 }
 
 ael.State(ref.component("vault"), "snapshot") {
@@ -174,7 +174,7 @@ ael.Operation(ref.component("vault"), "sync") {
     pre = ["钉钉账号目录可读，且至少存在一个可识别的账号与 UID。"]
     post = [
         "成功后 current 指向本轮发布的完整快照，快照 meta 与 state 都记录对应指纹与统计。"
-        "源库大小、修改时间与 meta.source_fingerprint 未变化且未加 --force 时跳过解密，只刷新 SyncedAt。"
+        "源库大小、修改时间与 meta.source_fingerprint 未变化、快照携带当前 projection_version 且未加 --force 时跳过解密，只刷新 SyncedAt。"
         "任何失败都删除本轮临时解密库与半成品快照，保持旧 current、旧快照与旧 state 不变。"
     ]
     errors = {
@@ -216,7 +216,7 @@ ael.Operation(ref.component("vault"), "build_snapshot") {
     pre = ["调用方已持有同步锁并解析出账号目录与 UID。"]
     post = [
         "返回的快照路径指向完整文件，所有已校验 WAL 帧都已回放，临时解密原库在投影后被删除。"
-        "快照只包含 7 张公开规范化表与基础索引，meta 携带 schema_version、uid、fingerprint、source_dir、synced_at_ms 与 latest_message_ms。"
+        "快照只包含 7 张公开规范化表与基础索引，meta 携带 schema_version、projection_version、uid、fingerprint、source_dir、synced_at_ms 与 latest_message_ms。"
         "页对齐、页大小、checksum 或快照完整性任一项不通过时不发布文件。"
     ]
     errors = {

@@ -254,16 +254,19 @@ func TestCLIContactsExcludeHistoricalSenders(t *testing.T) {
 
 func TestCLILatestMessageExcludesRecalled(t *testing.T) {
 	home, dataDir := setupFeature(t)
-	recalledAt := time.Now().UnixMilli() + 24*3600*1000
+	visibleAt := time.Now().UnixMilli() + 24*3600*1000
+	recalledAt := visibleAt + 3600*1000
 	mutateSource(t, home, dataDir, func(db *sql.DB) {
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+			499, "g1", "77777777", visibleAt, `{"text":"最新可见消息"}`)
 		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 1, '', '', 0, '')`,
 			500, "g1", "77777777", recalledAt, `{"text":"最新但已撤回"}`)
 	})
+	wantMS := visibleAt
+	wantAt := time.UnixMilli(visibleAt).Format("2006-01-02 15:04:05")
 	status := runCLIObject(t, home, "status", "--data", dataDir, "--fields", "latest_message_time,latest_message_at")
-	wantAt := strField(t, status, "latest_message_at")
-	wantMS := numField(t, status, "latest_message_time")
-	if wantAt == "" || wantMS == 0 || wantMS == recalledAt {
-		t.Fatalf("status latest = %v", status)
+	if numField(t, status, "latest_message_time") != wantMS || strField(t, status, "latest_message_at") != wantAt {
+		t.Fatalf("status latest = %v, want %d/%q", status, wantMS, wantAt)
 	}
 
 	snap := snapshotPath(t, dataDir)
@@ -289,5 +292,62 @@ func TestCLILatestMessageExcludesRecalled(t *testing.T) {
 	synced := runCLIObject(t, home, "sync", "--data", freshDir)
 	if strField(t, synced, "latest_message_at") != wantAt {
 		t.Fatalf("fresh sync latest = %v, want %q", synced, wantAt)
+	}
+}
+
+func TestCLISyncRebuildsSnapshotMissingProjectionVersion(t *testing.T) {
+	home, dataDir := setupFeature(t)
+	oldSnap := snapshotPath(t, dataDir)
+	db, err := sqlitex.Open(oldSnap, "mode=rw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	execSQL(t, db, `DELETE FROM meta WHERE key = 'projection_version'`)
+	execSQL(t, db, `UPDATE meta SET value = '1' WHERE key = 'latest_message_ms'`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	m := runCLIObject(t, home, "sync", "--data", dataDir)
+	if strField(t, m, "status") != "synced" || boolField(t, m, "skipped") {
+		t.Fatalf("ordinary sync after old projection = %v, want rebuild", m)
+	}
+	newSnap := snapshotPath(t, dataDir)
+	if newSnap == oldSnap {
+		t.Fatalf("snapshot path did not change after rebuild: %s", newSnap)
+	}
+	if _, err := os.Stat(oldSnap); !os.IsNotExist(err) {
+		t.Fatalf("old snapshot survived rebuild: %v", err)
+	}
+	db, err = sqlitex.Open(newSnap, "mode=ro&immutable=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var projection, latest, maxVisible string
+	if err := db.QueryRow(`SELECT value FROM meta WHERE key = 'projection_version'`).Scan(&projection); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT value FROM meta WHERE key = 'latest_message_ms'`).Scan(&latest); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT CAST(MAX(created_at) AS TEXT) FROM messages WHERE is_recalled = 0`).Scan(&maxVisible); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	db.Close()
+	if projection != "1" {
+		t.Fatalf("meta.projection_version = %q, want 1", projection)
+	}
+	if latest != maxVisible || latest == "1" {
+		t.Fatalf("meta.latest_message_ms = %q, want %s", latest, maxVisible)
+	}
+	maxMS, err := strconv.ParseInt(maxVisible, 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strField(t, m, "latest_message_at"); got != time.UnixMilli(maxMS).Format("2006-01-02 15:04:05") {
+		t.Fatalf("sync latest_message_at = %q, want %s", got, maxVisible)
 	}
 }
