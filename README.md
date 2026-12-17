@@ -55,9 +55,9 @@ go build -o dingtalk-reader ./cmd/dingtalk-reader
 
 默认 `~/.local/share/dingtalk-reader-cli`（遵循 `XDG_DATA_HOME`）。可用 `--data` 或 `DINGTALK_READER_DATA` 覆盖。
 
-明文快照位于 `<data>/decrypted/dingtalk_<时间戳>.db`，`<data>/decrypted/current` 指向当前快照。同步先保存 `sync_state.json` 再切换 `current`，两者任一失败都会删除本轮快照并保留旧 `current` 与旧快照，全部成功后才清理旧快照。
+明文快照位于 `<data>/decrypted/dingtalk_<时间戳>.db`，`<data>/decrypted/current` 指向当前快照。同步先保存 `sync_state.json` 再切换 `current`，两者任一失败都会删除本轮快照并保留旧 `current`、旧快照与旧同步状态，全部成功后才清理旧快照。
 
-快照是自描述、不可变的规范化只读数据库（数据目录 0700，文件 0600）：`meta`、`conversations`、`users`、`group_members`、`messages`、`message_mentions`、`message_links` 7 张公开表，以及 `idx_msg_conv_time`、`idx_msg_time`、`idx_msg_quote`、`idx_gm_uid` 基础索引。`meta` 原子写入 `schema_version`、`projection_version`、`uid`、`source_fingerprint`、`source_dir`、`synced_at_ms`、`latest_message_ms`，其中 `latest_message_ms` 按排除已撤回消息后的可见消息时间计算，与 `status`/首页口径一致；`current` 原子 rename 生效后快照与元数据严格一致。`group_members` 只记录当前群成员，`members` 保留历史发言者的发言次数，`contacts` 的共同群与群数量只认当前成员关系。`sync_state.json` 仅作兼容状态缓存，读取层以快照 `meta` 为准。旧格式快照若缺少 `meta.schema_version`，读取命令会明确提示重新运行 `sync`；`schema_version=1` 但缺少当前 `meta.projection_version` 的旧投影仍可只读查询，普通 `sync` 会在源库未变化时重建并补上 `projection_version`。
+快照是自描述、不可变的规范化只读数据库（数据目录 0700，文件 0600）：`meta`、`conversations`、`users`、`group_members`、`messages`、`message_mentions`、`message_links` 7 张公开表，以及 `idx_msg_conv_time`、`idx_msg_time`、`idx_msg_quote`、`idx_gm_uid` 基础索引。`meta` 原子写入 `schema_version`、`projection_version`、`uid`、`source_fingerprint`、`source_dir`、`synced_at_ms`、`latest_message_ms`，其中 `latest_message_ms` 按排除已撤回消息后的可见消息时间计算，与 `status`/首页/`sync` 口径一致；`current` 原子 rename 生效后快照与元数据严格一致。`group_members` 只记录当前群成员，`members` 保留历史发言者的发言次数，`contacts` 的共同群与群数量只认当前成员关系。`sync_state.json` 仅作兼容状态缓存，读取层以快照 `meta` 为准。旧格式快照若缺少 `meta.schema_version`，读取命令会明确提示重新运行 `sync`；`schema_version=1` 但缺少当前 `meta.projection_version` 的旧投影仍可只读查询，普通 `sync` 会在源库未变化时重建并补上 `projection_version`。
 
 同一数据目录的同步使用独立的 `writer.lock.sqlite` 跨进程写租约：以 `PRAGMA busy_timeout=0` + `BEGIN IMMEDIATE` 获取，短时退避重试默认最多等待 3 秒，超时返回 `SYNC_BUSY`（退出码 1）；进程崩溃时锁由操作系统/SQLite 立即释放，不再有超时删锁逻辑。
 
@@ -121,7 +121,7 @@ dingtalk-reader --data /path/to/data
 dingtalk-reader sync [--force]
 ```
 
-把钉钉账号目录中的加密 `dingtalk.db` 与 WAL 解密、校验并投影为不可变规范化明文快照。账号目录与 UID 未显式指定时自动发现；源库大小、修改时间与快照 `meta.source_fingerprint` 未变化时跳过解密。`--force` 强制重建快照，仅在怀疑快照异常时使用。并发同步等待写租约最多 3 秒，超时返回 `SYNC_BUSY`。
+把钉钉账号目录中的加密 `dingtalk.db` 与 WAL 解密、校验并投影为不可变规范化明文快照。账号目录与 UID 未显式指定时自动发现；源库大小、修改时间与快照 `meta.source_fingerprint` 未变化且快照携带当前 `meta.projection_version` 时跳过解密。`--force` 强制重建快照，仅在怀疑快照异常时使用。并发同步等待写租约最多 3 秒，超时返回 `SYNC_BUSY`。
 
 默认输出字段：`status`（`synced` 或 `unchanged`）、`skipped`、`duration_ms`、`wal_frames`、`latest_message_at`、`conversations`、`users`，并附 `help[]`。无变化时幂等输出 `status: unchanged`、`skipped: true` 并退出 0。
 
