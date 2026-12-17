@@ -152,7 +152,7 @@ func shellQuote(s string) string {
 	}
 	safe := true
 	for _, r := range s {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || strings.ContainsRune("/._:@+-, ", r) || unicode.IsLetter(r) || unicode.IsDigit(r) {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || strings.ContainsRune("/._:@+-,", r) || unicode.IsLetter(r) || unicode.IsDigit(r) {
 			continue
 		}
 		safe = false
@@ -225,23 +225,18 @@ func classifyParseError(msg string) string {
 	case strings.Contains(msg, "--format"):
 		return "`--format` 已移除，现统一输出 TOON"
 	case strings.HasPrefix(msg, "unknown flag: "):
-		return "未知参数: " + strings.TrimPrefix(msg, "unknown flag: ")
+		return "未知参数: --<flag>"
 	case strings.HasPrefix(msg, "unknown shorthand flag: "):
-		rest := strings.TrimPrefix(msg, "unknown shorthand flag: ")
-		if i := strings.Index(rest, " in "); i >= 0 {
-			rest = rest[:i]
-		}
-		rest = strings.Trim(rest, "'")
-		return "未知参数: -" + rest
+		return "未知参数: -<flag>"
 	case strings.HasPrefix(msg, "flag needs an argument: "):
-		return "参数缺少值: --" + strings.TrimPrefix(msg, "flag needs an argument: ")
+		return "参数缺少值: --<flag>"
 	case strings.HasPrefix(msg, "invalid argument "):
 		if name := invalidArgumentFlag(msg); name != "" {
 			return "参数值无效: " + name
 		}
 		return "参数值无效"
 	default:
-		return "参数错误: " + msg
+		return "参数错误"
 	}
 }
 

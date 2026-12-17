@@ -1082,6 +1082,28 @@ func decodeAttachment(att, ext, rowExt map[string]any, fromColumn bool, byName m
 	return a
 }
 
+func matchContentAttachment(att, ext map[string]any, index int, contentAtts []any) map[string]any {
+	if len(contentAtts) == 0 {
+		return nil
+	}
+	url := sqlitex.Str(att["url"])
+	name := firstNonEmpty(sqlitex.Str(ext["f_name"]), sqlitex.Str(att["filename"]))
+	for _, item := range contentAtts {
+		cam := asMap(item)
+		cext := asMap(cam["extension"])
+		if url != "" && sqlitex.Str(cam["url"]) == url {
+			return cext
+		}
+		if name != "" && firstNonEmpty(sqlitex.Str(cext["f_name"]), sqlitex.Str(cam["filename"])) == name {
+			return cext
+		}
+	}
+	if index >= 0 && index < len(contentAtts) {
+		return asMap(asMap(contentAtts[index])["extension"])
+	}
+	return nil
+}
+
 func parseAttachments(raw string, content, rowExt map[string]any) []Attachment {
 	out := []Attachment{}
 	contentAtts, _ := content["attachments"].([]any)
@@ -1101,9 +1123,17 @@ func parseAttachments(raw string, content, rowExt map[string]any) []Attachment {
 	if raw != "" {
 		var list []any
 		if json.Unmarshal([]byte(raw), &list) == nil {
-			for _, item := range list {
+			for i, item := range list {
 				att := asMap(item)
 				ext := asMap(att["extension"])
+				if cext := matchContentAttachment(att, ext, i, contentAtts); cext != nil {
+					if sqlitex.Str(ext["markdown"]) == "" {
+						ext["markdown"] = sqlitex.Str(cext["markdown"])
+					}
+					if sqlitex.Str(ext["desc"]) == "" {
+						ext["desc"] = sqlitex.Str(cext["desc"])
+					}
+				}
 				out = append(out, decodeAttachment(att, ext, rowExt, true, byName))
 			}
 		}

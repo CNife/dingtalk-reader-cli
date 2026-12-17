@@ -105,7 +105,7 @@ func (r *Reader) Contacts(query string, noBots bool, limit, offset int) (int, []
 		return total, []ContactItem{}
 	}
 	end := total
-	if limit > 0 && offset+limit < end {
+	if limit > 0 && limit < total-offset {
 		end = offset + limit
 	}
 	return total, out[offset:end]
@@ -213,7 +213,7 @@ func (r *Reader) Members(cid, keyword string, limit, offset int) (int, []Member,
 		return total, []Member{}, nil
 	}
 	end := total
-	if limit > 0 && offset+limit < end {
+	if limit > 0 && limit < total-offset {
 		end = offset + limit
 	}
 	return total, out[offset:end], nil

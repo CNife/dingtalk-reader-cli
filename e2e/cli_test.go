@@ -2319,6 +2319,15 @@ func TestCLIReviewRegressions(t *testing.T) {
 	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, ?)`,
 		308, "g1", "77777777", now+308000, `{"text":" "}`,
 		`{"interaction":{"emotionCount":1,"sampleEmotions":[{"name":"OK","count":1}]}}`)
+	fallbackContent := `{"attachments":[{"type":501,"extension":{"markdown":"内容MD","desc":"内容描述"}}]}`
+	fallbackCol := `[{"type":501,"url":"u","size":1,"extension":{"f_name":"fallback.pdf"}}]`
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', ?, 0, '')`,
+		309, "g1", "77777777", now-100000, fallbackContent, fallbackCol)
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+		310, "g1", "77777777", now-101000, `{"text":`+strconv.Quote("[图片]"+strings.Repeat("长", 1320))+`}`)
+	fileCol := `[{"type":501,"extension":{"f_name":"f.pdf"}}]`
+	execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', ?, 0, '')`,
+		311, "g1", "77777777", now-102000, `{"text":`+strconv.Quote("[文件]"+strings.Repeat("长", 1320))+`}`, fileCol)
 	execSQL(t, db, "PRAGMA wal_checkpoint(TRUNCATE)")
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
@@ -2356,6 +2365,19 @@ func TestCLIReviewRegressions(t *testing.T) {
 	colAtts := asObjects(t, fieldOf(t, m, "attachments"))
 	if len(colAtts) != 1 || strField(t, colAtts[0], "markdown") != "列MD" || strField(t, colAtts[0], "description") != "列描述" {
 		t.Fatalf("column attachment metadata = %v", colAtts)
+	}
+	m = runCLIObject(t, home, "message", "g1", "309", "--data", dataDir, "--full")
+	colAtts = asObjects(t, fieldOf(t, m, "attachments"))
+	if len(colAtts) != 1 || strField(t, colAtts[0], "markdown") != "内容MD" || strField(t, colAtts[0], "description") != "内容描述" {
+		t.Fatalf("column attachment content fallback metadata = %v", colAtts)
+	}
+	m = runCLIObject(t, home, "message", "g1", "310", "--data", dataDir)
+	if text := strField(t, m, "text"); !strings.HasPrefix(text, "[图片(未缓存)]") || !strings.HasSuffix(text, "... (已截断，共 1324 字)") {
+		t.Fatalf("truncated image rendering = %q", text)
+	}
+	m = runCLIObject(t, home, "message", "g1", "311", "--data", dataDir)
+	if text := strField(t, m, "text"); !strings.HasPrefix(text, "[文件: f.pdf ") || !strings.HasSuffix(text, "... (已截断，共 1324 字)") {
+		t.Fatalf("truncated file rendering = %q", text)
 	}
 	m = runCLIObject(t, home, "message", "g1", "307", "--data", dataDir, "--full")
 	if got := strField(t, m, "text"); got != "@77777777 请看" {
@@ -2470,6 +2492,16 @@ func TestCLIReviewRegressions(t *testing.T) {
 	m, _ = runCLIError(t, home, 2, "search", "x", "--data", dataDir, "--from", "联系人张三")
 	if errText := strField(t, m, "error"); !strings.Contains(errText, "无效的时间") || strings.Contains(errText, "联系人张三") {
 		t.Fatalf("invalid time error leaked value: %v", m)
+	}
+	for _, args := range [][]string{
+		{"messages", "--张三"},
+		{"messages", "-张"},
+		{"messages", "--data"},
+	} {
+		m, _ = runCLIError(t, home, 2, args...)
+		if errText := strField(t, m, "error"); strings.Contains(errText, "张三") || strings.Contains(errText, "张") {
+			t.Fatalf("parse error leaked raw input for %v: %v", args, m)
+		}
 	}
 
 	m = runCLIObject(t, home, "conversations", "--type", "group", "--limit", "1", "--data", dataDir)

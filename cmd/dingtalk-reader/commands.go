@@ -1734,35 +1734,50 @@ func commandMessage(args []string) int {
 	return emitTOON(toon.Object{Fields: fields})
 }
 
-func renderMessageText(m reader.Message, full bool) string {
+func renderOwnText(m reader.Message, own string, files []string) string {
+	rendered := own
+	if m.ImageInfo != nil {
+		rendered = renderImages(rendered, m.ImageInfo.Images)
+	}
+	if len(files) > 0 {
+		rendered = strings.Replace(rendered, "[文件]", strings.Join(files, " "), 1)
+	}
+	return rendered
+}
+
+func renderMessageTextLimit(m reader.Message, full bool, limit int) string {
 	t := m.Text
+	own := m.OwnText()
 	var files []string
 	for _, a := range m.Attachments {
 		if a.Filename != "" {
 			files = append(files, fileText(a))
 		}
 	}
-	if own := m.OwnText(); own != "" {
-		rendered := own
-		if m.ImageInfo != nil {
-			rendered = renderImages(rendered, m.ImageInfo.Images)
+	if limit > 0 && utf8.RuneCountInString(t) > limit {
+		visible := string([]rune(t)[:limit])
+		if own != "" {
+			if i := strings.LastIndex(t, own); i >= 0 && i < len(visible) {
+				end := i + len(own)
+				if end > len(visible) {
+					end = len(visible)
+				}
+				rendered := renderOwnText(m, t[i:end], files)
+				visible = visible[:i] + rendered + visible[end:]
+			}
+		} else if len(files) > 0 {
+			visible = appendFilesText(visible, files)
 		}
-		if len(files) > 0 {
-			rendered = strings.Replace(rendered, "[文件]", strings.Join(files, " "), 1)
-		}
+		t = visible
+	} else if own != "" {
+		rendered := renderOwnText(m, own, files)
 		if rendered != own {
 			if i := strings.LastIndex(t, own); i >= 0 {
 				t = t[:i] + rendered + t[i+len(own):]
 			}
 		}
 	} else if len(files) > 0 {
-		if t == "" {
-			t = strings.Join(files, " ")
-		} else if !strings.Contains(t, "\n") {
-			t += " " + strings.Join(files, " ")
-		} else {
-			t += "\n" + strings.Join(files, " ")
-		}
+		t = appendFilesText(t, files)
 	}
 	if !full {
 		uids := make([]string, 0, len(m.AtIDs))
@@ -1795,17 +1810,25 @@ func renderMessageText(m reader.Message, full bool) string {
 	return t
 }
 
+func appendFilesText(t string, files []string) string {
+	if t == "" {
+		return strings.Join(files, " ")
+	}
+	if !strings.Contains(t, "\n") {
+		return t + " " + strings.Join(files, " ")
+	}
+	return t + "\n" + strings.Join(files, " ")
+}
+
 func messageText(m reader.Message, full bool, limit int) (string, bool) {
 	if full {
-		return renderMessageText(m, true), false
+		return renderMessageTextLimit(m, true, 0), false
 	}
 	total := utf8.RuneCountInString(m.Text)
 	if total <= limit {
-		return renderMessageText(m, false), false
+		return renderMessageTextLimit(m, false, 0), false
 	}
-	clipped := m
-	clipped.Text = string([]rune(m.Text)[:limit])
-	return renderMessageText(clipped, false) + fmt.Sprintf("... (已截断，共 %d 字)", total), true
+	return renderMessageTextLimit(m, false, limit) + fmt.Sprintf("... (已截断，共 %d 字)", total), true
 }
 
 func renderImages(text string, images []reader.Image) string {
