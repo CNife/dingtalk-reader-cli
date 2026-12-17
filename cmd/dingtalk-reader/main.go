@@ -462,7 +462,7 @@ func commandHome() int {
 		a.cmd("sync"),
 		a.cmd("--help"),
 	}
-	path, uid, err := v.Current()
+	snap, err := v.CurrentSnapshot()
 	if err != nil {
 		if os.IsNotExist(err) {
 			o := obj(
@@ -475,10 +475,10 @@ func commandHome() int {
 		}
 		return a.runtimeError(err, []string{a.cmd("status"), a.cmd("sync")})
 	}
-	if explicit := v.ExplicitUID(); explicit != "" && explicit != uid {
+	if explicit := v.ExplicitUID(); explicit != "" && explicit != snap.UID {
 		return emitError(codeUIDMismatch, "指定的 UID 与现有快照不一致，请先运行 sync", []string{a.cmd("sync")})
 	}
-	r, err := reader.Open(path, uid)
+	r, err := reader.Open(snap.Path, snap.UID)
 	if err != nil {
 		return a.runtimeError(err, []string{a.cmd("status"), a.cmd("sync")})
 	}
@@ -486,9 +486,9 @@ func commandHome() int {
 
 	st := r.Stats()
 	unreadConvs, unreadMsgs := r.UnreadSummary()
-	stale := v.SourceChanged()
+	stale := v.SnapshotSourceChanged(snap)
 	snapFields := []toon.Field{
-		field("synced_at", formatMS(v.SyncedAt())),
+		field("synced_at", formatMS(v.SnapshotSyncedAt(snap))),
 		field("latest_message_at", st.LatestMessageAt),
 	}
 	if stale {

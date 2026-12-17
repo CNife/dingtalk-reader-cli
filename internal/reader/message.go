@@ -196,6 +196,10 @@ func (m Message) OwnText() string {
 	return m.ownText
 }
 
+func (m Message) SearchText() string {
+	return m.searchText
+}
+
 func (m Message) ActionURL() string {
 	return m.actionURL
 }

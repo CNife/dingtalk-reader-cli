@@ -187,6 +187,33 @@ type pointer struct {
 	UID      string `json:"uid"`
 }
 
+type Snapshot struct {
+	Path string
+	UID  string
+	meta map[string]string
+}
+
+func (v *Vault) snapshotFromPointer(p pointer) *Snapshot {
+	path := filepath.Join(v.dataDir, "decrypted", p.Snapshot)
+	meta := map[string]string{}
+	if m, err := snapshot.ReadMeta(path); err == nil && snapshot.ValidateMeta(m) == nil {
+		meta = m
+	}
+	return &Snapshot{Path: path, UID: p.UID, meta: meta}
+}
+
+func (v *Vault) CurrentSnapshot() (*Snapshot, error) {
+	p, err := v.readPointer()
+	if err != nil {
+		return nil, err
+	}
+	s := v.snapshotFromPointer(p)
+	if _, err := os.Stat(s.Path); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
 func (v *Vault) readPointer() (pointer, error) {
 	var p pointer
 	b, err := os.ReadFile(v.pointerPath())
@@ -217,35 +244,47 @@ func (v *Vault) SnapshotUID() string {
 }
 
 func (v *Vault) SyncedAt() int64 {
-	if path, _, err := v.Current(); err == nil {
-		if meta, err := snapshot.ReadMeta(path); err == nil && snapshot.ValidateMeta(meta) == nil {
-			if ms, err := strconv.ParseInt(meta[snapshot.MetaSyncedAtMS], 10, 64); err == nil && ms > 0 {
-				return ms
-			}
+	p, err := v.readPointer()
+	if err != nil {
+		return v.state.SyncedAt
+	}
+	return v.SnapshotSyncedAt(v.snapshotFromPointer(p))
+}
+
+func (v *Vault) SnapshotSyncedAt(s *Snapshot) int64 {
+	if s != nil {
+		if v.state.Snapshot != "" && v.state.Snapshot == filepath.Base(s.Path) && v.state.SyncedAt > 0 {
+			return v.state.SyncedAt
+		}
+		if ms, err := strconv.ParseInt(s.meta[snapshot.MetaSyncedAtMS], 10, 64); err == nil && ms > 0 {
+			return ms
 		}
 	}
 	return v.state.SyncedAt
 }
 
 func (v *Vault) SourceChanged() bool {
+	p, err := v.readPointer()
+	if err != nil {
+		return false
+	}
+	return v.SnapshotSourceChanged(v.snapshotFromPointer(p))
+}
+
+func (v *Vault) SnapshotSourceChanged(s *Snapshot) bool {
 	fingerprintValue := v.state.Fingerprint
 	sourceDir := v.state.SourceDir
-	if p, err := v.readPointer(); err == nil {
-		path := filepath.Join(v.dataDir, "decrypted", p.Snapshot)
-		if meta, err := snapshot.ReadMeta(path); err == nil && snapshot.ValidateMeta(meta) == nil {
-			if fp := meta[snapshot.MetaSourceFingerprint]; fp != "" {
-				fingerprintValue = fp
-			}
-			if sd := meta[snapshot.MetaSourceDir]; sd != "" {
-				sourceDir = sd
-			}
+	uid := ""
+	if s != nil {
+		uid = s.UID
+		if fp := s.meta[snapshot.MetaSourceFingerprint]; fp != "" {
+			fingerprintValue = fp
+		}
+		if sd := s.meta[snapshot.MetaSourceDir]; sd != "" {
+			sourceDir = sd
 		}
 	}
 	if fingerprintValue == "" {
-		return false
-	}
-	p, err := v.readPointer()
-	if err != nil {
 		return false
 	}
 	var dirs []string
@@ -264,7 +303,7 @@ func (v *Vault) SourceChanged() bool {
 	}
 	observed := false
 	for _, dir := range dirs {
-		fp := fingerprint(dir, p.UID)
+		fp := fingerprint(dir, uid)
 		if fp == "" {
 			continue
 		}
@@ -277,15 +316,11 @@ func (v *Vault) SourceChanged() bool {
 }
 
 func (v *Vault) Current() (string, string, error) {
-	p, err := v.readPointer()
+	s, err := v.CurrentSnapshot()
 	if err != nil {
 		return "", "", err
 	}
-	path := filepath.Join(v.dataDir, "decrypted", p.Snapshot)
-	if _, err := os.Stat(path); err != nil {
-		return "", "", err
-	}
-	return path, p.UID, nil
+	return s.Path, s.UID, nil
 }
 
 func (v *Vault) statePath() string {
@@ -357,9 +392,6 @@ func (v *Vault) cleanup() {
 		if strings.HasPrefix(filepath.Base(f), cur) {
 			continue
 		}
-		if st, err := os.Stat(f); err == nil && time.Since(st.ModTime()) < 10*time.Second {
-			continue
-		}
 		os.Remove(f)
 	}
 }
@@ -397,6 +429,7 @@ func (v *Vault) Sync(force bool) (*SyncResult, error) {
 		return nil, err
 	}
 	defer unlock()
+	v.cleanup()
 	dir, uid, err := v.resolve()
 	if err != nil {
 		return nil, err
@@ -422,6 +455,7 @@ func (v *Vault) Sync(force bool) (*SyncResult, error) {
 			if latest, err := strconv.ParseInt(meta[snapshot.MetaLatestMessageMS], 10, 64); err == nil {
 				v.state.LatestMS = latest
 			}
+			v.state.Snapshot = filepath.Base(curPath)
 			v.uid = uid
 			v.state.SourceDir = filepath.Clean(dir)
 			v.state.SyncedAt = time.Now().UnixMilli()
