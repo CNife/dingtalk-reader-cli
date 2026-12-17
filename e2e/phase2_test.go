@@ -62,6 +62,11 @@ func setupPhase2(t *testing.T) (string, string) {
 		insert(12, "gsearch", "77777777", now+12000, 2, `{"text":""}`, "")
 		text(9000, "g1", now+13000, strings.Repeat("长", 350))
 
+		conv("glongctx", "长上下文群", now+14000)
+		text(1, "glongctx", now+15000, strings.Repeat("长", 350))
+		text(2, "glongctx", now+16000, "LONGCTXHIT 命中")
+		text(3, "glongctx", now+17000, strings.Repeat("更", 1200))
+
 		conv("gtype", "类型群", now+20_000)
 		card(1, "gtype", now+21_000, "类型卡片", "类型卡片正文")
 		text(2, "gtype", now+22_000, "普通文本")
@@ -365,6 +370,22 @@ func TestCLIPhase2SearchSemantics(t *testing.T) {
 	secondCtx := asObjects(t, fieldOf(t, ctxRows[1], "context"))
 	if got := phase2MIDList(t, secondCtx); got != "2" {
 		t.Fatalf("mid1 context = %s", got)
+	}
+
+	longCtx := runCLIObject(t, home, "search", "LONGCTXHIT", "--cid", "glongctx", "--context", "1", "--data", dataDir)
+	longRows := asObjects(t, fieldOf(t, longCtx, "messages"))
+	if len(longRows) != 1 || numField(t, longRows[0], "mid") != 2 {
+		t.Fatalf("long context rows = %v", longCtx)
+	}
+	neighbors := asObjects(t, fieldOf(t, longRows[0], "context"))
+	if got := phase2MIDList(t, neighbors); got != "1,3" {
+		t.Fatalf("long context neighbors = %s", got)
+	}
+	if got := strField(t, neighbors[0], "text"); got != strings.Repeat("长", 350) {
+		t.Fatalf("long context 350 text = %q", got)
+	}
+	if got := strField(t, neighbors[1], "text"); got != strings.Repeat("更", 1000)+"... (已截断，共 1200 字)" {
+		t.Fatalf("long context 1200 text = %q", got)
 	}
 
 	typed := runCLIObject(t, home, "search", "KINDMATCH", "--cid", "gsearch", "--content-type", "file,card", "--data", dataDir)
