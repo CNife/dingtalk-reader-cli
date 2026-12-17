@@ -529,3 +529,12 @@ func TestCLIPhase2ValidationBeforeVaultAndHelp(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIPhase2SQLDuplicateColumns(t *testing.T) {
+	home, dataDir := setupPhase2(t)
+	m, _ := runCLIError(t, home, 2, "sql", `SELECT 1 AS x, 2 AS x`, "--data", dataDir)
+	assertError(t, m, "VALIDATION_ERROR", "")
+	if !strings.Contains(strField(t, m, "error"), "重复列名") {
+		t.Fatalf("sql duplicate columns error = %v", m)
+	}
+}

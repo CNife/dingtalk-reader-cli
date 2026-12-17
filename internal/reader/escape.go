@@ -421,12 +421,7 @@ func (r *Reader) QuerySQL(query string, params []string, limit int) (*RawQueryRe
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), SQLTimeout)
 	defer cancel()
-	db, err := sqlitex.Open(r.path, "mode=ro&immutable=1")
-	if err != nil {
-		return nil, err
-	}
-	defer db.Close()
-	conn, err := db.Conn(ctx)
+	conn, err := r.db.Conn(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -446,6 +441,13 @@ func (r *Reader) QuerySQL(query string, params []string, limit int) (*RawQueryRe
 	columns, err := rows.Columns()
 	if err != nil {
 		return nil, classifySQLError(ctx, err)
+	}
+	seen := make(map[string]bool, len(columns))
+	for _, col := range columns {
+		if seen[col] {
+			return nil, fmt.Errorf("%w：SQL 结果包含重复列名 %q，请为每一列设置唯一别名", ErrInvalidQuery, col)
+		}
+		seen[col] = true
 	}
 	result := &RawQueryResult{Columns: columns, Rows: [][]any{}}
 	values := make([]any, len(columns))
