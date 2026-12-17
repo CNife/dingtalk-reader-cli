@@ -2,6 +2,7 @@ package e2e_test
 
 import (
 	"database/sql"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -17,6 +18,7 @@ func TestCLIStateSaveFailureKeepsCurrentSnapshot(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			home, dataDir := setupFeature(t)
 			oldSnap := snapshotPath(t, dataDir)
+			oldSnapBase := filepath.Base(oldSnap)
 			oldSnapData, err := os.ReadFile(oldSnap)
 			if err != nil {
 				t.Fatal(err)
@@ -36,16 +38,52 @@ func TestCLIStateSaveFailureKeepsCurrentSnapshot(t *testing.T) {
 					t.Fatal(err)
 				}
 			} else {
-				if err := os.Remove(statePath); err != nil {
+				if err := os.WriteFile(statePath+".tmp", nil, 0o600); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.Mkdir(statePath, 0o700); err != nil {
-					t.Fatal(err)
-				}
+				stop := make(chan struct{})
+				go func() {
+					defer close(stop)
+					deadline := time.Now().Add(5 * time.Second)
+					for time.Now().Before(deadline) {
+						entries, err := os.ReadDir(filepath.Join(dataDir, "decrypted"))
+						if err == nil {
+							for _, e := range entries {
+								name := e.Name()
+								if name != oldSnapBase && strings.HasPrefix(name, "dingtalk_") && strings.HasSuffix(name, ".db") {
+									if os.Chmod(dataDir, 0o555) == nil {
+										return
+									}
+								}
+							}
+						}
+						time.Sleep(50 * time.Microsecond)
+					}
+				}()
+				t.Cleanup(func() {
+					<-stop
+					_ = os.Chmod(dataDir, 0o755)
+				})
 			}
 
 			m, _ := runCLIError(t, home, 1, "sync", "--force", "--data", dataDir)
 			assertError(t, m, "RUNTIME_ERROR", "")
+
+			if mode == "rename" {
+				tmpState, err := os.ReadFile(statePath + ".tmp")
+				if err != nil {
+					t.Fatalf("state temp missing after rename failure: %v", err)
+				}
+				var pending struct {
+					Snapshot string `json:"snapshot"`
+				}
+				if err := json.Unmarshal(tmpState, &pending); err != nil {
+					t.Fatalf("state temp not valid JSON: %v", err)
+				}
+				if pending.Snapshot == "" || pending.Snapshot == oldSnapBase {
+					t.Fatalf("state temp snapshot = %q, want freshly built snapshot (old %s)", pending.Snapshot, oldSnapBase)
+				}
+			}
 
 			gotCurrent, err := os.ReadFile(currentPath)
 			if err != nil {
@@ -68,16 +106,12 @@ func TestCLIStateSaveFailureKeepsCurrentSnapshot(t *testing.T) {
 			if len(snaps) != 1 || snaps[0] != oldSnap {
 				t.Fatalf("snapshots after state failure = %v, want [%s]", snaps, oldSnap)
 			}
-			if mode == "write" {
-				gotState, err := os.ReadFile(statePath)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if string(gotState) != string(oldState) {
-					t.Fatalf("state changed after write failure")
-				}
-			} else if _, err := os.Stat(statePath + ".tmp"); !os.IsNotExist(err) {
-				t.Fatalf("state temp file survived rename failure: %v", err)
+			gotState, err := os.ReadFile(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(gotState) != string(oldState) {
+				t.Fatalf("state changed after state save failure")
 			}
 		})
 	}
