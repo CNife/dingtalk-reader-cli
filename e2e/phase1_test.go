@@ -123,7 +123,7 @@ func TestCLISearchSnippetCentering(t *testing.T) {
 
 func TestCLIAroundAnchorRetentionWithNoBots(t *testing.T) {
 	home, dataDir := setupFeature(t)
-	now := time.Now().UnixMilli() + 600000
+	now := fixtureMS(600000)
 	mutateSource(t, home, dataDir, func(db *sql.DB) {
 		insert := func(mid int64, sender string, offset int64, recall int) {
 			execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, ?, '', '', 0, '')`,

@@ -127,7 +127,7 @@ func TestCLICandidateSelectionRefreshesAtRead(t *testing.T) {
 	if err := os.WriteFile(thumb, []byte(strings.Repeat("t", 1024)), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	now := time.Now().UnixMilli() + 1000000
+	now := fixtureMS(1000000)
 	mutateSource(t, home, dataDir, func(db *sql.DB) {
 		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
 			420, "g1", "77777777", now+420000, `{"text":"候选图关键词 [图片]"}`)
@@ -268,7 +268,7 @@ func TestCLIAttachmentCandidateMergesColumnAndContent(t *testing.T) {
 	home, dataDir := setupFeature(t)
 	mediaDir := t.TempDir()
 	local := filepath.Join(mediaDir, "dual.pdf")
-	now := time.Now().UnixMilli() + 1000000
+	now := fixtureMS(1000000)
 	mutateSource(t, home, dataDir, func(db *sql.DB) {
 		content := `{"attachments":[{"type":501,"url":"https://example.com/dual.pdf","extension":{"f_name":"双表示.pdf","f_size":2048,"f_type":"pdf","path":` +
 			quoteJSON(local) + `}}]}`
