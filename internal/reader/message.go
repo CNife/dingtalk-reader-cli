@@ -420,33 +420,32 @@ func refreshLocalState(m *Message) {
 			size      int64
 		}
 		states := make([]candidateState, 0, len(cands))
-		orig := -1
 		for _, c := range cands {
 			size, ok := localFileSize(c.LocalPath)
 			cached := ok && size > 500
-			if c.IsOriginal && orig < 0 {
-				orig = len(states)
-			}
 			states = append(states, candidateState{candidate: c, cached: cached, size: size})
 		}
 		chosen := 0
-		if orig >= 0 {
-			chosen = orig
-			if !states[orig].cached {
-				for idx, st := range states {
-					if idx != orig && !st.candidate.IsOriginal && st.cached {
-						chosen = idx
-						break
-					}
+		firstOrig, cachedOrig, cachedThumb := -1, -1, -1
+		for idx, st := range states {
+			if st.candidate.IsOriginal {
+				if firstOrig < 0 {
+					firstOrig = idx
 				}
-			}
-		} else {
-			for idx, st := range states {
-				if st.cached {
-					chosen = idx
-					break
+				if st.cached && cachedOrig < 0 {
+					cachedOrig = idx
 				}
+			} else if st.cached && cachedThumb < 0 {
+				cachedThumb = idx
 			}
+		}
+		switch {
+		case cachedOrig >= 0:
+			chosen = cachedOrig
+		case cachedThumb >= 0:
+			chosen = cachedThumb
+		case firstOrig >= 0:
+			chosen = firstOrig
 		}
 		picked := states[chosen]
 		img.URL = picked.candidate.URL

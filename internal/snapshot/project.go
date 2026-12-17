@@ -577,8 +577,12 @@ func (p *projector) richTextText(cid string, content map[string]any, fallback st
 }
 
 func (p *projector) imageInfo(cid string, mid int64, blurredPath string) *imageInfo {
+	type imageCandidateEntry struct {
+		img        *image
+		isOriginal bool
+	}
+	type pair struct{ entries []imageCandidateEntry }
 	info := &imageInfo{Images: []image{}}
-	type pair struct{ orig, thumb *image }
 	var order []string
 	byBase := map[string]*pair{}
 	rows, err := p.raw.Query(`SELECT url, local_path, image_type FROM im_image_info WHERE cid = ? AND mid = ?
@@ -609,36 +613,48 @@ func (p *projector) imageInfo(cid string, mid int64, blurredPath string) *imageI
 				order = append(order, base)
 			}
 			img := &image{FileSize: size, URL: u, Cached: cached, LocalPath: lpStr}
-			if isThumb {
-				pr.thumb = img
-			} else {
-				pr.orig = img
-			}
+			pr.entries = append(pr.entries, imageCandidateEntry{img: img, isOriginal: !isThumb})
 		}
 		rows.Close()
 	}
 	for _, b := range order {
 		pr := byBase[b]
 		var candidates []storedCandidate
-		if pr.orig != nil {
+		var cachedOrig, cachedThumb, firstOrig *image
+		for _, e := range pr.entries {
 			candidates = append(candidates, storedCandidate{
-				URL: pr.orig.URL, LocalPath: pr.orig.LocalPath, IsOriginal: true,
+				URL: e.img.URL, LocalPath: e.img.LocalPath, IsOriginal: e.isOriginal,
 			})
+			if e.isOriginal {
+				if firstOrig == nil {
+					firstOrig = e.img
+				}
+				if e.img.Cached && cachedOrig == nil {
+					cachedOrig = e.img
+				}
+			} else if e.img.Cached && cachedThumb == nil {
+				cachedThumb = e.img
+			}
 		}
-		if pr.thumb != nil {
-			candidates = append(candidates, storedCandidate{
-				URL: pr.thumb.URL, LocalPath: pr.thumb.LocalPath,
-			})
+		var selected *image
+		selectedOrig := false
+		switch {
+		case cachedOrig != nil:
+			selected, selectedOrig = cachedOrig, true
+		case cachedThumb != nil:
+			selected = cachedThumb
+		case firstOrig != nil:
+			selected, selectedOrig = firstOrig, true
+		case len(pr.entries) > 0:
+			selected = pr.entries[0].img
 		}
-		img := pr.orig
-		if img == nil || (!img.Cached && pr.thumb != nil && pr.thumb.Cached) {
-			img = pr.thumb
+		if selected == nil {
+			continue
 		}
-		if img == pr.orig {
-			img.IsOriginal = true
-		}
+		img := *selected
+		img.IsOriginal = selectedOrig
 		img.candidates = candidates
-		info.Images = append(info.Images, *img)
+		info.Images = append(info.Images, img)
 	}
 	if len(info.Images) == 0 {
 		if blurredPath != "" {

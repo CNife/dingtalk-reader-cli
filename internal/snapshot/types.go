@@ -821,24 +821,56 @@ func decodeAttachment(att, ext, rowExt map[string]any, fromColumn bool, byName m
 	return a
 }
 
+func contentAttachmentName(cam map[string]any) string {
+	cext := asMap(cam["extension"])
+	return firstNonEmpty(sqlitex.Str(cext["f_name"]), sqlitex.Str(cam["filename"]))
+}
+
+func attachmentURLConflict(rawURL, camURL string) bool {
+	return rawURL != "" && camURL != "" && rawURL != camURL
+}
+
+func attachmentNameConflict(rawName, camName string) bool {
+	return rawName != "" && camName != "" && rawName != camName
+}
+
 func matchContentAttachment(att, ext map[string]any, index int, contentAtts []any) map[string]any {
 	if len(contentAtts) == 0 {
 		return nil
 	}
 	url := sqlitex.Str(att["url"])
 	name := firstNonEmpty(sqlitex.Str(ext["f_name"]), sqlitex.Str(att["filename"]))
-	for _, item := range contentAtts {
-		cam := asMap(item)
-		cext := asMap(cam["extension"])
-		if url != "" && sqlitex.Str(cam["url"]) == url {
-			return cam
+	if url != "" {
+		for _, item := range contentAtts {
+			cam := asMap(item)
+			if sqlitex.Str(cam["url"]) == url {
+				return cam
+			}
 		}
-		if name != "" && firstNonEmpty(sqlitex.Str(cext["f_name"]), sqlitex.Str(cam["filename"])) == name {
-			return cam
+	}
+	if name != "" {
+		var matches []map[string]any
+		for _, item := range contentAtts {
+			cam := asMap(item)
+			if contentAttachmentName(cam) != name || attachmentURLConflict(url, sqlitex.Str(cam["url"])) {
+				continue
+			}
+			matches = append(matches, cam)
+		}
+		if len(matches) == 1 {
+			return matches[0]
+		}
+		if len(matches) > 1 {
+			return nil
 		}
 	}
 	if index >= 0 && index < len(contentAtts) {
-		return asMap(contentAtts[index])
+		cam := asMap(contentAtts[index])
+		if attachmentURLConflict(url, sqlitex.Str(cam["url"])) ||
+			attachmentNameConflict(name, contentAttachmentName(cam)) {
+			return nil
+		}
+		return cam
 	}
 	return nil
 }
@@ -847,6 +879,7 @@ func parseAttachments(raw string, content, rowExt map[string]any) []attachment {
 	out := []attachment{}
 	contentAtts, _ := content["attachments"].([]any)
 	byName := map[string]string{}
+	ambiguousNames := map[string]bool{}
 	for _, ca := range contentAtts {
 		cam := asMap(ca)
 		ext := asMap(cam["extension"])
@@ -855,8 +888,15 @@ func parseAttachments(raw string, content, rowExt map[string]any) []attachment {
 			name = sqlitex.Str(cam["filename"])
 		}
 		if fp := sqlitex.Str(cam["filepath"]); name != "" && fp != "" {
-			byName[name] = fp
+			if old, ok := byName[name]; ok && old != fp {
+				ambiguousNames[name] = true
+			} else {
+				byName[name] = fp
+			}
 		}
+	}
+	for name := range ambiguousNames {
+		delete(byName, name)
 	}
 
 	if raw != "" {
