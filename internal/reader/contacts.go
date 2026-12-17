@@ -161,6 +161,26 @@ func (r *Reader) Members(cid, keyword string, limit, offset int) (int, []Member,
 			byUID[c.OwnerID] = memberRow{isOwner: true}
 		}
 	}
+	rows, err = r.db.Query(`SELECT sender_id, count(*) FROM messages
+		WHERE cid = ? AND is_recalled = 0 AND is_system = 0 AND sender_id != 0 GROUP BY sender_id`, cid)
+	if err != nil {
+		return 0, nil, err
+	}
+	for rows.Next() {
+		var uid, messages int64
+		if err := rows.Scan(&uid, &messages); err != nil {
+			rows.Close()
+			return 0, nil, err
+		}
+		if _, ok := byUID[uid]; !ok {
+			byUID[uid] = memberRow{messages: messages}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, nil, err
+	}
+	rows.Close()
 	uids := make([]int64, 0, len(byUID))
 	for uid := range byUID {
 		uids = append(uids, uid)

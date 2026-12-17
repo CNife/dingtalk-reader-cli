@@ -619,6 +619,17 @@ func (p *projector) imageInfo(cid string, mid int64, blurredPath string) *imageI
 	}
 	for _, b := range order {
 		pr := byBase[b]
+		var candidates []storedCandidate
+		if pr.orig != nil {
+			candidates = append(candidates, storedCandidate{
+				URL: pr.orig.URL, LocalPath: pr.orig.LocalPath, IsOriginal: true,
+			})
+		}
+		if pr.thumb != nil {
+			candidates = append(candidates, storedCandidate{
+				URL: pr.thumb.URL, LocalPath: pr.thumb.LocalPath,
+			})
+		}
 		img := pr.orig
 		if img == nil || (!img.Cached && pr.thumb != nil && pr.thumb.Cached) {
 			img = pr.thumb
@@ -626,12 +637,16 @@ func (p *projector) imageInfo(cid string, mid int64, blurredPath string) *imageI
 		if img == pr.orig {
 			img.IsOriginal = true
 		}
+		img.candidates = candidates
 		info.Images = append(info.Images, *img)
 	}
 	if len(info.Images) == 0 {
 		if blurredPath != "" {
 			if st, err := os.Stat(blurredPath); err == nil && st.Size() > 500 {
-				info.Images = append(info.Images, image{FileSize: st.Size(), Cached: true, LocalPath: blurredPath})
+				info.Images = append(info.Images, image{
+					FileSize: st.Size(), Cached: true, LocalPath: blurredPath,
+					candidates: []storedCandidate{{LocalPath: blurredPath}},
+				})
 			}
 		}
 	}
@@ -799,21 +814,27 @@ func nullableText(s string) any {
 func storedAttachments(m *projectedMessage) any {
 	var list []storedAttachment
 	for _, a := range m.Attachments {
-		list = append(list, storedAttachment{
+		sa := storedAttachment{
 			Type: a.Type, URL: a.URL, Size: a.Size, Filename: a.Filename,
 			FileSize: a.FileSize, FileType: a.FileType, LocalAvailable: a.LocalAvailable,
 			LocalPath: a.LocalPath, Markdown: a.Markdown, Description: a.Description,
-		})
+		}
+		for _, p := range a.candidates {
+			sa.Candidates = append(sa.Candidates, storedCandidate{LocalPath: p})
+		}
+		list = append(list, sa)
 	}
 	if m.ImageInfo != nil {
 		if len(m.ImageInfo.Images) == 0 {
 			list = append(list, storedAttachment{Kind: "image_info"})
 		}
 		for _, img := range m.ImageInfo.Images {
-			list = append(list, storedAttachment{
+			sa := storedAttachment{
 				Kind: "image", URL: img.URL, FileSize: img.FileSize,
 				Cached: img.Cached, LocalPath: img.LocalPath, IsOriginal: img.IsOriginal,
-			})
+			}
+			sa.Candidates = append(sa.Candidates, img.candidates...)
+			list = append(list, sa)
 		}
 	}
 	if len(list) == 0 {
@@ -985,7 +1006,7 @@ func Build(rawPath, outPath, uid, sourceDir, fingerprint string) (*BuildResult, 
 				row[strings.ToLower(c)] = vals[i]
 			}
 			m := p.projectRow(row)
-			if m.CreatedAt > latestAll {
+			if !m.IsRecalled && m.CreatedAt > latestAll {
 				latestAll = m.CreatedAt
 			}
 			if _, err := stmtMsg.Exec(
@@ -1024,8 +1045,8 @@ func Build(rawPath, outPath, uid, sourceDir, fingerprint string) (*BuildResult, 
 			}
 			if !m.IsRecalled && !m.IsSystem {
 				if c := p.convByID[m.CID]; c != nil && c.Type == "group" && m.SenderID != 0 {
-					gm := addMember(m.CID, m.SenderID, "", "", false)
-					if gm != nil {
+					key := m.CID + "\x00" + strconv.FormatInt(m.SenderID, 10)
+					if gm := groupMembers[key]; gm != nil {
 						gm.MessageCount++
 						if m.CreatedAt > gm.LastMessageAt {
 							gm.LastMessageAt = m.CreatedAt

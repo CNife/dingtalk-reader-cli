@@ -38,6 +38,12 @@ var contentTypeNames = map[int64]string{
 	CTSchedule: "日程", CTInteractiveCard: "互动卡片", CTMiniAppCard: "小程序卡片", CTContact: "名片", CTQuote: "引用消息",
 }
 
+type storedCandidate struct {
+	URL        string `json:"url,omitempty"`
+	LocalPath  string `json:"local_path,omitempty"`
+	IsOriginal bool   `json:"is_original,omitempty"`
+}
+
 type attachment struct {
 	Type           int64  `json:"type"`
 	URL            string `json:"url"`
@@ -49,22 +55,24 @@ type attachment struct {
 	LocalPath      string `json:"local_path,omitempty"`
 	Markdown       string `json:"markdown,omitempty"`
 	Description    string `json:"description,omitempty"`
+	candidates     []string
 }
 
 type storedAttachment struct {
-	Kind           string `json:"kind,omitempty"`
-	Type           int64  `json:"type,omitempty"`
-	URL            string `json:"url,omitempty"`
-	Size           int64  `json:"size,omitempty"`
-	Filename       string `json:"filename,omitempty"`
-	FileSize       int64  `json:"file_size,omitempty"`
-	FileType       string `json:"file_type,omitempty"`
-	LocalAvailable *bool  `json:"local_available,omitempty"`
-	LocalPath      string `json:"local_path,omitempty"`
-	Markdown       string `json:"markdown,omitempty"`
-	Description    string `json:"description,omitempty"`
-	Cached         bool   `json:"cached,omitempty"`
-	IsOriginal     bool   `json:"is_original,omitempty"`
+	Kind           string            `json:"kind,omitempty"`
+	Type           int64             `json:"type,omitempty"`
+	URL            string            `json:"url,omitempty"`
+	Size           int64             `json:"size,omitempty"`
+	Filename       string            `json:"filename,omitempty"`
+	FileSize       int64             `json:"file_size,omitempty"`
+	FileType       string            `json:"file_type,omitempty"`
+	LocalAvailable *bool             `json:"local_available,omitempty"`
+	LocalPath      string            `json:"local_path,omitempty"`
+	Markdown       string            `json:"markdown,omitempty"`
+	Description    string            `json:"description,omitempty"`
+	Cached         bool              `json:"cached,omitempty"`
+	IsOriginal     bool              `json:"is_original,omitempty"`
+	Candidates     []storedCandidate `json:"candidates,omitempty"`
 }
 
 type image struct {
@@ -73,6 +81,7 @@ type image struct {
 	Cached     bool   `json:"cached"`
 	LocalPath  string `json:"local_path"`
 	IsOriginal bool   `json:"is_original"`
+	candidates []storedCandidate
 }
 
 type imageInfo struct {
@@ -758,13 +767,12 @@ func fileExists(p string) bool {
 }
 
 func resolveLocal(a *attachment, candidates ...string) {
-	for _, p := range candidates {
-		if p == "" || strings.HasPrefix(p, `\\`) {
-			continue
-		}
-		if a.LocalPath == "" {
-			a.LocalPath = p
-		}
+	list := collectCandidates(candidates...)
+	a.candidates = list
+	if len(list) > 0 {
+		a.LocalPath = list[0]
+	}
+	for _, p := range list {
 		if fileExists(p) {
 			a.LocalPath = p
 			a.LocalAvailable = new(true)
@@ -772,6 +780,17 @@ func resolveLocal(a *attachment, candidates ...string) {
 		}
 	}
 	a.LocalAvailable = new(false)
+}
+
+func collectCandidates(candidates ...string) []string {
+	var list []string
+	for _, p := range candidates {
+		if p == "" || strings.HasPrefix(p, `\\`) {
+			continue
+		}
+		list = append(list, p)
+	}
+	return list
 }
 
 func decodeAttachment(att, ext, rowExt map[string]any, fromColumn bool, byName map[string]string) attachment {

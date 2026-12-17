@@ -73,8 +73,8 @@ ael.Invariant("atomic_publish") {
     category = "consistency"
     scope = [ref.component("vault")]
     title = "原子发布快照"
-    statement = "快照写入全新文件名，current 指针先写临时文件再 rename，读取方只命中已发布的完整快照。"
-    description = "快照文件从不覆盖已发布文件；并发读者可能看到旧指针或新指针，但不会看到写了一半的指针文件。"
+    statement = "快照写入全新文件名，state 先于 current 保存，current 指针先写临时文件再 rename，读取方只命中已发布的完整快照。"
+    description = "快照文件从不覆盖已发布文件；并发读者可能看到旧指针或新指针，但不会看到写了一半的指针文件；state 保存或 current 发布失败时恢复旧 state 并保留旧 current 与旧快照，两者都成功后才清理旧快照。"
 }
 
 ael.Invariant("single_sync") {
@@ -163,7 +163,7 @@ ael.Operation(ref.component("vault"), "open_read_only") {
 
 ael.Operation(ref.component("vault"), "sync") {
     title = "同步快照"
-    statement = "在 writer.lock.sqlite 写租约内比较指纹，解密主库与 WAL，投影为规范化不可变快照，再原子发布 current 与 state。"
+    statement = "在 writer.lock.sqlite 写租约内比较指纹，解密主库与 WAL，投影为规范化不可变快照，再先保存 state 后原子发布 current，并在成功后清理旧快照。"
     writes = [
         ref.component("vault").state("snapshot")
         ref.component("vault").state("current_pointer")
@@ -175,13 +175,14 @@ ael.Operation(ref.component("vault"), "sync") {
     post = [
         "成功后 current 指向本轮发布的完整快照，快照 meta 与 state 都记录对应指纹与统计。"
         "源库大小、修改时间与 meta.source_fingerprint 未变化且未加 --force 时跳过解密，只刷新 SyncedAt。"
-        "任何失败都删除本轮临时解密库与半成品快照并保持旧 current 不变。"
+        "任何失败都删除本轮临时解密库与半成品快照，保持旧 current、旧快照与旧 state 不变。"
     ]
     errors = {
         Busy = "同一数据目录已有同步持锁、等待 3 秒仍未获得写租约时返回 ErrBusy。"
         NoSource = "找不到钉钉库或无法识别 UID 时返回，数据目录保持原样。"
         DecryptError = "主库页解密或页对齐校验失败时返回，删除临时快照。"
         WALError = "WAL 页大小或逐帧校验失败时返回，删除临时快照。"
+        StateError = "state.json 写入或 rename 失败时返回错误，不切换 current 并删除本轮快照。"
     }
     preserves = [
         ref.invariant("source_untouched")

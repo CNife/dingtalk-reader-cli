@@ -159,16 +159,18 @@ type Message struct {
 	MentionsAll       bool              `json:"mentions_all"`
 	IsSystem          bool              `json:"is_system"`
 
-	contentKind  string
-	searchText   string
-	ownText      string
-	blurredPath  string
-	quoteCid     string
-	quoteMid     int64
-	actionURL    string
-	myReaction   bool
-	isBotSender  bool
-	threadParent string
+	contentKind          string
+	searchText           string
+	ownText              string
+	blurredPath          string
+	quoteCid             string
+	quoteMid             int64
+	actionURL            string
+	myReaction           bool
+	isBotSender          bool
+	threadParent         string
+	attachmentCandidates [][]string
+	imageCandidates      [][]storedCandidate
 }
 
 const messageCols = `cid, mid, sender_id, sender_name, created_at, created_at_str, content_type, content_type_name, content_kind,
@@ -182,20 +184,27 @@ type rowsScanner interface {
 	Err() error
 }
 
+type storedCandidate struct {
+	URL        string `json:"url,omitempty"`
+	LocalPath  string `json:"local_path,omitempty"`
+	IsOriginal bool   `json:"is_original,omitempty"`
+}
+
 type storedAttachment struct {
-	Kind           string `json:"kind,omitempty"`
-	Type           int64  `json:"type,omitempty"`
-	URL            string `json:"url,omitempty"`
-	Size           int64  `json:"size,omitempty"`
-	Filename       string `json:"filename,omitempty"`
-	FileSize       int64  `json:"file_size,omitempty"`
-	FileType       string `json:"file_type,omitempty"`
-	LocalAvailable *bool  `json:"local_available,omitempty"`
-	LocalPath      string `json:"local_path,omitempty"`
-	Markdown       string `json:"markdown,omitempty"`
-	Description    string `json:"description,omitempty"`
-	Cached         bool   `json:"cached,omitempty"`
-	IsOriginal     bool   `json:"is_original,omitempty"`
+	Kind           string            `json:"kind,omitempty"`
+	Type           int64             `json:"type,omitempty"`
+	URL            string            `json:"url,omitempty"`
+	Size           int64             `json:"size,omitempty"`
+	Filename       string            `json:"filename,omitempty"`
+	FileSize       int64             `json:"file_size,omitempty"`
+	FileType       string            `json:"file_type,omitempty"`
+	LocalAvailable *bool             `json:"local_available,omitempty"`
+	LocalPath      string            `json:"local_path,omitempty"`
+	Markdown       string            `json:"markdown,omitempty"`
+	Description    string            `json:"description,omitempty"`
+	Cached         bool              `json:"cached,omitempty"`
+	IsOriginal     bool              `json:"is_original,omitempty"`
+	Candidates     []storedCandidate `json:"candidates,omitempty"`
 }
 
 func (m Message) OwnText() string {
@@ -281,6 +290,8 @@ func (r *Reader) scanMessage(rows rowsScanner) (Message, error) {
 		}
 	}
 	m.Attachments = []Attachment{}
+	var attachmentCandidates [][]string
+	var imageCandidates [][]storedCandidate
 	if attachmentsJSON.Valid && attachmentsJSON.String != "" {
 		var stored []storedAttachment
 		if json.Unmarshal([]byte(attachmentsJSON.String), &stored) == nil {
@@ -298,12 +309,33 @@ func (r *Reader) scanMessage(rows rowsScanner) (Message, error) {
 					info.Images = append(info.Images, Image{
 						FileSize: s.FileSize, URL: s.URL, Cached: s.Cached, LocalPath: s.LocalPath, IsOriginal: s.IsOriginal,
 					})
+					var cands []storedCandidate
+					if len(s.Candidates) > 0 {
+						cands = append(cands, s.Candidates...)
+					} else if s.LocalPath != "" || s.URL != "" {
+						cands = append(cands, storedCandidate{URL: s.URL, LocalPath: s.LocalPath, IsOriginal: s.IsOriginal})
+					}
+					imageCandidates = append(imageCandidates, cands)
 				default:
+					var cands []string
+					track := len(s.Candidates) > 0 || s.LocalAvailable != nil || s.LocalPath != ""
+					for _, c := range s.Candidates {
+						if c.LocalPath != "" {
+							cands = append(cands, c.LocalPath)
+						}
+					}
+					if len(cands) == 0 && s.LocalPath != "" {
+						cands = append(cands, s.LocalPath)
+					}
+					if track && cands == nil {
+						cands = []string{}
+					}
 					m.Attachments = append(m.Attachments, Attachment{
 						Type: s.Type, URL: s.URL, Size: s.Size, Filename: s.Filename, FileSize: s.FileSize,
 						FileType: s.FileType, LocalAvailable: s.LocalAvailable, LocalPath: s.LocalPath,
 						Markdown: s.Markdown, Description: s.Description,
 					})
+					attachmentCandidates = append(attachmentCandidates, cands)
 				}
 			}
 			if info != nil {
@@ -311,6 +343,8 @@ func (r *Reader) scanMessage(rows rowsScanner) (Message, error) {
 			}
 		}
 	}
+	m.attachmentCandidates = attachmentCandidates
+	m.imageCandidates = imageCandidates
 	refreshLocalState(&m)
 	return m, nil
 }
@@ -329,11 +363,32 @@ func localFileSize(p string) (int64, bool) {
 func refreshLocalState(m *Message) {
 	for i := range m.Attachments {
 		a := &m.Attachments[i]
-		if a.LocalAvailable == nil && a.LocalPath == "" {
-			continue
+		var cands []string
+		if i < len(m.attachmentCandidates) {
+			cands = m.attachmentCandidates[i]
 		}
-		_, ok := localFileSize(a.LocalPath)
-		avail := ok
+		if cands == nil {
+			if a.LocalAvailable == nil && a.LocalPath == "" {
+				continue
+			}
+			if a.LocalPath != "" {
+				cands = []string{a.LocalPath}
+			}
+		}
+		selected := ""
+		available := false
+		for _, p := range cands {
+			if _, ok := localFileSize(p); ok {
+				selected = p
+				available = true
+				break
+			}
+		}
+		if !available && len(cands) > 0 {
+			selected = cands[0]
+		}
+		a.LocalPath = selected
+		avail := available
 		a.LocalAvailable = &avail
 	}
 	if m.ImageInfo == nil {
@@ -346,11 +401,61 @@ func refreshLocalState(m *Message) {
 	}
 	for i := range m.ImageInfo.Images {
 		img := &m.ImageInfo.Images[i]
-		img.Cached = false
+		var cands []storedCandidate
+		if i < len(m.imageCandidates) {
+			cands = m.imageCandidates[i]
+		}
+		if len(cands) == 0 {
+			img.Cached = false
+			img.FileSize = 0
+			if size, ok := localFileSize(img.LocalPath); ok && size > 500 {
+				img.Cached = true
+				img.FileSize = size
+			}
+			continue
+		}
+		type candidateState struct {
+			candidate storedCandidate
+			cached    bool
+			size      int64
+		}
+		states := make([]candidateState, 0, len(cands))
+		orig := -1
+		for _, c := range cands {
+			size, ok := localFileSize(c.LocalPath)
+			cached := ok && size > 500
+			if c.IsOriginal && orig < 0 {
+				orig = len(states)
+			}
+			states = append(states, candidateState{candidate: c, cached: cached, size: size})
+		}
+		chosen := 0
+		if orig >= 0 {
+			chosen = orig
+			if !states[orig].cached {
+				for idx, st := range states {
+					if idx != orig && !st.candidate.IsOriginal && st.cached {
+						chosen = idx
+						break
+					}
+				}
+			}
+		} else {
+			for idx, st := range states {
+				if st.cached {
+					chosen = idx
+					break
+				}
+			}
+		}
+		picked := states[chosen]
+		img.URL = picked.candidate.URL
+		img.LocalPath = picked.candidate.LocalPath
+		img.IsOriginal = picked.candidate.IsOriginal
+		img.Cached = picked.cached
 		img.FileSize = 0
-		if size, ok := localFileSize(img.LocalPath); ok && size > 500 {
-			img.Cached = true
-			img.FileSize = size
+		if picked.cached {
+			img.FileSize = picked.size
 		}
 	}
 	m.ImageInfo.FileSize = 0

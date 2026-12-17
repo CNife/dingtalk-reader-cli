@@ -365,7 +365,11 @@ func (v *Vault) saveState() error {
 	if err := writePrivateFile(tmp, b); err != nil {
 		return err
 	}
-	return os.Rename(tmp, v.statePath())
+	if err := os.Rename(tmp, v.statePath()); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func (v *Vault) publish(path, uid string) error {
@@ -377,7 +381,11 @@ func (v *Vault) publish(path, uid string) error {
 	if err := writePrivateFile(tmp, b); err != nil {
 		return err
 	}
-	return os.Rename(tmp, v.pointerPath())
+	if err := os.Rename(tmp, v.pointerPath()); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func (v *Vault) cleanup() {
@@ -482,11 +490,7 @@ func (v *Vault) Sync(force bool) (*SyncResult, error) {
 		removeSnapshot(res.path)
 		return nil, err
 	}
-	if err := v.publish(res.path, uid); err != nil {
-		removeSnapshot(res.path)
-		return nil, err
-	}
-	v.cleanup()
+	prevState := v.state
 	v.state = state{
 		Fingerprint:   res.fingerprint,
 		Snapshot:      filepath.Base(res.path),
@@ -497,8 +501,20 @@ func (v *Vault) Sync(force bool) (*SyncResult, error) {
 		SyncedAt:      res.syncedAt,
 	}
 	if err := v.saveState(); err != nil {
+		v.state = prevState
+		removeSnapshot(res.path)
 		return nil, err
 	}
+	if err := v.publish(res.path, uid); err != nil {
+		v.state = prevState
+		restoreErr := v.saveState()
+		removeSnapshot(res.path)
+		if restoreErr != nil {
+			return nil, fmt.Errorf("%w；恢复同步状态失败：%v", err, restoreErr)
+		}
+		return nil, err
+	}
+	v.cleanup()
 	slog.Debug("解密完成", "duration_ms", time.Since(start).Milliseconds(), "wal_frames", res.walFrames,
 		"conversations", stats.conversations, "users", stats.users)
 	return &SyncResult{
