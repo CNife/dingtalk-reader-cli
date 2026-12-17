@@ -3,6 +3,7 @@ package reader
 import (
 	"database/sql"
 	"encoding/json"
+	"os"
 	"strings"
 )
 
@@ -301,15 +302,61 @@ func (r *Reader) scanMessage(rows rowsScanner) (Message, error) {
 				}
 			}
 			if info != nil {
-				if len(info.Images) > 0 {
-					p := info.Images[0]
-					info.FileSize, info.URL, info.Cached, info.LocalPath, info.IsOriginal = p.FileSize, p.URL, p.Cached, p.LocalPath, p.IsOriginal
-				}
 				m.ImageInfo = info
 			}
 		}
 	}
+	refreshLocalState(&m)
 	return m, nil
+}
+
+func localFileSize(p string) (int64, bool) {
+	if p == "" || strings.HasPrefix(p, `\\`) {
+		return 0, false
+	}
+	st, err := os.Stat(p)
+	if err != nil {
+		return 0, false
+	}
+	return st.Size(), true
+}
+
+func refreshLocalState(m *Message) {
+	for i := range m.Attachments {
+		a := &m.Attachments[i]
+		if a.LocalAvailable == nil && a.LocalPath == "" {
+			continue
+		}
+		_, ok := localFileSize(a.LocalPath)
+		avail := ok
+		a.LocalAvailable = &avail
+	}
+	if m.ImageInfo == nil {
+		return
+	}
+	if len(m.ImageInfo.Images) == 0 && m.blurredPath != "" {
+		if size, ok := localFileSize(m.blurredPath); ok && size > 500 {
+			m.ImageInfo.Images = append(m.ImageInfo.Images, Image{FileSize: size, Cached: true, LocalPath: m.blurredPath})
+		}
+	}
+	for i := range m.ImageInfo.Images {
+		img := &m.ImageInfo.Images[i]
+		img.Cached = false
+		img.FileSize = 0
+		if size, ok := localFileSize(img.LocalPath); ok && size > 500 {
+			img.Cached = true
+			img.FileSize = size
+		}
+	}
+	m.ImageInfo.FileSize = 0
+	m.ImageInfo.URL = ""
+	m.ImageInfo.Cached = false
+	m.ImageInfo.LocalPath = ""
+	m.ImageInfo.IsOriginal = false
+	if len(m.ImageInfo.Images) > 0 {
+		p := m.ImageInfo.Images[0]
+		m.ImageInfo.FileSize, m.ImageInfo.URL, m.ImageInfo.Cached, m.ImageInfo.LocalPath, m.ImageInfo.IsOriginal = p.FileSize, p.URL, p.Cached, p.LocalPath, p.IsOriginal
+	}
 }
 
 func (r *Reader) scanMessages(rows rowsScanner) ([]Message, error) {

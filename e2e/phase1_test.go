@@ -252,3 +252,130 @@ func TestCLINormalizedSnapshotSchema(t *testing.T) {
 func quoteJSON(s string) string {
 	return `"` + strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(s, `\`, `\\`), `"`, `\"`), "\n", `\n`) + `"`
 }
+
+func TestCLISnippetFallbackAndMarkerBoundaries(t *testing.T) {
+	home, dataDir := setupFeature(t)
+	now := time.Now().UnixMilli() + 900000
+	body := strings.Repeat("甲", 200)
+	desc := "附件命中词"
+	longKeyword := "超长关键词测试"
+	mutateSource(t, home, dataDir, func(db *sql.DB) {
+		content := `{"text":` + quoteJSON(body) + `,"attachments":[{"type":501,"extension":{"f_name":"a.pdf","desc":` + quoteJSON(desc) + `}}]}`
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+			400, "g1", "77777777", now+400000, content)
+		body2 := strings.Repeat("前", 40) + longKeyword + strings.Repeat("后", 40)
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+			401, "g1", "77777777", now+401000, `{"text":`+quoteJSON(body2)+`}`)
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', ?, 0, '')`,
+			402, "g1", "77777777", now+402000, `{"text":`+quoteJSON("[文件]"+strings.Repeat("长", 20))+`}`,
+			`[{"type":501,"extension":{"f_name":"f.pdf"}}]`)
+		boundary := strings.Repeat("x", 299) + "[文件]" + strings.Repeat("y", 20)
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', ?, 0, '')`,
+			403, "g1", "77777777", now+403000, `{"text":`+quoteJSON(boundary)+`}`,
+			`[{"type":501,"extension":{"f_name":"g.pdf"}}]`)
+	})
+	findRow := func(m map[string]any, mid int64) map[string]any {
+		t.Helper()
+		for _, row := range asObjects(t, fieldOf(t, m, "messages")) {
+			if numField(t, row, "mid") == mid {
+				return row
+			}
+		}
+		t.Fatalf("message %d missing: %v", mid, m)
+		return nil
+	}
+	m := runCLIObject(t, home, "search", desc, "--data", dataDir, "--snippet-chars", "12")
+	if got := strField(t, findRow(m, 400), "text"); !strings.Contains(got, desc) {
+		t.Fatalf("attachment hit snippet = %q", got)
+	}
+	m = runCLIObject(t, home, "search", longKeyword, "--data", dataDir, "--snippet-chars", "10")
+	if got := strField(t, findRow(m, 401), "text"); !strings.Contains(got, longKeyword) {
+		t.Fatalf("long keyword snippet truncated = %q", got)
+	}
+	m = runCLIObject(t, home, "search", "[", "--data", dataDir, "--snippet-chars", "1", "--fields", "text")
+	if row := findRow(m, 402); strField(t, row, "text") == "" {
+		t.Fatalf("marker snippet empty: %v", row)
+	}
+	m = runCLIObject(t, home, "messages", "g1", "--data", dataDir, "--limit", "100", "--fields", "text")
+	row := findRow(m, 403)
+	if got := strField(t, row, "text"); !strings.HasPrefix(got, strings.Repeat("x", 299)) {
+		t.Fatalf("truncated marker boundary = %q", got)
+	}
+}
+
+func TestCLILocalFileStateRefreshesWithoutResync(t *testing.T) {
+	home, dataDir := setupFeature(t)
+	mediaDir := t.TempDir()
+	laterPDF := filepath.Join(mediaDir, "later.pdf")
+	laterImg := filepath.Join(mediaDir, "later.png")
+	existingImg := filepath.Join(mediaDir, "existing.png")
+	if err := os.WriteFile(existingImg, []byte(strings.Repeat("x", 2048)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UnixMilli() + 950000
+	mutateSource(t, home, dataDir, func(db *sql.DB) {
+		content := `{"attachments":[{"type":501,"extension":{"f_name":"later.pdf","f_size":123,"path":` + quoteJSON(laterPDF) + `}}]}`
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 501, ?, 0, '', '', 0, '')`,
+			410, "g1", "77777777", now+410000, content)
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 2, ?, 0, '', '', 0, '')`,
+			411, "g1", "77777777", now+411000, `{"text":""}`)
+		execSQL(t, db, `INSERT INTO im_image_info VALUES (?, 'g1', 411, ?, ?, 2)`,
+			91, "https://example.com/existing.png", existingImg)
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 2, ?, 0, '', '', 0, '')`,
+			412, "g1", "77777777", now+412000, `{"text":""}`)
+		execSQL(t, db, `INSERT INTO im_image_info VALUES (?, 'g1', 412, ?, ?, 2)`,
+			92, "https://example.com/later.png", laterImg)
+	})
+
+	m := runCLIObject(t, home, "message", "g1", "410", "--data", dataDir)
+	if got := strField(t, m, "text"); !strings.Contains(got, "(未下载)") {
+		t.Fatalf("missing attachment text = %q", got)
+	}
+	if err := os.WriteFile(laterPDF, []byte(strings.Repeat("x", 100)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m = runCLIObject(t, home, "message", "g1", "410", "--data", dataDir)
+	if got := strField(t, m, "text"); !strings.Contains(got, laterPDF) || strings.Contains(got, "(未下载)") {
+		t.Fatalf("downloaded attachment text = %q", got)
+	}
+	if err := os.Remove(laterPDF); err != nil {
+		t.Fatal(err)
+	}
+	m = runCLIObject(t, home, "message", "g1", "410", "--data", dataDir)
+	if got := strField(t, m, "text"); !strings.Contains(got, "(未下载)") {
+		t.Fatalf("removed attachment text = %q", got)
+	}
+
+	m = runCLIObject(t, home, "messages", "g1", "--data", dataDir, "--limit", "100", "--fields", "text")
+	if got := strField(t, findMessageRow(t, m, 411), "text"); !strings.Contains(got, existingImg) {
+		t.Fatalf("cached image text = %q", got)
+	}
+	if err := os.Remove(existingImg); err != nil {
+		t.Fatal(err)
+	}
+	m = runCLIObject(t, home, "messages", "g1", "--data", dataDir, "--limit", "100", "--fields", "text")
+	if got := strField(t, findMessageRow(t, m, 411), "text"); !strings.Contains(got, "[图片(未缓存)]") || strings.Contains(got, existingImg) {
+		t.Fatalf("removed image text = %q", got)
+	}
+	if got := strField(t, findMessageRow(t, m, 412), "text"); !strings.Contains(got, "[图片(未缓存)]") {
+		t.Fatalf("missing image text = %q", got)
+	}
+	if err := os.WriteFile(laterImg, []byte(strings.Repeat("x", 2048)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m = runCLIObject(t, home, "messages", "g1", "--data", dataDir, "--limit", "100", "--fields", "text")
+	if got := strField(t, findMessageRow(t, m, 412), "text"); !strings.Contains(got, laterImg) {
+		t.Fatalf("downloaded image text = %q", got)
+	}
+}
+
+func findMessageRow(t *testing.T, m map[string]any, mid int64) map[string]any {
+	t.Helper()
+	for _, row := range asObjects(t, fieldOf(t, m, "messages")) {
+		if numField(t, row, "mid") == mid {
+			return row
+		}
+	}
+	t.Fatalf("message %d missing: %v", mid, m)
+	return nil
+}

@@ -759,6 +759,12 @@ func fileExists(p string) bool {
 
 func resolveLocal(a *attachment, candidates ...string) {
 	for _, p := range candidates {
+		if p == "" || strings.HasPrefix(p, `\\`) {
+			continue
+		}
+		if a.LocalPath == "" {
+			a.LocalPath = p
+		}
 		if fileExists(p) {
 			a.LocalPath = p
 			a.LocalAvailable = new(true)

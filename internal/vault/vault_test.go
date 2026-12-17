@@ -103,3 +103,51 @@ func TestSourceChangedPrefersSyncedSourceDir(t *testing.T) {
 		t.Fatal("changed synced source not detected with other override dir")
 	}
 }
+
+func TestCleanupWithoutCurrentRemovesUnpublishedFiles(t *testing.T) {
+	dir := t.TempDir()
+	dec := filepath.Join(dir, "decrypted")
+	if err := os.MkdirAll(dec, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"raw_1.db", "dingtalk_1.db", "dingtalk_1.db-wal"} {
+		if err := os.WriteFile(filepath.Join(dec, p), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	v := &Vault{dataDir: dir}
+	v.cleanup()
+	for _, p := range []string{"raw_1.db", "dingtalk_1.db", "dingtalk_1.db-wal"} {
+		if _, err := os.Stat(filepath.Join(dec, p)); !os.IsNotExist(err) {
+			t.Fatalf("unpublished file survived cleanup: %s", p)
+		}
+	}
+}
+
+func TestCleanupKeepsCurrentSnapshotOnly(t *testing.T) {
+	dir := t.TempDir()
+	dec := filepath.Join(dir, "decrypted")
+	if err := os.MkdirAll(dec, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"dingtalk_2.db", "dingtalk_2.db-wal", "dingtalk_1.db", "raw_3.db"} {
+		if err := os.WriteFile(filepath.Join(dec, p), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dec, "current"), []byte(`{"snapshot":"dingtalk_2.db","uid":"123"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	v := &Vault{dataDir: dir}
+	v.cleanup()
+	for _, p := range []string{"dingtalk_2.db", "dingtalk_2.db-wal"} {
+		if _, err := os.Stat(filepath.Join(dec, p)); err != nil {
+			t.Fatalf("current snapshot file removed: %s: %v", p, err)
+		}
+	}
+	for _, p := range []string{"dingtalk_1.db", "raw_3.db"} {
+		if _, err := os.Stat(filepath.Join(dec, p)); !os.IsNotExist(err) {
+			t.Fatalf("stale file survived cleanup: %s", p)
+		}
+	}
+}

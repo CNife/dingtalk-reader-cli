@@ -34,27 +34,40 @@ type querySession struct {
 	stale bool
 }
 
-func (a *app) openSnapshotReader(v *vault.Vault) (*vault.Snapshot, *reader.Reader, int, bool) {
+var errSnapshotUIDMismatch = errors.New("指定的 UID 与现有快照不一致")
+
+func acquireSnapshotReader(v *vault.Vault) (*vault.Snapshot, *reader.Reader, error) {
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < 5; attempt++ {
 		snap, err := v.CurrentSnapshot()
 		if err != nil {
-			if os.IsNotExist(err) {
-				return nil, nil, emitError(codeNoSnapshot, "尚未同步：请先运行 dingtalk-reader sync，或为本次命令加 --sync", []string{a.cmd("sync")}), true
-			}
 			lastErr = err
 			continue
 		}
 		if explicit := v.ExplicitUID(); explicit != "" && explicit != snap.UID {
-			return nil, nil, emitError(codeUIDMismatch, "指定的 UID 与现有快照不一致，请先运行 sync", []string{a.cmd("sync")}), true
+			return nil, nil, errSnapshotUIDMismatch
 		}
 		r, err := reader.Open(snap.Path, snap.UID)
 		if err == nil {
-			return snap, r, 0, false
+			return snap, r, nil
 		}
 		lastErr = err
 	}
-	return nil, nil, a.runtimeError(lastErr, []string{a.cmd("status"), a.cmd("sync")}), true
+	return nil, nil, lastErr
+}
+
+func (a *app) openSnapshotReader(v *vault.Vault) (*vault.Snapshot, *reader.Reader, int, bool) {
+	snap, r, err := acquireSnapshotReader(v)
+	if err == nil {
+		return snap, r, 0, false
+	}
+	if errors.Is(err, errSnapshotUIDMismatch) {
+		return nil, nil, emitError(codeUIDMismatch, "指定的 UID 与现有快照不一致，请先运行 sync", []string{a.cmd("sync")}), true
+	}
+	if os.IsNotExist(err) {
+		return nil, nil, emitError(codeNoSnapshot, "尚未同步：请先运行 dingtalk-reader sync，或为本次命令加 --sync", []string{a.cmd("sync")}), true
+	}
+	return nil, nil, a.runtimeError(err, []string{a.cmd("status"), a.cmd("sync")}), true
 }
 
 func (a *app) openSession(refresh, readOnly bool) (*querySession, int, bool) {
@@ -1770,13 +1783,25 @@ func renderOwnWindow(m reader.Message, own string, start, end int, files []strin
 		if idx := strings.Index(own, "[文件]"); idx >= 0 {
 			fileRune := utf8.RuneCountInString(own[:idx])
 			markerLen := utf8.RuneCountInString("[文件]")
-			if fileRune >= start && fileRune < end {
+			if fileRune >= start && fileRune+markerLen <= end {
 				visible = string(runes[start:fileRune]) + strings.Join(files, " ") + string(runes[fileRune+markerLen:end])
 			}
 		}
 	}
 	if m.ImageInfo != nil {
-		offset := strings.Count(string(runes[:start]), "[图片]")
+		offset := 0
+		for i := 0; ; {
+			j := strings.Index(own[i:], "[图片]")
+			if j < 0 {
+				break
+			}
+			markerByte := i + j
+			if utf8.RuneCountInString(own[:markerByte]) >= start {
+				break
+			}
+			offset++
+			i = markerByte + len("[图片]")
+		}
 		var images []reader.Image
 		if offset < len(m.ImageInfo.Images) {
 			images = m.ImageInfo.Images[offset:]

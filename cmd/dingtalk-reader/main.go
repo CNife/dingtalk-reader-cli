@@ -462,8 +462,11 @@ func commandHome() int {
 		a.cmd("sync"),
 		a.cmd("--help"),
 	}
-	snap, err := v.CurrentSnapshot()
+	snap, r, err := acquireSnapshotReader(v)
 	if err != nil {
+		if errors.Is(err, errSnapshotUIDMismatch) {
+			return emitError(codeUIDMismatch, "指定的 UID 与现有快照不一致，请先运行 sync", []string{a.cmd("sync")})
+		}
 		if os.IsNotExist(err) {
 			o := obj(
 				field("bin", bin),
@@ -473,13 +476,6 @@ func commandHome() int {
 			)
 			return emitTOON(o)
 		}
-		return a.runtimeError(err, []string{a.cmd("status"), a.cmd("sync")})
-	}
-	if explicit := v.ExplicitUID(); explicit != "" && explicit != snap.UID {
-		return emitError(codeUIDMismatch, "指定的 UID 与现有快照不一致，请先运行 sync", []string{a.cmd("sync")})
-	}
-	r, err := reader.Open(snap.Path, snap.UID)
-	if err != nil {
 		return a.runtimeError(err, []string{a.cmd("status"), a.cmd("sync")})
 	}
 	defer r.Close()

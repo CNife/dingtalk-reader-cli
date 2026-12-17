@@ -389,7 +389,7 @@ func (v *Vault) cleanup() {
 	raws, _ := filepath.Glob(filepath.Join(v.dataDir, "decrypted", "raw_*.db*"))
 	files = append(files, raws...)
 	for _, f := range files {
-		if strings.HasPrefix(filepath.Base(f), cur) {
+		if cur != "" && strings.HasPrefix(filepath.Base(f), cur) {
 			continue
 		}
 		os.Remove(f)
