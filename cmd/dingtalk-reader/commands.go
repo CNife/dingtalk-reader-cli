@@ -1779,7 +1779,7 @@ func commandSearch(args []string) int {
 			}
 			ctxRows := make([]toon.Object, 0, len(ctxMsgs))
 			for _, cm := range ctxMsgs {
-				ctxRow, ctxTrunc := messageRow(cm, cols, listTextLimit, full)
+				ctxRow, ctxTrunc := messageRow(cm, cols, detailTextLimit, full)
 				if ctxTrunc {
 					truncated = true
 				}
