@@ -34,3 +34,5 @@ SOFTWARE.
 第三方 Go 依赖：
 
 - modernc.org/sqlite — BSD-3-Clause
+- github.com/spf13/pflag — BSD-3-Clause
+- github.com/toon-format/toon-go — MIT

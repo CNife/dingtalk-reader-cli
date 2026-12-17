@@ -315,11 +315,11 @@ func buildSnapshot(accountDir, uid, outDir string) (*buildResult, error) {
 	start := time.Now()
 	key, err := keyFor(accountDir, uid)
 	if err != nil {
-		return nil, fmt.Errorf("读取账号密钥失败：user_config 缺失或已损坏")
+		return nil, fmt.Errorf("%w：读取账号密钥失败：user_config 缺失或已损坏", ErrDecrypt)
 	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
-		return nil, fmt.Errorf("初始化解密失败")
+		return nil, fmt.Errorf("%w：初始化解密失败", ErrDecrypt)
 	}
 	src := filepath.Join(accountDir, "DBFiles", "dingtalk.db")
 	if _, err := os.Stat(src); err != nil {
@@ -377,5 +377,8 @@ func buildSnapshot(accountDir, uid, outDir string) (*buildResult, error) {
 		slog.Debug("解密尝试失败", "attempt", attempt)
 		time.Sleep(time.Duration(attempt) * time.Second)
 	}
-	return nil, lastErr
+	if errors.Is(lastErr, errNoSource) {
+		return nil, lastErr
+	}
+	return nil, fmt.Errorf("%w：%v", ErrDecrypt, lastErr)
 }

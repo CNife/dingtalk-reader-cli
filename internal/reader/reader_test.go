@@ -1354,7 +1354,7 @@ func TestAliasOnlyContactUID(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := openFixture(t, f)
-	list := r.Contacts("小王", false, 0)
+	_, list := r.Contacts("小王", false, 0, 0)
 	if len(list) != 1 || list[0].UID != 55555555 || list[0].Name != "小王" {
 		t.Fatalf("alias-only contact = %+v", list)
 	}
@@ -1364,7 +1364,10 @@ func TestContactsAndMembers(t *testing.T) {
 	f := buildFixture(t)
 	r := openFixture(t, f)
 
-	all := r.Contacts("", false, 0)
+	total, all := r.Contacts("", false, 0, 0)
+	if total != 3 {
+		t.Fatalf("contacts total = %d", total)
+	}
 	if len(all) != 3 || all[0].UID != 77777777 {
 		t.Fatalf("contacts = %+v", all)
 	}
@@ -1377,23 +1380,29 @@ func TestContactsAndMembers(t *testing.T) {
 	}
 
 	for _, q := range []string{"老张", "zhang", "阿三", "77777777"} {
-		list := r.Contacts(q, false, 0)
+		_, list := r.Contacts(q, false, 0, 0)
 		if len(list) != 1 || list[0].UID != 77777777 {
 			t.Fatalf("contacts %q = %+v", q, list)
 		}
 	}
-	if list := r.Contacts("", true, 0); len(list) != 2 {
+	if total, list := r.Contacts("", true, 0, 0); total != 2 || len(list) != 2 {
 		t.Fatalf("contacts no-bots = %+v", list)
 	}
-	if list := r.Contacts("李", false, 1); len(list) != 1 || list[0].Name != "李四" {
+	if total, list := r.Contacts("李", false, 1, 0); total != 1 || len(list) != 1 || list[0].Name != "李四" {
 		t.Fatalf("contacts limit = %+v", list)
 	}
+	if total, list := r.Contacts("", false, 1, 1); total != 3 || len(list) != 1 || list[0].UID != all[1].UID {
+		t.Fatalf("contacts offset = %d %+v", total, list)
+	}
+	if total, list := r.Contacts("", false, 1, 9); total != 3 || len(list) != 0 {
+		t.Fatalf("contacts offset past end = %d %+v", total, list)
+	}
 
-	members, err := r.Members(f.cids["group"], "", 0)
+	total, members, err := r.Members(f.cids["group"], "", 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(members) != 2 || !members[0].IsOwner || members[0].UID != 77777777 {
+	if total != 2 || len(members) != 2 || !members[0].IsOwner || members[0].UID != 77777777 {
 		t.Fatalf("members = %+v", members)
 	}
 	owner := members[0]
@@ -1403,18 +1412,25 @@ func TestContactsAndMembers(t *testing.T) {
 	if members[1].UID != 42424242 || members[1].Messages != 1 {
 		t.Fatalf("my member = %+v", members[1])
 	}
-	members, err = r.Members(f.cids["group"], "张三", 0)
-	if err != nil || len(members) != 1 || members[0].UID != 77777777 {
+	total, members, err = r.Members(f.cids["group"], "张三", 0, 0)
+	if err != nil || total != 1 || len(members) != 1 || members[0].UID != 77777777 {
 		t.Fatalf("members keyword = %+v err=%v", members, err)
 	}
-	members, err = r.Members(f.cids["group"], "", 1)
-	if err != nil || len(members) != 1 {
+	total, members, err = r.Members(f.cids["group"], "", 1, 0)
+	if err != nil || total != 2 || len(members) != 1 {
 		t.Fatalf("members limit = %+v err=%v", members, err)
 	}
-	if _, err := r.Members(f.cids["single"], "", 0); err == nil {
+	total, members, err = r.Members(f.cids["group"], "", 1, 1)
+	if err != nil || total != 2 || len(members) != 1 || members[0].UID == 77777777 {
+		t.Fatalf("members offset = %+v err=%v", members, err)
+	}
+	if total, list, err := r.Members(f.cids["group"], "", 1, 9); err != nil || total != 2 || len(list) != 0 {
+		t.Fatalf("members offset past end = %+v err=%v", list, err)
+	}
+	if _, _, err := r.Members(f.cids["single"], "", 0, 0); err == nil {
 		t.Fatal("members accepted a single chat")
 	}
-	if list, err := r.Members("missing", "", 0); err != nil || len(list) != 0 {
+	if total, list, err := r.Members("missing", "", 0, 0); err != nil || total != 0 || len(list) != 0 {
 		t.Fatalf("members missing = %+v err=%v", list, err)
 	}
 }
@@ -1439,7 +1455,7 @@ func TestMembersExcludeSystemMessages(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := openFixture(t, f)
-	members, err := r.Members(f.cids["group"], "", 0)
+	_, members, err := r.Members(f.cids["group"], "", 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1507,7 +1523,7 @@ func TestStats(t *testing.T) {
 func TestContactsOutputFields(t *testing.T) {
 	f := buildFixture(t)
 	r := openFixture(t, f)
-	list := r.Contacts("老张", false, 0)
+	_, list := r.Contacts("老张", false, 0, 0)
 	if len(list) != 1 {
 		t.Fatalf("contacts = %+v", list)
 	}
@@ -2349,21 +2365,18 @@ func TestNestedNormalQuoteExpandsThroughRichText(t *testing.T) {
 			t.Fatalf("nested normal quote missing %q: %q", want, target.Text)
 		}
 	}
-	if normal.Quote == nil || !strings.HasSuffix(normal.Quote.Text, "…") || strings.Contains(normal.Quote.Text, tail) {
-		t.Fatalf("normal quote preview should stay truncated: %+v", normal.Quote)
-	}
-	if strings.Contains(normal.Text, tail) {
-		t.Fatalf("normal quote display leaked full tail: %q", normal.Text)
+	if normal.Quote == nil || normal.Quote.Text != orig || !strings.Contains(normal.Text, tail) {
+		t.Fatalf("normal quote should keep full text: %+v text=%q", normal.Quote, normal.Text)
 	}
 	total, hits, err := r.Search(tail, Query{Limit: 50})
-	if err != nil || total != 2 || len(hits) != 2 {
+	if err != nil || total != 3 || len(hits) != 3 {
 		t.Fatalf("nested normal quote search total=%d hits=%+v err=%v", total, hits, err)
 	}
 	seen := map[int64]bool{}
 	for _, h := range hits {
 		seen[h.ID] = true
 	}
-	for _, id := range []int64{700, 702} {
+	for _, id := range []int64{700, 701, 702} {
 		if !seen[id] {
 			t.Fatalf("nested normal quote search missing %d: %+v", id, hits)
 		}

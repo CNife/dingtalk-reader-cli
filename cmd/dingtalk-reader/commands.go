@@ -1,0 +1,1895 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/CNife/dingtalk-reader-cli/internal/reader"
+	"github.com/CNife/dingtalk-reader-cli/internal/vault"
+	"github.com/spf13/pflag"
+	"github.com/toon-format/toon-go"
+)
+
+var messageOptionalFields = []string{
+	"sender_id", "content_type", "created_at", "quote", "card",
+	"attachments", "images", "reactions", "at_ids", "flags",
+}
+
+var messageAllFields = []string{
+	"mid", "cid", "conv", "at", "sender", "text",
+	"sender_id", "content_type", "created_at", "quote", "card",
+	"attachments", "images", "reactions", "at_ids", "flags",
+}
+
+type querySession struct {
+	a     *app
+	v     *vault.Vault
+	r     *reader.Reader
+	path  string
+	uid   string
+	stale bool
+}
+
+func (a *app) openSnapshotReader(v *vault.Vault) (string, string, *reader.Reader, int, bool) {
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		path, uid, err := v.Current()
+		if err != nil {
+			if os.IsNotExist(err) {
+				return "", "", nil, emitError(codeNoSnapshot, "尚未同步：请先运行 dingtalk-reader sync，或为本次命令加 --sync", []string{a.cmd("sync")}), true
+			}
+			lastErr = err
+			continue
+		}
+		if explicit := v.ExplicitUID(); explicit != "" && explicit != uid {
+			return "", "", nil, emitError(codeUIDMismatch, "指定的 UID 与现有快照不一致，请先运行 sync", []string{a.cmd("sync")}), true
+		}
+		r, err := reader.Open(path, uid)
+		if err == nil {
+			return path, uid, r, 0, false
+		}
+		lastErr = err
+	}
+	return "", "", nil, a.runtimeError(lastErr, []string{a.cmd("status"), a.cmd("sync")}), true
+}
+
+func (a *app) openSession(refresh, readOnly bool) (*querySession, int, bool) {
+	v, err := openVaultMode(a.g, readOnly || !refresh)
+	if err != nil {
+		return nil, a.runtimeError(err, []string{a.cmd("--help")}), true
+	}
+	if refresh {
+		if _, err := v.Sync(false); err != nil {
+			return nil, a.syncError(err), true
+		}
+	}
+	path, uid, r, code, done := a.openSnapshotReader(v)
+	if done {
+		return nil, code, true
+	}
+	s := &querySession{a: a, v: v, r: r, path: path, uid: uid}
+	if !refresh {
+		s.stale = v.SourceChanged()
+	}
+	return s, 0, false
+}
+
+func (a *app) syncError(err error) int {
+	help := []string{a.cmd("sync --force")}
+	switch {
+	case errors.Is(err, vault.ErrBusy):
+		return emitError(codeSyncBusy, "另一个同步正在进行，请稍后重试", help)
+	case errors.Is(err, vault.ErrDecrypt):
+		return emitError(codeDecryptError, messageOf(err), help)
+	default:
+		return emitError(codeRuntimeError, messageOf(err), help)
+	}
+}
+
+func commandSync(args []string) int {
+	a := currentApp
+	force := false
+	fs, positionals, code, done := parseCommand("sync", syncUsage, args, func(fs *pflag.FlagSet) {
+		fs.BoolVar(&force, "force", false, "")
+	})
+	if done {
+		return code
+	}
+	if len(positionals) > 0 {
+		return emitError(codeValidation, "sync 不接受位置参数", subErrorHelp("sync", fs))
+	}
+	v, err := openVaultMode(a.g, false)
+	if err != nil {
+		return a.runtimeError(err, []string{a.cmd("--help")})
+	}
+	res, err := v.Sync(force)
+	if err != nil {
+		return a.syncError(err)
+	}
+	status := "synced"
+	if res.Skipped {
+		status = "unchanged"
+	}
+	o := obj(
+		field("status", status),
+		field("skipped", res.Skipped),
+		field("duration_ms", res.DurationMS),
+		field("wal_frames", res.WALFrames),
+		field("latest_message_at", res.LatestMessageAt),
+		field("conversations", res.Conversations),
+		field("users", res.Users),
+		field("help", []string{a.cmd("unread"), a.cmd("status")}),
+	)
+	return emitTOON(o)
+}
+
+func commandStatus(args []string) int {
+	a := currentApp
+	fieldsRaw := ""
+	fs, positionals, code, done := parseCommand("status", statusUsage, args, func(fs *pflag.FlagSet) {
+		fs.StringVar(&fieldsRaw, "fields", "", "")
+	})
+	if done {
+		return code
+	}
+	if len(positionals) > 0 {
+		return emitError(codeValidation, "status 不接受位置参数", subErrorHelp("status", fs))
+	}
+	base := []string{"snapshot", "uid", "synced_at", "latest_message_at", "conversations", "unread_conversations", "unread_messages", "users", "messages"}
+	optional := []string{"synced_at_ms", "latest_message_time"}
+	legal := append(append([]string{}, base...), optional...)
+	sel, all, err := parseFieldSet(fieldsRaw, legal)
+	if err != nil {
+		return emitError(codeValidation, err.Error(), subErrorHelp("status", fs))
+	}
+	cols := append([]string{}, base...)
+	for _, f := range optional {
+		if all || sel[f] {
+			cols = appendUniqueStr(cols, f)
+		}
+	}
+
+	s, code, done := a.openSession(false, true)
+	if done {
+		return code
+	}
+	defer s.r.Close()
+
+	st := s.r.Stats()
+	unreadConvs, unreadMsgs := s.r.UnreadSummary()
+	synced := s.v.SyncedAt()
+	values := map[string]any{
+		"snapshot":             s.path,
+		"uid":                  s.uid,
+		"synced_at":            formatMS(synced),
+		"latest_message_at":    st.LatestMessageAt,
+		"conversations":        st.Conversations,
+		"unread_conversations": unreadConvs,
+		"unread_messages":      unreadMsgs,
+		"users":                st.Users,
+		"messages":             st.Messages,
+		"synced_at_ms":         synced,
+		"latest_message_time":  st.LatestMessageTime,
+	}
+	fields := make([]toon.Field, 0, len(cols)+2)
+	for _, col := range cols {
+		fields = append(fields, field(col, values[col]))
+	}
+	if s.stale {
+		fields = append(fields, field("stale", true))
+		fields = append(fields, field("help", []string{a.cmd("sync")}))
+	}
+	return emitTOON(toon.Object{Fields: fields})
+}
+
+func conversationValue(c reader.Conversation, col string, full bool) (any, bool) {
+	truncated := false
+	switch col {
+	case "cid":
+		return c.CID, false
+	case "kind":
+		return conversationKind(c), false
+	case "title":
+		return c.Title, false
+	case "unread":
+		return c.UnreadCount, false
+	case "last_at":
+		return c.LastModifyAt, false
+	case "member_count":
+		return c.MemberCount, false
+	case "is_top":
+		return c.IsTop, false
+	case "is_archived":
+		return c.IsArchived, false
+	case "owner_id":
+		return c.OwnerID, false
+	case "other_uid":
+		return c.OtherUID, false
+	case "create_at":
+		return formatMS(c.CreateAt), false
+	case "last_modify":
+		return formatMS(c.LastModify), false
+	case "awaiting_sender":
+		if c.Awaiting == nil {
+			return "", false
+		}
+		return c.Awaiting.LastSender, false
+	case "awaiting_at":
+		if c.Awaiting == nil {
+			return "", false
+		}
+		return c.Awaiting.LastAt, false
+	case "awaiting_text":
+		if c.Awaiting == nil {
+			return "", false
+		}
+		text := c.Awaiting.LastText
+		if !full {
+			text, truncated = truncateRunes(text, listTextLimit)
+		}
+		return text, truncated
+	}
+	return "", false
+}
+
+type conversationFilter struct {
+	keyword, typ                    string
+	projectOnly, noBots, unreadOnly bool
+	awaiting                        bool
+	awaitingSince                   string
+	awaitingSinceSet, noTop         bool
+	activeSince                     string
+	includeArchived                 bool
+	fields                          string
+}
+
+func (a *app) conversationsCommand(f conversationFilter, limit, offset int, full bool) string {
+	parts := []string{"conversations"}
+	if f.keyword != "" {
+		parts = append(parts, "--keyword", shellQuote(f.keyword))
+	}
+	if f.typ != "" {
+		parts = append(parts, "--type", shellQuote(f.typ))
+	}
+	if f.projectOnly {
+		parts = append(parts, "--project-only")
+	}
+	if f.noBots {
+		parts = append(parts, "--no-bots")
+	}
+	if f.unreadOnly {
+		parts = append(parts, "--unread-only")
+	}
+	if f.awaiting {
+		parts = append(parts, "--awaiting-reply")
+	}
+	if f.awaitingSinceSet {
+		parts = append(parts, "--awaiting-since", shellQuote(f.awaitingSince))
+	}
+	if f.noTop {
+		parts = append(parts, "--no-top")
+	}
+	if f.activeSince != "" {
+		parts = append(parts, "--active-since", shellQuote(f.activeSince))
+	}
+	if f.includeArchived {
+		parts = append(parts, "--include-archived")
+	}
+	if f.fields != "" {
+		parts = append(parts, "--fields", shellQuote(f.fields))
+	}
+	if full {
+		parts = append(parts, "--full")
+	}
+	parts = append(parts, "--limit", strconv.Itoa(limit), "--offset", strconv.Itoa(offset))
+	return a.cmd(strings.Join(parts, " "))
+}
+
+type messageFilter struct {
+	cid, date, from, to, sender                  string
+	mentionsMe, mentionsAll, noBots, groupByConv bool
+	includeRecalled                              bool
+	fields                                       string
+	around                                       int64
+	context                                      int
+}
+
+func (a *app) messagesCommand(f messageFilter, limit, offset int, full bool) string {
+	parts := []string{"messages"}
+	if f.cid != "" {
+		parts = append(parts, shellQuote(f.cid))
+	}
+	if f.around != 0 {
+		parts = append(parts, "--around", strconv.FormatInt(f.around, 10), "--context", strconv.Itoa(f.context))
+	}
+	if f.date != "" {
+		parts = append(parts, "--date", shellQuote(f.date))
+	}
+	if f.from != "" {
+		parts = append(parts, "--from", shellQuote(f.from))
+	}
+	if f.to != "" {
+		parts = append(parts, "--to", shellQuote(f.to))
+	}
+	if f.sender != "" {
+		parts = append(parts, "--sender", shellQuote(f.sender))
+	}
+	if f.mentionsMe {
+		parts = append(parts, "--mentions-me")
+	}
+	if f.mentionsAll {
+		parts = append(parts, "--mentions-all")
+	}
+	if f.noBots {
+		parts = append(parts, "--no-bots")
+	}
+	if f.groupByConv {
+		parts = append(parts, "--group-by-conv")
+	}
+	if f.includeRecalled {
+		parts = append(parts, "--include-recalled")
+	}
+	if f.fields != "" {
+		parts = append(parts, "--fields", shellQuote(f.fields))
+	}
+	if full {
+		parts = append(parts, "--full")
+	}
+	if f.around == 0 {
+		parts = append(parts, "--limit", strconv.Itoa(limit), "--offset", strconv.Itoa(offset))
+	}
+	return a.cmd(strings.Join(parts, " "))
+}
+
+type searchFilter struct {
+	cid, typ, from, to, sender          string
+	noBots, mentionsMe, includeRecalled bool
+	terms                               []string
+	fields                              string
+}
+
+func (a *app) searchCommand(f searchFilter, limit, offset int, full bool) string {
+	parts := []string{"search"}
+	if len(f.terms) == 0 {
+		parts = append(parts, `"<关键词>"`)
+	} else {
+		for _, term := range f.terms {
+			parts = append(parts, shellQuote(term))
+		}
+	}
+	if f.cid != "" {
+		parts = append(parts, "--cid", shellQuote(f.cid))
+	}
+	if f.typ != "" {
+		parts = append(parts, "--type", shellQuote(f.typ))
+	}
+	if f.noBots {
+		parts = append(parts, "--no-bots")
+	}
+	if f.from != "" {
+		parts = append(parts, "--from", shellQuote(f.from))
+	}
+	if f.to != "" {
+		parts = append(parts, "--to", shellQuote(f.to))
+	}
+	if f.sender != "" {
+		parts = append(parts, "--sender", shellQuote(f.sender))
+	}
+	if f.mentionsMe {
+		parts = append(parts, "--mentions-me")
+	}
+	if f.includeRecalled {
+		parts = append(parts, "--include-recalled")
+	}
+	if f.fields != "" {
+		parts = append(parts, "--fields", shellQuote(f.fields))
+	}
+	if full {
+		parts = append(parts, "--full")
+	}
+	parts = append(parts, "--limit", strconv.Itoa(limit), "--offset", strconv.Itoa(offset))
+	return a.cmd(strings.Join(parts, " "))
+}
+
+func (a *app) unreadFullCommand(maxMessages int, noBots bool) string {
+	parts := []string{"unread", "--full", "--max-messages", strconv.Itoa(maxMessages)}
+	if noBots {
+		parts = append(parts, "--no-bots")
+	}
+	return a.cmd(strings.Join(parts, " "))
+}
+
+func conversationEmptyMessage(keyword, typ string, projectOnly, noBots, unreadOnly, awaiting bool, awaitingSince string, awaitingSinceSet, noTop bool, activeSince string, includeArchived bool, offset int) string {
+	var filters []string
+	if keyword != "" {
+		filters = append(filters, "keyword="+keyword)
+	}
+	if typ != "" {
+		filters = append(filters, "type="+typ)
+	}
+	if projectOnly {
+		filters = append(filters, "project-only")
+	}
+	if noBots {
+		filters = append(filters, "no-bots")
+	}
+	if unreadOnly {
+		filters = append(filters, "unread-only")
+	}
+	if awaiting {
+		filters = append(filters, "awaiting-reply")
+	}
+	if awaitingSinceSet {
+		filters = append(filters, "awaiting-since="+awaitingSince)
+	}
+	if noTop {
+		filters = append(filters, "no-top")
+	}
+	if activeSince != "" {
+		filters = append(filters, "active-since="+activeSince)
+	}
+	if includeArchived {
+		filters = append(filters, "include-archived")
+	}
+	if offset > 0 {
+		filters = append(filters, fmt.Sprintf("offset=%d", offset))
+	}
+	msg := "0 个匹配会话"
+	if len(filters) > 0 {
+		msg += " (" + strings.Join(filters, ", ") + ")"
+	}
+	return msg
+}
+
+func commandConversations(args []string) int {
+	a := currentApp
+	var keyword, typ, awaitingSince, activeSince, fieldsRaw string
+	var projectOnly, noBots, unreadOnly, awaiting, noTop, includeArchived, full, refresh bool
+	limit, offset := 50, 0
+	fs, positionals, code, done := parseCommand("conversations", conversationsUsage, args, func(fs *pflag.FlagSet) {
+		fs.StringVar(&keyword, "keyword", "", "")
+		fs.StringVar(&typ, "type", "", "")
+		fs.BoolVar(&projectOnly, "project-only", false, "")
+		fs.BoolVar(&noBots, "no-bots", false, "")
+		fs.BoolVar(&unreadOnly, "unread-only", false, "")
+		fs.BoolVar(&awaiting, "awaiting-reply", false, "")
+		fs.StringVar(&awaitingSince, "awaiting-since", "", "")
+		fs.BoolVar(&noTop, "no-top", false, "")
+		fs.StringVar(&activeSince, "active-since", "", "")
+		fs.BoolVar(&includeArchived, "include-archived", false, "")
+		fs.IntVar(&limit, "limit", 50, "")
+		fs.IntVar(&offset, "offset", 0, "")
+		fs.StringVar(&fieldsRaw, "fields", "", "")
+		fs.BoolVar(&full, "full", false, "")
+		fs.BoolVar(&refresh, "sync", false, "")
+	})
+	if done {
+		return code
+	}
+	if len(positionals) > 0 {
+		return emitError(codeValidation, "conversations 不接受位置参数", subErrorHelp("conversations", fs))
+	}
+	awaitingSinceSet := fs.Changed("awaiting-since")
+	if awaitingSinceSet {
+		if err := reader.ValidateAwaitingSince(awaitingSince); err != nil {
+			return emitError(codeValidation, err.Error(), subErrorHelp("conversations", fs))
+		}
+	}
+	if activeSince != "" {
+		if err := reader.ValidateActiveSince(activeSince); err != nil {
+			return emitError(codeValidation, err.Error(), subErrorHelp("conversations", fs))
+		}
+	}
+	if typ != "" && typ != "single" && typ != "group" {
+		return emitError(codeValidation, "--type 只能是 single 或 group", subErrorHelp("conversations", fs))
+	}
+	if limit < 0 || offset < 0 {
+		return emitError(codeValidation, "--limit 和 --offset 不能为负数", subErrorHelp("conversations", fs))
+	}
+	base := []string{"cid", "kind", "title", "unread", "last_at"}
+	optional := []string{"member_count", "is_top", "is_archived", "owner_id", "other_uid", "create_at", "last_modify", "awaiting_sender", "awaiting_at", "awaiting_text"}
+	legal := append(append([]string{}, base...), optional...)
+	sel, all, err := parseFieldSet(fieldsRaw, legal)
+	if err != nil {
+		return emitError(codeValidation, err.Error(), subErrorHelp("conversations", fs))
+	}
+	cols := append([]string{}, base...)
+	if awaiting {
+		cols = appendUniqueStr(cols, "awaiting_sender")
+		cols = appendUniqueStr(cols, "awaiting_at")
+		cols = appendUniqueStr(cols, "awaiting_text")
+	}
+	for _, f := range optional {
+		if all || sel[f] {
+			cols = appendUniqueStr(cols, f)
+		}
+	}
+
+	s, code, done := a.openSession(refresh, false)
+	if done {
+		return code
+	}
+	defer s.r.Close()
+
+	total, convs, err := s.r.Conversations(reader.ConvQuery{
+		Keyword: keyword, Type: typ, UnreadOnly: unreadOnly, AwaitingReply: awaiting,
+		AwaitingSince: awaitingSince, NoTop: noTop, NoBots: noBots, ProjectOnly: projectOnly,
+		ActiveSince: activeSince, IncludeArchived: includeArchived, Limit: limit, Offset: offset,
+	})
+	if err != nil {
+		return a.runtimeError(err, subErrorHelp("conversations", fs))
+	}
+	filter := conversationFilter{
+		keyword: keyword, typ: typ, projectOnly: projectOnly, noBots: noBots,
+		unreadOnly: unreadOnly, awaiting: awaiting, awaitingSince: awaitingSince,
+		awaitingSinceSet: awaitingSinceSet, noTop: noTop, activeSince: activeSince,
+		includeArchived: includeArchived, fields: fieldsRaw,
+	}
+	rows := make([]toon.Object, 0, len(convs))
+	awaitingTruncated := false
+	for _, c := range convs {
+		fields := make([]toon.Field, 0, len(cols))
+		for _, col := range cols {
+			v, trunc := conversationValue(c, col, full)
+			if trunc {
+				awaitingTruncated = true
+			}
+			fields = append(fields, field(col, v))
+		}
+		rows = append(rows, toon.Object{Fields: fields})
+	}
+	o := obj(field("count", countValue(total, len(rows))))
+	if s.stale {
+		o.Fields = append(o.Fields, field("stale", true))
+	}
+	if total == 0 {
+		o.Fields = append(o.Fields, field("conversations", conversationEmptyMessage(keyword, typ, projectOnly, noBots, unreadOnly, awaiting, awaitingSince, awaitingSinceSet, noTop, activeSince, includeArchived, offset)))
+	} else if len(rows) == 0 {
+		o.Fields = append(o.Fields, field("conversations", []toon.Object{}))
+	} else {
+		o.Fields = append(o.Fields, field("conversations", rows))
+	}
+	help := []string{}
+	if awaitingTruncated {
+		help = append(help, a.conversationsCommand(filter, limit, offset, true))
+	}
+	if s.stale {
+		help = append(help, a.cmd("sync"))
+	}
+	if len(rows) > 0 {
+		next := offset + len(rows)
+		if next < total {
+			help = append(help, a.conversationsCommand(filter, limit, next, full))
+		}
+	}
+	if total == 0 {
+		help = append(help, a.cmd("conversations --sync"))
+	}
+	if len(help) == 0 {
+		help = append(help, a.cmd("messages <cid> --limit 20"))
+	}
+	o.Fields = append(o.Fields, field("help", help))
+	return emitTOON(o)
+}
+
+func unreadFlags(u reader.UnreadConversation) string {
+	var flags []string
+	if u.MentionsMe {
+		flags = append(flags, "@我")
+	}
+	if u.MentionsAll {
+		flags = append(flags, "@所有人")
+	}
+	if u.IsBot {
+		flags = append(flags, "机器人")
+	}
+	return strings.Join(flags, " ")
+}
+
+func commandUnread(args []string) int {
+	a := currentApp
+	maxMessages := 5
+	noBots, full, refresh := false, false, false
+	fs, positionals, code, done := parseCommand("unread", unreadUsage, args, func(fs *pflag.FlagSet) {
+		fs.IntVar(&maxMessages, "max-messages", 5, "")
+		fs.BoolVar(&noBots, "no-bots", false, "")
+		fs.BoolVar(&full, "full", false, "")
+		fs.BoolVar(&refresh, "sync", false, "")
+	})
+	if done {
+		return code
+	}
+	if len(positionals) > 0 {
+		return emitError(codeValidation, "unread 不接受位置参数", subErrorHelp("unread", fs))
+	}
+	if maxMessages < 0 {
+		return emitError(codeValidation, "--max-messages 不能为负数", subErrorHelp("unread", fs))
+	}
+	s, code, done := a.openSession(refresh, false)
+	if done {
+		return code
+	}
+	defer s.r.Close()
+
+	list, err := s.r.Unread(maxMessages, noBots)
+	if err != nil {
+		return a.runtimeError(err, subErrorHelp("unread", fs))
+	}
+	rows := make([]toon.Object, 0, len(list))
+	truncated := false
+	for _, u := range list {
+		msgRows := make([]toon.Object, 0, len(u.Messages))
+		for _, m := range u.Messages {
+			text, t := messageText(m, full, listTextLimit)
+			if t {
+				truncated = true
+			}
+			msgRows = append(msgRows, obj(
+				field("mid", m.ID),
+				field("at", m.CreatedAtStr),
+				field("sender", messageSender(m)),
+				field("text", text),
+			))
+		}
+		rows = append(rows, obj(
+			field("cid", u.CID),
+			field("kind", unreadKind(u)),
+			field("title", u.Title),
+			field("unread", u.Unread),
+			field("flags", unreadFlags(u)),
+			field("last_at", u.LastAt),
+			field("messages", msgRows),
+		))
+	}
+	o := obj(field("count", len(rows)))
+	if s.stale {
+		o.Fields = append(o.Fields, field("stale", true))
+	}
+	if len(rows) == 0 {
+		msg := "0 个未读会话"
+		if noBots {
+			msg += " (no-bots)"
+		}
+		o.Fields = append(o.Fields, field("conversations", msg))
+	} else {
+		o.Fields = append(o.Fields, field("conversations", rows))
+	}
+	help := []string{}
+	if truncated {
+		help = append(help, a.unreadFullCommand(maxMessages, noBots))
+	}
+	if s.stale {
+		help = append(help, a.cmd("sync"))
+	}
+	if len(rows) == 0 {
+		help = append(help, a.cmd("conversations --awaiting-reply"))
+		help = append(help, a.cmd("unread --sync"))
+	}
+	if len(help) == 0 {
+		help = append(help, a.cmd("messages <cid> --limit 20"))
+	}
+	o.Fields = append(o.Fields, field("help", help))
+	return emitTOON(o)
+}
+
+func contactGroupsText(groups []reader.ContactGroup) string {
+	parts := make([]string, 0, len(groups))
+	for _, g := range groups {
+		parts = append(parts, g.Title+"("+g.CID+")")
+	}
+	return strings.Join(parts, ", ")
+}
+
+func contactEmptyMessage(query string, noBots bool) string {
+	var filters []string
+	if query != "" {
+		filters = append(filters, "query="+query)
+	}
+	if noBots {
+		filters = append(filters, "no-bots")
+	}
+	msg := "0 个匹配联系人"
+	if len(filters) > 0 {
+		msg += " (" + strings.Join(filters, ", ") + ")"
+	}
+	return msg
+}
+
+func (a *app) contactsCommand(query string, noBots bool, fields string, limit, offset int) string {
+	parts := []string{"contacts"}
+	if query != "" {
+		parts = append(parts, shellQuote(query))
+	}
+	if noBots {
+		parts = append(parts, "--no-bots")
+	}
+	if fields != "" {
+		parts = append(parts, "--fields", shellQuote(fields))
+	}
+	parts = append(parts, "--limit", strconv.Itoa(limit), "--offset", strconv.Itoa(offset))
+	return a.cmd(strings.Join(parts, " "))
+}
+
+func (a *app) contactsSyncCommand(query string, noBots bool, fields string) string {
+	parts := []string{"contacts"}
+	if query != "" {
+		parts = append(parts, shellQuote(query))
+	}
+	if noBots {
+		parts = append(parts, "--no-bots")
+	}
+	if fields != "" {
+		parts = append(parts, "--fields", shellQuote(fields))
+	}
+	parts = append(parts, "--sync")
+	return a.cmd(strings.Join(parts, " "))
+}
+
+func commandContacts(args []string) int {
+	a := currentApp
+	var fieldsRaw string
+	noBots, refresh := false, false
+	limit, offset := 50, 0
+	fs, positionals, code, done := parseCommand("contacts", contactsUsage, args, func(fs *pflag.FlagSet) {
+		fs.BoolVar(&noBots, "no-bots", false, "")
+		fs.IntVar(&limit, "limit", 50, "")
+		fs.IntVar(&offset, "offset", 0, "")
+		fs.StringVar(&fieldsRaw, "fields", "", "")
+		fs.BoolVar(&refresh, "sync", false, "")
+	})
+	if done {
+		return code
+	}
+	if len(positionals) > 1 {
+		return emitError(codeValidation, "contacts 最多接受一个查询词", subErrorHelp("contacts", fs))
+	}
+	if limit < 0 || offset < 0 {
+		return emitError(codeValidation, "--limit 与 --offset 不能为负数", subErrorHelp("contacts", fs))
+	}
+	query := ""
+	if len(positionals) == 1 {
+		query = positionals[0]
+	}
+	base := []string{"uid", "name", "single_cid", "groups_count"}
+	optional := []string{"groups", "alias", "aliases"}
+	legal := append(append([]string{}, base...), optional...)
+	sel, all, err := parseFieldSet(fieldsRaw, legal)
+	if err != nil {
+		return emitError(codeValidation, err.Error(), subErrorHelp("contacts", fs))
+	}
+	cols := append([]string{}, base...)
+	for _, f := range optional {
+		if all || sel[f] {
+			cols = appendUniqueStr(cols, f)
+		}
+	}
+
+	s, code, done := a.openSession(refresh, false)
+	if done {
+		return code
+	}
+	defer s.r.Close()
+
+	total, list := s.r.Contacts(query, noBots, limit, offset)
+	rows := make([]toon.Object, 0, len(list))
+	for _, c := range list {
+		fields := make([]toon.Field, 0, len(cols))
+		for _, col := range cols {
+			var v any
+			switch col {
+			case "uid":
+				v = c.UID
+			case "name":
+				v = c.Name
+			case "single_cid":
+				v = c.SingleCID
+			case "groups_count":
+				v = len(c.Groups)
+			case "groups":
+				v = contactGroupsText(c.Groups)
+			case "alias":
+				v = c.Alias
+			case "aliases":
+				v = strings.Join(c.Aliases, ", ")
+			}
+			fields = append(fields, field(col, v))
+		}
+		rows = append(rows, toon.Object{Fields: fields})
+	}
+	o := obj(field("count", countValue(total, len(rows))))
+	if s.stale {
+		o.Fields = append(o.Fields, field("stale", true))
+	}
+	if total == 0 {
+		o.Fields = append(o.Fields, field("contacts", contactEmptyMessage(query, noBots)))
+	} else if len(rows) == 0 {
+		o.Fields = append(o.Fields, field("contacts", []toon.Object{}))
+	} else {
+		o.Fields = append(o.Fields, field("contacts", rows))
+	}
+	help := []string{}
+	if next := offset + len(rows); len(rows) > 0 && next < total {
+		help = append(help, a.contactsCommand(query, noBots, fieldsRaw, limit, next))
+	}
+	if s.stale {
+		help = append(help, a.cmd("sync"))
+	}
+	if total == 0 {
+		help = append(help, a.contactsSyncCommand(query, noBots, fieldsRaw))
+	}
+	if len(help) == 0 {
+		help = append(help, a.cmd("messages <cid> --limit 20"))
+	}
+	o.Fields = append(o.Fields, field("help", help))
+	return emitTOON(o)
+}
+
+func memberEmptyMessage(keyword string) string {
+	msg := "0 个匹配成员"
+	if keyword != "" {
+		msg += " (keyword=" + keyword + ")"
+	}
+	return msg
+}
+
+func (a *app) membersCommand(cid, keyword, fields string, limit, offset int) string {
+	parts := []string{"members", shellQuote(cid)}
+	if keyword != "" {
+		parts = append(parts, "--keyword", shellQuote(keyword))
+	}
+	if fields != "" {
+		parts = append(parts, "--fields", shellQuote(fields))
+	}
+	parts = append(parts, "--limit", strconv.Itoa(limit), "--offset", strconv.Itoa(offset))
+	return a.cmd(strings.Join(parts, " "))
+}
+
+func (a *app) membersSyncCommand(cid, keyword, fields string) string {
+	parts := []string{"members", shellQuote(cid)}
+	if keyword != "" {
+		parts = append(parts, "--keyword", shellQuote(keyword))
+	}
+	if fields != "" {
+		parts = append(parts, "--fields", shellQuote(fields))
+	}
+	parts = append(parts, "--sync")
+	return a.cmd(strings.Join(parts, " "))
+}
+
+func commandMembers(args []string) int {
+	a := currentApp
+	var keyword, fieldsRaw string
+	refresh := false
+	limit, offset := 100, 0
+	fs, positionals, code, done := parseCommand("members", membersUsage, args, func(fs *pflag.FlagSet) {
+		fs.StringVar(&keyword, "keyword", "", "")
+		fs.IntVar(&limit, "limit", 100, "")
+		fs.IntVar(&offset, "offset", 0, "")
+		fs.StringVar(&fieldsRaw, "fields", "", "")
+		fs.BoolVar(&refresh, "sync", false, "")
+	})
+	if done {
+		return code
+	}
+	if len(positionals) != 1 {
+		return emitError(codeValidation, "members 需要一个群 cid", subErrorHelp("members", fs))
+	}
+	if limit < 0 || offset < 0 {
+		return emitError(codeValidation, "--limit 与 --offset 不能为负数", subErrorHelp("members", fs))
+	}
+	cid := positionals[0]
+	base := []string{"uid", "name", "role", "messages"}
+	optional := []string{"group_nick", "alias", "aliases", "is_owner", "is_bot"}
+	legal := append(append([]string{}, base...), optional...)
+	sel, all, err := parseFieldSet(fieldsRaw, legal)
+	if err != nil {
+		return emitError(codeValidation, err.Error(), subErrorHelp("members", fs))
+	}
+	cols := append([]string{}, base...)
+	for _, f := range optional {
+		if all || sel[f] {
+			cols = appendUniqueStr(cols, f)
+		}
+	}
+
+	s, code, done := a.openSession(refresh, false)
+	if done {
+		return code
+	}
+	defer s.r.Close()
+
+	total, list, err := s.r.Members(cid, keyword, limit, offset)
+	if err != nil {
+		return a.runtimeError(err, subErrorHelp("members", fs))
+	}
+	rows := make([]toon.Object, 0, len(list))
+	for _, m := range list {
+		fields := make([]toon.Field, 0, len(cols))
+		for _, col := range cols {
+			var v any
+			switch col {
+			case "uid":
+				v = m.UID
+			case "name":
+				v = m.Name
+			case "role":
+				v = m.Role
+			case "messages":
+				v = m.Messages
+			case "group_nick":
+				v = m.GroupNick
+			case "alias":
+				v = m.Alias
+			case "aliases":
+				v = strings.Join(m.Aliases, ", ")
+			case "is_owner":
+				v = m.IsOwner
+			case "is_bot":
+				v = m.IsBot
+			}
+			fields = append(fields, field(col, v))
+		}
+		rows = append(rows, toon.Object{Fields: fields})
+	}
+	o := obj(
+		field("count", countValue(total, len(rows))),
+		field("cid", cid),
+		field("title", s.r.ConvTitle(cid)),
+	)
+	if s.stale {
+		o.Fields = append(o.Fields, field("stale", true))
+	}
+	if total == 0 {
+		o.Fields = append(o.Fields, field("members", memberEmptyMessage(keyword)))
+	} else if len(rows) == 0 {
+		o.Fields = append(o.Fields, field("members", []toon.Object{}))
+	} else {
+		o.Fields = append(o.Fields, field("members", rows))
+	}
+	help := []string{}
+	if next := offset + len(rows); len(rows) > 0 && next < total {
+		help = append(help, a.membersCommand(cid, keyword, fieldsRaw, limit, next))
+	}
+	if s.stale {
+		help = append(help, a.cmd("sync"))
+	}
+	if total == 0 {
+		help = append(help, a.membersSyncCommand(cid, keyword, fieldsRaw))
+	}
+	if len(help) == 0 {
+		help = append(help, a.cmd("messages <cid> --limit 20"))
+	}
+	o.Fields = append(o.Fields, field("help", help))
+	return emitTOON(o)
+}
+
+func messageSender(m reader.Message) string {
+	if m.IsMine {
+		return "我"
+	}
+	if m.SenderName != "" {
+		return m.SenderName
+	}
+	return "未知"
+}
+
+func messageFlags(m reader.Message) string {
+	var flags []string
+	if m.RecallStatus != 0 {
+		flags = append(flags, "已撤回")
+	}
+	if m.IsSystem {
+		flags = append(flags, "系统")
+	}
+	if m.IsMine {
+		flags = append(flags, "我发送")
+	}
+	if m.MentionsMe && !m.IsMine {
+		flags = append(flags, "@我")
+	}
+	if m.MentionsAll {
+		flags = append(flags, "@所有人")
+	}
+	return strings.Join(flags, " ")
+}
+
+func compactText(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func compactCard(c *reader.WorkCard) string {
+	if c == nil {
+		return ""
+	}
+	return compactText(c.Text())
+}
+
+func compactAttachments(list []reader.Attachment) string {
+	parts := make([]string, 0, len(list))
+	for _, a := range list {
+		if a.Filename != "" {
+			parts = append(parts, fileText(a))
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func compactImages(info *reader.ImageInfo) string {
+	if info == nil || len(info.Images) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(info.Images))
+	for i := range info.Images {
+		parts = append(parts, imageText(&info.Images[i]))
+	}
+	return strings.Join(parts, " ")
+}
+
+func compactReactions(r *reader.Reactions) string {
+	if r == nil {
+		return ""
+	}
+	parts := make([]string, 0, len(r.SampleEmotions))
+	for _, e := range r.SampleEmotions {
+		parts = append(parts, fmt.Sprintf("%s×%d", e.Name, e.Count))
+	}
+	if len(parts) == 0 && r.EmotionCount > 0 {
+		return fmt.Sprintf("%d 个回应", r.EmotionCount)
+	}
+	return strings.Join(parts, " ")
+}
+
+func compactAtIDs(at map[string]string) string {
+	if len(at) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(at))
+	for k := range at {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if at[k] != "" {
+			parts = append(parts, k+"="+at[k])
+		} else {
+			parts = append(parts, k)
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+func messageOptionalValue(m reader.Message, col string, limit int, full bool) (any, bool) {
+	switch col {
+	case "sender_id":
+		return m.SenderID, false
+	case "content_type":
+		return m.ContentType, false
+	case "created_at":
+		return m.CreatedAt, false
+	case "quote":
+		if m.Quote == nil {
+			return "", false
+		}
+		text := m.Quote.Text
+		truncated := false
+		if !full {
+			text, truncated = truncateRunes(text, limit)
+		}
+		if m.Quote.SenderName != "" {
+			return m.Quote.SenderName + ": " + text, truncated
+		}
+		return text, truncated
+	case "card":
+		return compactCard(m.Card), false
+	case "attachments":
+		return compactAttachments(m.Attachments), false
+	case "images":
+		return compactImages(m.ImageInfo), false
+	case "reactions":
+		return compactReactions(m.Reactions), false
+	case "at_ids":
+		return compactAtIDs(m.AtIDs), false
+	case "flags":
+		return messageFlags(m), false
+	}
+	return "", false
+}
+
+func messageColumns(single bool, sel map[string]bool, all bool) []string {
+	baseSet := map[string]bool{"mid": true, "at": true, "sender": true, "text": true}
+	if !single {
+		baseSet["cid"] = true
+		baseSet["conv"] = true
+	}
+	cols := []string{}
+	for _, f := range messageAllFields {
+		if baseSet[f] {
+			cols = append(cols, f)
+			continue
+		}
+		if all || sel[f] {
+			cols = append(cols, f)
+		}
+	}
+	return cols
+}
+
+func messageRow(m reader.Message, cols []string, limit int, full bool) (toon.Object, bool) {
+	fields := make([]toon.Field, 0, len(cols))
+	truncated := false
+	for _, col := range cols {
+		var v any
+		switch col {
+		case "mid":
+			v = m.ID
+		case "cid":
+			v = m.CID
+		case "conv":
+			v = m.ConversationTitle
+		case "at":
+			v = m.CreatedAtStr
+		case "sender":
+			v = messageSender(m)
+		case "text":
+			text, t := messageText(m, full, limit)
+			if t {
+				truncated = true
+			}
+			v = text
+		default:
+			var t bool
+			v, t = messageOptionalValue(m, col, limit, full)
+			if t {
+				truncated = true
+			}
+		}
+		fields = append(fields, field(col, v))
+	}
+	return toon.Object{Fields: fields}, truncated
+}
+
+func messageEmptyMessage(cid, date, from, to, sender string, mentionsMe, mentionsAll, noBots, includeRecalled, groupBy bool) string {
+	var filters []string
+	if cid != "" {
+		filters = append(filters, "cid="+cid)
+	}
+	if date != "" {
+		filters = append(filters, "date="+date)
+	}
+	if from != "" {
+		filters = append(filters, "from="+from)
+	}
+	if to != "" {
+		filters = append(filters, "to="+to)
+	}
+	if sender != "" {
+		filters = append(filters, "sender="+sender)
+	}
+	if mentionsMe {
+		filters = append(filters, "mentions-me")
+	}
+	if mentionsAll {
+		filters = append(filters, "mentions-all")
+	}
+	if noBots {
+		filters = append(filters, "no-bots")
+	}
+	if includeRecalled {
+		filters = append(filters, "include-recalled")
+	}
+	if groupBy {
+		filters = append(filters, "group-by-conv")
+	}
+	msg := "0 条匹配消息"
+	if len(filters) > 0 {
+		msg += " (" + strings.Join(filters, ", ") + ")"
+	}
+	return msg
+}
+
+func searchEmptyMessage(terms []string, cid, typ, from, to, sender string, mentionsMe, noBots, includeRecalled bool) string {
+	var filters []string
+	if len(terms) > 0 {
+		filters = append(filters, "q="+strings.Join(terms, " "))
+	}
+	if cid != "" {
+		filters = append(filters, "cid="+cid)
+	}
+	if typ != "" {
+		filters = append(filters, "type="+typ)
+	}
+	if from != "" {
+		filters = append(filters, "from="+from)
+	}
+	if to != "" {
+		filters = append(filters, "to="+to)
+	}
+	if sender != "" {
+		filters = append(filters, "sender="+sender)
+	}
+	if mentionsMe {
+		filters = append(filters, "mentions-me")
+	}
+	if noBots {
+		filters = append(filters, "no-bots")
+	}
+	if includeRecalled {
+		filters = append(filters, "include-recalled")
+	}
+	msg := "0 条匹配消息"
+	if len(filters) > 0 {
+		msg += " (" + strings.Join(filters, ", ") + ")"
+	}
+	return msg
+}
+
+type messageGroup struct {
+	CID      string
+	Title    string
+	Kind     string
+	Messages []reader.Message
+	lastTime int64
+	rank     int
+}
+
+func groupMessages(r *reader.Reader, msgs []reader.Message) []messageGroup {
+	index := map[string]*messageGroup{}
+	out := []messageGroup{}
+	for _, m := range msgs {
+		grp := index[m.CID]
+		if grp == nil {
+			grp = &messageGroup{CID: m.CID, Title: r.ConvTitle(m.CID), Kind: "group", Messages: []reader.Message{}}
+			if c := r.Conversation(m.CID); c != nil {
+				grp.Kind = conversationKind(*c)
+				if c.Type == "group" {
+					grp.Kind = conversationKind(*c)
+				}
+			}
+			index[m.CID] = grp
+		}
+		grp.Messages = append(grp.Messages, m)
+		if m.CreatedAt > grp.lastTime {
+			grp.lastTime = m.CreatedAt
+		}
+	}
+	for _, grp := range index {
+		grp.rank = groupRank(r, *grp)
+		out = append(out, *grp)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].rank != out[j].rank {
+			return out[i].rank < out[j].rank
+		}
+		if out[i].lastTime != out[j].lastTime {
+			return out[i].lastTime > out[j].lastTime
+		}
+		return out[i].CID < out[j].CID
+	})
+	return out
+}
+
+func groupRank(r *reader.Reader, g messageGroup) int {
+	if g.Kind == "single" || g.Kind == "bot" {
+		return 0
+	}
+	for _, m := range g.Messages {
+		if m.MentionsMe {
+			return 1
+		}
+	}
+	if r.HasSpoken(g.CID) {
+		return 2
+	}
+	if g.Kind == "project" {
+		return 3
+	}
+	return 4
+}
+
+func searchTerms(positionals []string) []string {
+	terms := make([]string, 0, len(positionals))
+	for _, p := range positionals {
+		p = strings.TrimSpace(p)
+		p = strings.Trim(p, `"`)
+		if p != "" {
+			terms = append(terms, p)
+		}
+	}
+	return terms
+}
+
+func commandMessages(args []string) int {
+	a := currentApp
+	var date, from, to, sender, fieldsRaw string
+	var mentionsMe, mentionsAll, noBots, groupByConv, includeRecalled, full, refresh bool
+	around := int64(0)
+	context := 5
+	limit, offset := 50, 0
+	fs, positionals, code, done := parseCommand("messages", messagesUsage, args, func(fs *pflag.FlagSet) {
+		fs.StringVar(&date, "date", "", "")
+		fs.StringVar(&from, "from", "", "")
+		fs.StringVar(&to, "to", "", "")
+		fs.StringVar(&sender, "sender", "", "")
+		fs.BoolVar(&mentionsMe, "mentions-me", false, "")
+		fs.BoolVar(&mentionsAll, "mentions-all", false, "")
+		fs.Int64Var(&around, "around", 0, "")
+		fs.IntVar(&context, "context", 5, "")
+		fs.BoolVar(&noBots, "no-bots", false, "")
+		fs.BoolVar(&groupByConv, "group-by-conv", false, "")
+		fs.BoolVar(&includeRecalled, "include-recalled", false, "")
+		fs.IntVar(&limit, "limit", 50, "")
+		fs.IntVar(&offset, "offset", 0, "")
+		fs.StringVar(&fieldsRaw, "fields", "", "")
+		fs.BoolVar(&full, "full", false, "")
+		fs.BoolVar(&refresh, "sync", false, "")
+	})
+	if done {
+		return code
+	}
+	if len(positionals) > 1 {
+		return emitError(codeValidation, "messages 最多接受一个会话 cid", subErrorHelp("messages", fs))
+	}
+	cid := ""
+	if len(positionals) == 1 {
+		cid = positionals[0]
+	}
+	if date != "" && (from != "" || to != "") {
+		return emitError(codeValidation, "--date 与 --from/--to 不能同时使用", subErrorHelp("messages", fs))
+	}
+	if err := reader.ValidateQuery(reader.Query{Date: date, From: from, To: to}); err != nil {
+		return emitError(codeValidation, err.Error(), subErrorHelp("messages", fs))
+	}
+	if limit < 0 || offset < 0 {
+		return emitError(codeValidation, "--limit 和 --offset 不能为负数", subErrorHelp("messages", fs))
+	}
+	if context < 0 {
+		return emitError(codeValidation, "--context 不能为负数", subErrorHelp("messages", fs))
+	}
+	if fs.Changed("around") && around <= 0 {
+		return emitError(codeValidation, "--around 需要正整数 mid", subErrorHelp("messages", fs))
+	}
+	if around < 0 {
+		return emitError(codeValidation, "--around 需要正整数 mid", subErrorHelp("messages", fs))
+	}
+	if around != 0 {
+		if cid == "" {
+			return emitError(codeValidation, "--around 需要同时给出会话 cid", subErrorHelp("messages", fs))
+		}
+		if date != "" || from != "" || to != "" || sender != "" || mentionsMe || mentionsAll || groupByConv {
+			return emitError(codeValidation, "--around 不能与 --date/--from/--to/--sender/--mentions-me/--mentions-all/--group-by-conv 同时使用", subErrorHelp("messages", fs))
+		}
+	}
+	sel, all, err := parseFieldSet(fieldsRaw, messageAllFields)
+	if err != nil {
+		return emitError(codeValidation, err.Error(), subErrorHelp("messages", fs))
+	}
+	single := cid != ""
+	cols := messageColumns(single, sel, all)
+
+	s, code, done := a.openSession(refresh, false)
+	if done {
+		return code
+	}
+	defer s.r.Close()
+
+	if around != 0 {
+		total, msgs, err := s.r.AroundRecalled(cid, around, context, noBots, includeRecalled)
+		if err != nil {
+			return a.runtimeError(err, []string{a.cmd("messages <cid> --sync"), a.cmd("message <cid> <mid>")})
+		}
+		rows := make([]toon.Object, 0, len(msgs))
+		truncated := false
+		for _, m := range msgs {
+			row, trunc := messageRow(m, cols, detailTextLimit, full)
+			if trunc {
+				truncated = true
+			}
+			rows = append(rows, row)
+		}
+		o := obj(
+			field("count", countValue(total, len(rows))),
+			field("around", around),
+		)
+		if s.stale {
+			o.Fields = append(o.Fields, field("stale", true))
+		}
+		if total == 0 || len(rows) == 0 {
+			o.Fields = append(o.Fields, field("messages", messageEmptyMessage(cid, date, from, to, sender, mentionsMe, mentionsAll, noBots, includeRecalled, groupByConv)))
+		} else {
+			o.Fields = append(o.Fields, field("messages", rows))
+		}
+		aroundFilter := messageFilter{
+			cid: cid, from: from, to: to, noBots: noBots, includeRecalled: includeRecalled,
+			fields: fieldsRaw, around: around, context: context,
+		}
+		help := []string{}
+		if truncated {
+			help = append(help, a.messagesCommand(aroundFilter, limit, offset, true))
+		}
+		if s.stale {
+			help = append(help, a.cmd("sync"))
+		}
+		if total == 0 {
+			help = append(help, a.cmd("messages <cid> --sync"))
+		}
+		if len(help) == 0 {
+			help = append(help, a.cmd("message <cid> <mid>"))
+		}
+		o.Fields = append(o.Fields, field("help", help))
+		return emitTOON(o)
+	}
+
+	total, msgs, err := s.r.Messages(cid, reader.Query{
+		Date: date, From: from, To: to, Sender: sender, MentionsMe: mentionsMe,
+		MentionsAll: mentionsAll, NoBots: noBots, IncludeRecalled: includeRecalled,
+		Limit: limit, Offset: offset,
+	})
+	if err != nil {
+		return a.runtimeError(err, subErrorHelp("messages", fs))
+	}
+	o := obj(field("count", countValue(total, len(msgs))))
+	if s.stale {
+		o.Fields = append(o.Fields, field("stale", true))
+	}
+	filter := messageFilter{
+		cid: cid, date: date, from: from, to: to, sender: sender,
+		mentionsMe: mentionsMe, mentionsAll: mentionsAll, noBots: noBots,
+		groupByConv: groupByConv, includeRecalled: includeRecalled, fields: fieldsRaw,
+	}
+	truncated := false
+	if groupByConv && total > 0 {
+		if len(msgs) == 0 {
+			o.Fields = append(o.Fields, field("groups", []toon.Object{}))
+		} else {
+			groups := groupMessages(s.r, msgs)
+			groupCols := messageColumns(true, sel, all)
+			groupRows := make([]toon.Object, 0, len(groups))
+			for _, grp := range groups {
+				msgRows := make([]toon.Object, 0, len(grp.Messages))
+				for _, m := range grp.Messages {
+					row, trunc := messageRow(m, groupCols, listTextLimit, full)
+					if trunc {
+						truncated = true
+					}
+					msgRows = append(msgRows, row)
+				}
+				groupRows = append(groupRows, obj(
+					field("cid", grp.CID),
+					field("kind", grp.Kind),
+					field("title", grp.Title),
+					field("count", len(grp.Messages)),
+					field("messages", msgRows),
+				))
+			}
+			o.Fields = append(o.Fields, field("groups", groupRows))
+		}
+	} else if total == 0 {
+		o.Fields = append(o.Fields, field("messages", messageEmptyMessage(cid, date, from, to, sender, mentionsMe, mentionsAll, noBots, includeRecalled, groupByConv)))
+	} else if len(msgs) == 0 {
+		o.Fields = append(o.Fields, field("messages", []toon.Object{}))
+	} else {
+		rows := make([]toon.Object, 0, len(msgs))
+		for _, m := range msgs {
+			row, trunc := messageRow(m, cols, listTextLimit, full)
+			if trunc {
+				truncated = true
+			}
+			rows = append(rows, row)
+		}
+		o.Fields = append(o.Fields, field("messages", rows))
+	}
+	help := []string{}
+	if truncated {
+		help = append(help, a.messagesCommand(filter, limit, offset, true))
+	}
+	if s.stale {
+		help = append(help, a.cmd("sync"))
+	}
+	if len(msgs) > 0 {
+		next := offset + len(msgs)
+		if next < total {
+			help = append(help, a.messagesCommand(filter, limit, next, full))
+		}
+	}
+	if total == 0 {
+		help = append(help, a.cmd("messages --from today"))
+	}
+	if len(help) == 0 {
+		if cid != "" {
+			help = append(help, a.cmd("message <cid> <mid>"))
+		} else {
+			help = append(help, a.cmd("messages --group-by-conv --limit 50"))
+		}
+	}
+	o.Fields = append(o.Fields, field("help", help))
+	return emitTOON(o)
+}
+
+func commandSearch(args []string) int {
+	a := currentApp
+	var cid, typ, from, to, sender, fieldsRaw string
+	var noBots, mentionsMe, includeRecalled, full, refresh bool
+	limit, offset := 50, 0
+	fs, positionals, code, done := parseCommand("search", searchUsage, args, func(fs *pflag.FlagSet) {
+		fs.StringVar(&cid, "cid", "", "")
+		fs.StringVar(&typ, "type", "", "")
+		fs.BoolVar(&noBots, "no-bots", false, "")
+		fs.StringVar(&from, "from", "", "")
+		fs.StringVar(&to, "to", "", "")
+		fs.StringVar(&sender, "sender", "", "")
+		fs.BoolVar(&mentionsMe, "mentions-me", false, "")
+		fs.BoolVar(&includeRecalled, "include-recalled", false, "")
+		fs.IntVar(&limit, "limit", 50, "")
+		fs.IntVar(&offset, "offset", 0, "")
+		fs.StringVar(&fieldsRaw, "fields", "", "")
+		fs.BoolVar(&full, "full", false, "")
+		fs.BoolVar(&refresh, "sync", false, "")
+	})
+	if done {
+		return code
+	}
+	if len(positionals) == 0 {
+		return emitError(codeValidation, "search 需要一个搜索词", subErrorHelp("search", fs))
+	}
+	terms := searchTerms(positionals)
+	if len(terms) == 0 {
+		return emitError(codeValidation, "搜索词不能为空", subErrorHelp("search", fs))
+	}
+	if typ != "" && typ != "single" && typ != "group" {
+		return emitError(codeValidation, "--type 只能是 single 或 group", subErrorHelp("search", fs))
+	}
+	if limit < 0 || offset < 0 {
+		return emitError(codeValidation, "--limit 和 --offset 不能为负数", subErrorHelp("search", fs))
+	}
+	if err := reader.ValidateQuery(reader.Query{From: from, To: to}); err != nil {
+		return emitError(codeValidation, err.Error(), subErrorHelp("search", fs))
+	}
+	sel, all, err := parseFieldSet(fieldsRaw, messageAllFields)
+	if err != nil {
+		return emitError(codeValidation, err.Error(), subErrorHelp("search", fs))
+	}
+	cols := messageColumns(false, sel, all)
+
+	s, code, done := a.openSession(refresh, false)
+	if done {
+		return code
+	}
+	defer s.r.Close()
+
+	total, msgs, err := s.r.SearchTerms(terms, reader.Query{
+		CID: cid, Type: typ, NoBots: noBots, From: from, To: to, Sender: sender,
+		MentionsMe: mentionsMe, IncludeRecalled: includeRecalled, Limit: limit, Offset: offset,
+	})
+	if err != nil {
+		return a.runtimeError(err, subErrorHelp("search", fs))
+	}
+	rows := make([]toon.Object, 0, len(msgs))
+	truncated := false
+	for _, m := range msgs {
+		row, trunc := messageRow(m, cols, listTextLimit, full)
+		if trunc {
+			truncated = true
+		}
+		rows = append(rows, row)
+	}
+	filter := searchFilter{
+		cid: cid, typ: typ, from: from, to: to, sender: sender,
+		noBots: noBots, mentionsMe: mentionsMe, includeRecalled: includeRecalled,
+		terms: terms, fields: fieldsRaw,
+	}
+	o := obj(field("count", countValue(total, len(rows))))
+	if s.stale {
+		o.Fields = append(o.Fields, field("stale", true))
+	}
+	if total == 0 {
+		o.Fields = append(o.Fields, field("messages", searchEmptyMessage(terms, cid, typ, from, to, sender, mentionsMe, noBots, includeRecalled)))
+	} else if len(rows) == 0 {
+		o.Fields = append(o.Fields, field("messages", []toon.Object{}))
+	} else {
+		o.Fields = append(o.Fields, field("messages", rows))
+	}
+	help := []string{}
+	if truncated {
+		help = append(help, a.searchCommand(filter, limit, offset, true))
+	}
+	if s.stale {
+		help = append(help, a.cmd("sync"))
+	}
+	if len(rows) > 0 {
+		next := offset + len(rows)
+		if next < total {
+			help = append(help, a.searchCommand(filter, limit, next, full))
+		}
+	}
+	if total == 0 {
+		help = append(help, a.cmd(`search "<关键词>" --sync`))
+	}
+	if len(help) == 0 {
+		help = append(help, a.cmd(`search "<关键词>" --from -7`))
+	}
+	o.Fields = append(o.Fields, field("help", help))
+	return emitTOON(o)
+}
+
+func commandMessage(args []string) int {
+	a := currentApp
+	full, refresh := false, false
+	fs, positionals, code, done := parseCommand("message", messageUsage, args, func(fs *pflag.FlagSet) {
+		fs.BoolVar(&full, "full", false, "")
+		fs.BoolVar(&refresh, "sync", false, "")
+	})
+	if done {
+		return code
+	}
+	if len(positionals) != 2 {
+		return emitError(codeValidation, "message 需要 <cid> <mid> 两个参数", subErrorHelp("message", fs))
+	}
+	cid := positionals[0]
+	mid, err := parseIntArg(positionals[1])
+	if err != nil {
+		return emitError(codeValidation, err.Error(), subErrorHelp("message", fs))
+	}
+	s, code, done := a.openSession(refresh, false)
+	if done {
+		return code
+	}
+	defer s.r.Close()
+
+	m, err := s.r.Message(cid, mid)
+	if err != nil {
+		if errors.Is(err, reader.ErrNotFound) {
+			return emitError(codeNotFound, "未找到指定消息", []string{
+				a.cmd("messages <cid> --around <mid>"),
+				a.cmd("message <cid> <mid> --sync"),
+			})
+		}
+		return a.runtimeError(err, subErrorHelp("message", fs))
+	}
+	truncated := false
+	if !full {
+		if m.Quote != nil {
+			if quoteText, t := truncateRunes(m.Quote.Text, detailTextLimit); t {
+				q := *m.Quote
+				q.Text = quoteText
+				m.Quote = &q
+				truncated = true
+			}
+		}
+		for i := range m.Attachments {
+			if m.Attachments[i].Markdown != "" {
+				if md, t := truncateRunes(m.Attachments[i].Markdown, detailTextLimit); t {
+					m.Attachments[i].Markdown = md
+					truncated = true
+				}
+			}
+			if m.Attachments[i].Description != "" {
+				if desc, t := truncateRunes(m.Attachments[i].Description, detailTextLimit); t {
+					m.Attachments[i].Description = desc
+					truncated = true
+				}
+			}
+		}
+	}
+	text, t := messageText(*m, full, detailTextLimit)
+	if t {
+		truncated = true
+	}
+	fields := []toon.Field{
+		field("mid", m.ID),
+		field("cid", m.CID),
+		field("conv", m.ConversationTitle),
+		field("at", m.CreatedAtStr),
+		field("sender", messageSender(*m)),
+		field("text", text),
+	}
+	if flags := messageFlags(*m); flags != "" {
+		fields = append(fields, field("flags", flags))
+	}
+	if m.Quote != nil {
+		fields = append(fields, field("quote", m.Quote))
+	}
+	if m.Card != nil {
+		fields = append(fields, field("card", m.Card))
+	}
+	if len(m.Attachments) > 0 {
+		fields = append(fields, field("attachments", m.Attachments))
+	}
+	if m.ImageInfo != nil && len(m.ImageInfo.Images) > 0 {
+		fields = append(fields, field("images", m.ImageInfo.Images))
+	}
+	if m.Reactions != nil {
+		fields = append(fields, field("reactions", m.Reactions))
+	}
+	if m.Media != nil {
+		fields = append(fields, field("media", m.Media))
+	}
+	if m.Contact != nil {
+		fields = append(fields, field("contact", m.Contact))
+	}
+	if m.Ding != nil {
+		fields = append(fields, field("ding", m.Ding))
+	}
+	if len(m.AtIDs) > 0 {
+		fields = append(fields, field("at_ids", m.AtIDs))
+	}
+	if s.stale {
+		fields = append(fields, field("stale", true))
+	}
+	help := []string{}
+	if truncated {
+		help = append(help, a.cmd("message "+shellQuote(cid)+" "+strconv.FormatInt(mid, 10)+" --full"))
+	}
+	if s.stale {
+		help = append(help, a.cmd("sync"))
+	}
+	if len(help) > 0 {
+		fields = append(fields, field("help", help))
+	}
+	return emitTOON(toon.Object{Fields: fields})
+}
+
+func renderOwnText(m reader.Message, own string, files []string) string {
+	rendered := own
+	if m.ImageInfo != nil {
+		rendered = renderImages(rendered, m.ImageInfo.Images)
+	}
+	if len(files) > 0 {
+		rendered = strings.Replace(rendered, "[文件]", strings.Join(files, " "), 1)
+	}
+	return rendered
+}
+
+func renderMessageTextLimit(m reader.Message, full bool, limit int) string {
+	t := m.Text
+	own := m.OwnText()
+	var files []string
+	for _, a := range m.Attachments {
+		if a.Filename != "" {
+			files = append(files, fileText(a))
+		}
+	}
+	if limit > 0 && utf8.RuneCountInString(t) > limit {
+		visible := string([]rune(t)[:limit])
+		if own != "" {
+			if i := strings.LastIndex(t, own); i >= 0 && i < len(visible) {
+				end := i + len(own)
+				if end > len(visible) {
+					end = len(visible)
+				}
+				rendered := renderOwnText(m, t[i:end], files)
+				visible = visible[:i] + rendered + visible[end:]
+			}
+		} else if len(files) > 0 {
+			visible = appendFilesText(visible, files)
+		}
+		t = visible
+	} else if own != "" {
+		rendered := renderOwnText(m, own, files)
+		if rendered != own {
+			if i := strings.LastIndex(t, own); i >= 0 {
+				t = t[:i] + rendered + t[i+len(own):]
+			}
+		}
+	} else if len(files) > 0 {
+		t = appendFilesText(t, files)
+	}
+	if !full {
+		uids := make([]string, 0, len(m.AtIDs))
+		for uid := range m.AtIDs {
+			uids = append(uids, uid)
+		}
+		sort.Strings(uids)
+		for _, uid := range uids {
+			if name := m.AtIDs[uid]; name != "" {
+				t = strings.ReplaceAll(t, "@"+uid, "@"+name)
+			}
+		}
+	}
+	var links []string
+	if m.Card != nil && m.Card.URL != "" {
+		links = append(links, m.Card.URL)
+	}
+	if action := m.ActionURL(); action != "" {
+		links = append(links, action)
+	}
+	for _, link := range links {
+		if strings.TrimSpace(t) != "" {
+			t += " "
+		}
+		t += "[链接: " + link + "]"
+	}
+	if t == "" {
+		t = "[" + m.ContentTypeName + "]"
+	}
+	return t
+}
+
+func appendFilesText(t string, files []string) string {
+	if t == "" {
+		return strings.Join(files, " ")
+	}
+	if !strings.Contains(t, "\n") {
+		return t + " " + strings.Join(files, " ")
+	}
+	return t + "\n" + strings.Join(files, " ")
+}
+
+func messageText(m reader.Message, full bool, limit int) (string, bool) {
+	if full {
+		return renderMessageTextLimit(m, true, 0), false
+	}
+	total := utf8.RuneCountInString(m.Text)
+	if total <= limit {
+		return renderMessageTextLimit(m, false, 0), false
+	}
+	return renderMessageTextLimit(m, false, limit) + fmt.Sprintf("... (已截断，共 %d 字)", total), true
+}
+
+func renderImages(text string, images []reader.Image) string {
+	var b strings.Builder
+	idx := 0
+	for {
+		i := strings.Index(text, "[图片]")
+		if i < 0 {
+			b.WriteString(text)
+			return b.String()
+		}
+		b.WriteString(text[:i])
+		if idx < len(images) {
+			b.WriteString(imageText(&images[idx]))
+		} else {
+			b.WriteString("[图片(未缓存)]")
+		}
+		text = text[i+len("[图片]"):]
+		idx++
+	}
+}
+
+func imageText(img *reader.Image) string {
+	if img == nil || !img.Cached || img.LocalPath == "" {
+		return "[图片(未缓存)]"
+	}
+	if img.IsOriginal {
+		return "[图片(原图): " + img.LocalPath + "]"
+	}
+	return "[图片(缩略图): " + img.LocalPath + "]"
+}
+
+func fileText(a reader.Attachment) string {
+	size := a.FileSize
+	if size == 0 {
+		size = a.Size
+	}
+	name := a.Filename
+	if size > 0 {
+		name += " (" + formatSize(size) + ")"
+	}
+	path := "(未下载)"
+	if a.LocalAvailable != nil && *a.LocalAvailable && a.LocalPath != "" {
+		path = a.LocalPath
+	}
+	return "[文件: " + name + " " + path + "]"
+}
+
+func formatSize(n int64) string {
+	if n < 1024 {
+		return fmt.Sprintf("%dB", n)
+	}
+	units := []string{"KB", "MB", "GB", "TB"}
+	v := float64(n)
+	i := -1
+	for v >= 1024 && i < len(units)-1 {
+		v /= 1024
+		i++
+	}
+	if v >= 10 {
+		return fmt.Sprintf("%.0f%s", v, units[i])
+	}
+	return strings.TrimSuffix(fmt.Sprintf("%.1f", v), ".0") + units[i]
+}

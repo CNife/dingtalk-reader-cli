@@ -28,6 +28,8 @@ type ConvQuery struct {
 
 var ErrInvalidQuery = errors.New("参数错误")
 
+var ErrNotFound = errors.New("未找到")
+
 type Query struct {
 	Date            string
 	From            string
@@ -61,6 +63,14 @@ func validateQuery(q Query) error {
 		return errors.New("--date 与 --from/--to 不能同时使用")
 	}
 	return nil
+}
+
+func ValidateQuery(q Query) error {
+	if err := validateQuery(q); err != nil {
+		return err
+	}
+	_, _, _, _, err := parseRange(q)
+	return err
 }
 
 func (r *Reader) Conversations(q ConvQuery) (int, []Conversation, error) {
@@ -511,7 +521,7 @@ func (r *Reader) AroundRecalled(cid string, mid int64, context int, noBots bool,
 	}
 	table := r.cidTable[cid]
 	if table == "" {
-		return 0, nil, fmt.Errorf("未找到会话 %s", cid)
+		return 0, nil, fmt.Errorf("%w：未找到指定会话", ErrNotFound)
 	}
 	if noBots {
 		if c := r.convByID[cid]; c != nil && c.IsBot {
@@ -539,7 +549,7 @@ func (r *Reader) AroundRecalled(cid string, mid int64, context int, noBots bool,
 	}
 	rows.Close()
 	if !found {
-		return 0, nil, fmt.Errorf("未找到消息 mid=%d", mid)
+		return 0, nil, fmt.Errorf("%w：未找到指定消息", ErrNotFound)
 	}
 	if noBots && r.isBotSender(target.SenderID) {
 		return 0, []Message{}, nil
@@ -649,12 +659,52 @@ func (r *Reader) awaitingRepliesSince(sinceMS int64, hasSince bool) ([]Awaiting,
 }
 
 func awaitingOf(c *Conversation, m *Message, reason string) Awaiting {
-	text := strings.Join(strings.Fields(m.Text), " ")
 	return Awaiting{
 		CID: c.CID, Title: c.Title, Type: c.Type, Reason: reason,
 		LastSender: m.SenderName, LastSenderID: m.SenderID, LastMID: m.ID,
-		LastTime: m.CreatedAt, LastAt: m.CreatedAtStr, LastText: truncRunes(text, 200),
+		LastTime: m.CreatedAt, LastAt: m.CreatedAtStr, LastText: m.Text,
 	}
+}
+
+func (r *Reader) Message(cid string, mid int64) (*Message, error) {
+	tables := r.tables
+	if t := r.cidTable[cid]; t != "" {
+		tables = []string{t}
+	}
+	for _, t := range tables {
+		rows, err := r.db.Query(`SELECT `+r.columns(t)+` FROM "`+t+`" WHERE cid = ? AND mid = ?`, cid, mid)
+		if err != nil {
+			return nil, err
+		}
+		if rows.Next() {
+			m, err := r.scanMessage(rows, true, true)
+			rows.Close()
+			if err != nil {
+				return nil, err
+			}
+			return &m, nil
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return nil, ErrNotFound
+}
+
+func (r *Reader) UnreadSummary() (int, int64) {
+	convs := 0
+	var msgs int64
+	for i := range r.convs {
+		c := &r.convs[i]
+		if c.IsArchived || c.UnreadCount <= 0 {
+			continue
+		}
+		convs++
+		msgs += c.UnreadCount
+	}
+	return convs, msgs
 }
 
 func (r *Reader) newestVisible(table, cid string) (*Message, error) {

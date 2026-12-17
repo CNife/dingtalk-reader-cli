@@ -56,7 +56,7 @@ func parseTime(s string) (time.Time, bool, error) {
 	if t, err := time.Parse(time.RFC3339, trimmed); err == nil {
 		return t, false, nil
 	}
-	return time.Time{}, false, fmt.Errorf("无效的时间 %q（%s）", s, timeFormatHint)
+	return time.Time{}, false, fmt.Errorf("无效的时间（%s）", timeFormatHint)
 }
 
 func parseDay(s string) (time.Time, error) {
@@ -115,6 +115,11 @@ func parseInstant(s string) (int64, error) {
 		return 0, err
 	}
 	return t.UnixMilli(), nil
+}
+
+func ValidateActiveSince(s string) error {
+	_, err := parseInstant(s)
+	return err
 }
 
 func ValidateAwaitingSince(s string) error {

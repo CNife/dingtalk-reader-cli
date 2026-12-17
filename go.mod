@@ -2,7 +2,11 @@ module github.com/CNife/dingtalk-reader-cli
 
 go 1.27.0
 
-require modernc.org/sqlite v1.62.0
+require (
+	github.com/spf13/pflag v1.1.0
+	github.com/toon-format/toon-go v1.0.1
+	modernc.org/sqlite v1.62.0
+)
 
 require (
 	github.com/dustin/go-humanize v1.1.0 // indirect

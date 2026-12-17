@@ -241,7 +241,7 @@ func (r *Reader) parseMessage(mid int64, cid string, sender, created, ct int64, 
 	}
 	reactions := parseReactions(rowExt)
 	if line := reactionsLine(reactions); line != "" {
-		if strings.TrimSpace(text) != "" {
+		if text != "" {
 			text += "\n" + line
 		} else {
 			text = line
@@ -855,7 +855,11 @@ func (r *Reader) resolveQuote(ct int64, cid string, rowExt map[string]any) *Quot
 	if table == "" {
 		return nil
 	}
-	return r.lookupQuoteCached(table, sourceCID, sourceMid)
+	hit := r.quoteHit(table, sourceCID, sourceMid, nil)
+	if hit == nil || hit.quote == nil {
+		return nil
+	}
+	return hit.quote
 }
 
 func (r *Reader) lookupQuoteCached(table, sourceCID string, sourceMid int64) *Quote {
@@ -900,7 +904,7 @@ func (r *Reader) resolveMessageQuote(m *Message) {
 		m.ownText = expanded
 		text := expanded
 		if line := reactionsLine(m.Reactions); line != "" {
-			if strings.TrimSpace(text) != "" {
+			if text != "" {
 				text += "\n" + line
 			} else {
 				text = line
@@ -953,15 +957,13 @@ func (r *Reader) lookupQuote(table string, mid int64, sourceCID string, visiting
 	}
 	text = cleanText(text)
 	full = cleanText(full)
-	if text == "" {
-		text = "[" + typeName(ctInt, contentMap, rowExt, sqlitex.Str(atts)) + "]"
-		full = text
-	} else if full == "" {
+	if full == "" {
 		full = text
 	}
-	if truncated := truncRunes(text, 100); truncated != text {
-		text = truncated + "…"
+	if full == "" {
+		full = "[" + typeName(ctInt, contentMap, rowExt, sqlitex.Str(atts)) + "]"
 	}
+	text = full
 	return &Quote{
 		Mid: mid, CID: resultCID, SenderID: sqlitex.Int(sender),
 		SenderName:   cleanText(r.UserName(resultCID, sqlitex.Int(sender))),
@@ -1071,7 +1073,35 @@ func decodeAttachment(att, ext, rowExt map[string]any, fromColumn bool, byName m
 		a.FileType = firstNonEmpty(sqlitex.Str(ext["f_type"]), sqlitex.Str(ext["content_type"]), sqlitex.Str(ext["type"]))
 		resolveLocal(&a, sqlitex.Str(ext["path"]), sqlitex.Str(att["filepath"]), byName[a.Filename])
 	}
+	if md := sqlitex.Str(ext["markdown"]); md != "" {
+		a.Markdown = md
+	}
+	if d := sqlitex.Str(ext["desc"]); d != "" {
+		a.Description = d
+	}
 	return a
+}
+
+func matchContentAttachment(att, ext map[string]any, index int, contentAtts []any) map[string]any {
+	if len(contentAtts) == 0 {
+		return nil
+	}
+	url := sqlitex.Str(att["url"])
+	name := firstNonEmpty(sqlitex.Str(ext["f_name"]), sqlitex.Str(att["filename"]))
+	for _, item := range contentAtts {
+		cam := asMap(item)
+		cext := asMap(cam["extension"])
+		if url != "" && sqlitex.Str(cam["url"]) == url {
+			return cext
+		}
+		if name != "" && firstNonEmpty(sqlitex.Str(cext["f_name"]), sqlitex.Str(cam["filename"])) == name {
+			return cext
+		}
+	}
+	if index >= 0 && index < len(contentAtts) {
+		return asMap(asMap(contentAtts[index])["extension"])
+	}
+	return nil
 }
 
 func parseAttachments(raw string, content, rowExt map[string]any) []Attachment {
@@ -1093,9 +1123,17 @@ func parseAttachments(raw string, content, rowExt map[string]any) []Attachment {
 	if raw != "" {
 		var list []any
 		if json.Unmarshal([]byte(raw), &list) == nil {
-			for _, item := range list {
+			for i, item := range list {
 				att := asMap(item)
 				ext := asMap(att["extension"])
+				if cext := matchContentAttachment(att, ext, i, contentAtts); cext != nil {
+					if sqlitex.Str(ext["markdown"]) == "" {
+						ext["markdown"] = sqlitex.Str(cext["markdown"])
+					}
+					if sqlitex.Str(ext["desc"]) == "" {
+						ext["desc"] = sqlitex.Str(cext["desc"])
+					}
+				}
 				out = append(out, decodeAttachment(att, ext, rowExt, true, byName))
 			}
 		}
@@ -1105,14 +1143,7 @@ func parseAttachments(raw string, content, rowExt map[string]any) []Attachment {
 		for _, item := range contentAtts {
 			att := asMap(item)
 			ext := asMap(att["extension"])
-			a := decodeAttachment(att, ext, rowExt, false, nil)
-			if md := sqlitex.Str(ext["markdown"]); md != "" {
-				a.Markdown = truncRunes(md, 500)
-			}
-			if d := sqlitex.Str(ext["desc"]); d != "" {
-				a.Description = truncRunes(d, 500)
-			}
-			out = append(out, a)
+			out = append(out, decodeAttachment(att, ext, rowExt, false, nil))
 		}
 	}
 	return out

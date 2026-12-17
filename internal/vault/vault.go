@@ -49,7 +49,9 @@ type state struct {
 	SyncedAt      int64  `json:"synced_at,omitempty"`
 }
 
-var errBusy = errors.New("另一个同步正在进行，请稍后重试")
+var ErrBusy = errors.New("另一个同步正在进行，请稍后重试")
+
+var ErrDecrypt = errors.New("解密失败")
 
 func defaultDataDir() string {
 	if x := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); x != "" {
@@ -347,9 +349,9 @@ func (v *Vault) lock() (func(), error) {
 			os.Remove(p)
 			continue
 		}
-		return nil, errBusy
+		return nil, ErrBusy
 	}
-	return nil, errBusy
+	return nil, ErrBusy
 }
 
 func fingerprint(accountDir, uid string) string {

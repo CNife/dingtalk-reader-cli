@@ -1,18 +1,25 @@
 # dingtalk-reader-cli
 
-只读钉钉消息读取 CLI。从 [dingtalk-agent](https://github.com/qqshow/dingtalk-agent) 剥离纯只读读取能力，不含桌面托盘、WebView、HTTP/WebUI、MCP、AI、通知、自动更新、定时调度与日历聚合。
+只读钉钉消息读取 CLI。从 [dingtalk-agent](https://github.com/qqshow/dingtalk-agent) 剥离纯只读读取能力，不含桌面托盘、WebView、HTTP/WebUI、MCP、AI、通知、自动更新、定时调度与日历聚合。命令行面按 AXI 原则改造为纯 TOON、Agent 友好的单轨交互。
 
 ## 功能
 
 - 自动发现本机钉钉账号目录（`*_v3` / `*_v2`），从客户端日志识别真实数字 UID。
 - 原生解密：AES-128-ECB 按块解密 `dingtalk.db`，回放并校验 `dingtalk.db-wal`（页大小须与主库一致），生成不可变明文快照；绝不写入钉钉源目录。
 - 读取单聊、群聊、项目群的历史消息：文本、富文本、引用（自动解析并递归展开被引用的原文，富文本引用回查完整原文）、卡片与互动卡片、合并转发、媒体、名片、日程、附件、图片缓存状态、回应表情、@ 提及。
-- 会话与消息查询：`conversations` 支持关键词、类型、项目群、机器人、未读、待回复、置顶、活跃时间与归档过滤；`unread` 提供未读正文速览；`messages` 支持省略 cid 的跨会话消息流、`--group-by-conv` 分组与 `--around` 上下文跳转。
-- 联系人检索：`contacts` 按姓名、昵称、拼音、别名或 UID 查询联系人及共同群；`members` 列出群成员、群昵称与历史发言次数；`messages` / `search` 的 `--sender` 支持同样的姓名、昵称、拼音、别名或 UID 匹配。
+- 纯 TOON 输出面：所有命令成功与失败都向 stdout 输出 TOON；只有版本号与 `--help` 为纯文本。`stderr` 仅保留 `--verbose` 调试日志。
+- 无参首页：裸跑 `dingtalk-reader`（可附带 `--data` 等全局参数）输出 `bin`、中文 `description`、快照概览、未读会话速览（最多 8 条；0 未读时明确输出 `0 个未读会话` 与最近活跃 5 条 `recent[]`）和 `help[]`；无快照时优雅降级为 `snapshot: none`，仍退出 0。
+- 极简默认 Schema：列表默认只输出 4–6 个标量列，通过 `--fields` 追加元数据或 `all`；非法字段退出码 2 并列出全部合法字段。动态字段用 `toon.Object` 有序输出。
+- 正文按 Unicode rune 截断：列表默认 300 字，单条与上下文默认 1000 字，截断附 `... (已截断，共 N 字)`；`--full` 输出完整原文与完整结构化元数据（保留原始空白与 @ 提及原文，不按 at_ids 改写），非 full 视图按原文 rune 计数，仅实际截断时才在 `help[]` 给出保留原查询条件的重跑命令。
+- 预计算计数与过期信号：列表与查询顶部输出全量 `count`（受 `--limit`/`--offset` 截断时为 `"50 of 312 total"`）；`status` 与首页带未读会话数/未读消息数聚合；源库变化时 stdout 顶层输出 `stale: true` 并附刷新提示。
+- 明确空态：0 命中输出带生效过滤条件的中文说明（如 `0 条匹配消息 (cid=g1, from=2026-12-17)`）与上下文 `help[]`。
+- 大声拒绝未知参数：在触碰 vault/SQLite 前校验全部参数；未知 flag 退出码 2，stdout 输出 TOON 错误并在 `help[]` 内联列出该子命令合法参数与全局参数。
+- 会话与消息查询：`conversations` 支持关键词、类型、项目群、机器人、未读、待回复、置顶、活跃时间与归档过滤；`unread` 提供未读正文速览；`messages` 支持省略 cid 的跨会话消息流、`--group-by-conv` 分组与 `--around` 上下文跳转；`message <cid> <mid>` 读取单条详情（含撤回标注与完整结构化元数据）。
+- 联系人检索：`contacts` 按姓名、昵称、拼音、别名或 UID 查询联系人及共同群；`members` 列出群成员、群昵称与历史发言次数；两者返回截断前真实匹配总数；`messages` / `search` 的 `--sender` 支持同样的匹配。
 - 全库搜索：多个词按 AND 匹配，引号包裹为精确短语；结果可再按会话、类型、时间、发送者与提及过滤。
-- `status` 只读查看快照路径、账号 UID、同步时间、最新消息时间与会话/用户/消息计数。
-- 默认 JSON 输出，`--format text` 输出便于阅读的文本，并在正文后以 `[链接: URL]` 展示卡片与交互卡片的链接，已撤回消息带 `[已撤回]` 标记；退出码明确，`-v` 调试日志只输出到 stderr。
-- 不联网，不解密 `calendar_v2.db`。
+- `status` 只读查看快照路径、账号 UID、同步时间、最新消息时间、未读聚合与会话/用户/消息计数，并只读检查源目录数据库/WAL 文件元数据以判断快照是否过期。
+- 保留已验证的富文本、图片缓存状态、文件、卡片与交互卡片链接渲染；已撤回状态在 `flags` 标注。`--format` 已移除，显式误传会返回退出码 2 并提示改用纯 TOON。
+- 不联网，不解密 `calendar_v2.db`；刻意不实现 `update` 自更新命令。
 
 ## 安装
 
@@ -40,7 +47,7 @@ make install
 go build -o dingtalk-reader ./cmd/dingtalk-reader
 ```
 
-需要 Go 1.27+。唯一三方依赖是纯 Go 的 `modernc.org/sqlite`，不需要 CGO。
+需要 Go 1.27+。三方依赖全部为纯 Go、零 CGO：`modernc.org/sqlite`、`github.com/toon-format/toon-go`、`github.com/spf13/pflag`。不需要系统 C 编译器，不引入网络调用。
 
 ## 数据目录
 
@@ -51,23 +58,54 @@ go build -o dingtalk-reader ./cmd/dingtalk-reader
 ## 用法
 
 ```sh
-dingtalk-reader <命令> [参数]
+dingtalk-reader [全局参数] <命令> [参数]
 ```
 
 | 命令 | 说明 |
 |---|---|
+| （无命令） | 输出 Content-first TOON 首页概览 |
 | `sync` | 解密最新钉钉数据，生成只读明文快照 |
 | `status` | 查看当前快照路径、账号、同步时间与统计 |
 | `conversations` | 列出会话，支持关键词、未读、待回复、项目群等过滤 |
 | `unread` | 未读会话与最近未读正文速览 |
 | `contacts` | 搜索联系人（姓名、昵称、拼音、别名） |
 | `members` | 列出群成员、群昵称与发言次数 |
-| `messages` | 读取消息：单会话或跨会话消息流，可跳转上下文 |
+| `messages` | 读取消息：单会话或跨会话消息流，可跳转上下文与分组 |
 | `search` | 全库搜索（多词 AND、引号短语） |
-| `version` | 输出版本号（支持 `-v` 与 `--format json`） |
+| `message` | 读取指定 `<cid>` `<mid>` 的单条消息详情 |
+| `version` | 输出版本号（`--verbose` 输出详细构建单行） |
 | `help [命令]` | 查看帮助 |
 
-每个子命令都支持 `--help`。参数名、默认值、互斥关系与时间格式以 `dingtalk-reader --help` 及对应子命令的 `--help` 为准，本 README 只做概览。
+每个子命令都支持 `--help`，输出聚焦单命令的简明中文纯文本帮助。参数名、默认值、互斥关系与时间格式以 `dingtalk-reader --help` 及对应子命令的 `--help` 为准，本 README 只做概览。
+
+### 首页（无参）
+
+```sh
+dingtalk-reader
+dingtalk-reader --data /path/to/data
+```
+
+裸跑（允许附带全局参数）只读输出 TOON：
+
+- `bin`：绝对路径，`$HOME` 折叠为 `~`；
+- `description`：一句话中文说明；
+- `snapshot`：`synced_at`、`latest_message_at`、`conversations`、`unread_conversations`、`unread_messages`，仅在快照过期时附加 `stale: true`；
+- `unread[]`：最多 8 条未读会话速览（`cid`、`kind`、`title`、`unread`、`last_at`）；0 未读时输出 `"0 个未读会话"` 并给出最近活跃 5 条 `recent[]`；
+- `help[]`：3–4 条上下文命令模板（含显式 `--data`/`--dingtalk-dir`/`--uid` 透传）。
+
+无快照时输出 `snapshot: none` 与 `help[]`（提示先运行 `dingtalk-reader sync`），仍优雅退出 0。快照领域字段名为英文，文案为简明中文。
+
+### 输出契约（TOON）
+
+- **唯一格式**：所有命令的 stdout 成功与错误输出均为 TOON；版本输出与 `--help` 为纯文本。旧 JSON/text 双轨与 `--format json|text` 已彻底移除；显式误传 `--format` 返回退出码 2，输出 TOON `VALIDATION_ERROR` 并提示「`--format` 已移除，现统一输出 TOON」。
+- **结构化错误**：错误输出到 stdout，字段为 `error`、`code`、`help[]`。错误码全英文：`VALIDATION_ERROR`、`NO_SNAPSHOT`、`UID_MISMATCH`、`NOT_FOUND`、`SYNC_BUSY`、`DECRYPT_ERROR`、`RUNTIME_ERROR`；说明与 `help[]` 为简明中文。
+- **退出码**：`0` 成功；`1` 运行错误；`2` 参数错误；`3` 尚无快照。`NO_SNAPSHOT` 返回退出码 3 并在 `help[]` 给出 `dingtalk-reader sync`。
+- **stderr**：默认不输出任何内容；仅 `--verbose` 时输出调试日志到 stderr，且日志与错误不泄露 UID、盐值、联系人姓名、会话名、消息正文或源目录路径。
+- **截断**：按 Unicode rune 计数。列表视图（`messages`、`search`、`unread`、`conversations --awaiting-reply`）默认 300 字；单条/上下文视图（`message`、`messages --around`）默认 1000 字。超长时追加 `... (已截断，共 N 字)`，且仅实际截断时在 `help[]` 给出保留原查询条件的 `--full` 重跑命令；`--full` 输出完整原文与完整结构化元数据，保留原始空白与 @ 提及原文，不按 at_ids 改写。
+- **计数**：列表顶部 `count` 输出全量匹配总数；受 `--limit`/`--offset` 截断时为 `"打印数 of 总数 total"`（如 `"50 of 312 total"`）。`Contacts` 与 `Members` 返回截断前真实匹配总数。
+- **空态**：0 命中输出带生效过滤条件的中文说明（如 `messages: "0 条匹配消息 (cid=g1, from=2026-12-17)"`、`conversations: "0 个匹配会话 (..."`、`contacts: "0 个匹配联系人 (...)"`、`members: "0 个匹配成员 (...)"`）并附上下文 `help[]`。
+- **上下文 `help[]`**：默认命令模板使用 `<cid>`、`<mid>`、`"<关键词>"` 占位，并透传显式 `--data`/`--dingtalk-dir`/`--uid`；完整视图与分页提示保留原查询的具体条件（cid、mid、搜索词、字段选择等）与 `--offset N`。自包含输出（新鲜 `status`、未截断且新鲜的 `message --full`、`version`）省略 `help[]`。
+- **参数校验**：所有参数在触碰 vault/SQLite 前完成校验；未知 flag 退出码 2，stdout 结构化错误并在 `help[]` 内联列出该子命令合法参数与全局参数。
 
 ### sync
 
@@ -77,13 +115,17 @@ dingtalk-reader sync [--force]
 
 把钉钉账号目录中的加密 `dingtalk.db` 与 WAL 解密为不可变明文快照。账号目录与 UID 未显式指定时自动发现；源库大小和修改时间未变化时跳过解密。`--force` 强制重建快照，仅在怀疑快照异常时使用。
 
+默认输出字段：`status`（`synced` 或 `unchanged`）、`skipped`、`duration_ms`、`wal_frames`、`latest_message_at`、`conversations`、`users`，并附 `help[]`。无变化时幂等输出 `status: unchanged`、`skipped: true` 并退出 0。
+
 ### status
 
 ```sh
-dingtalk-reader status
+dingtalk-reader status [--fields LIST]
 ```
 
-只读查看当前快照：快照路径、账号 UID、同步时间、最新消息时间，以及会话、用户与消息计数。不加 `--sync`，不访问钉钉源库。
+只读查看当前快照，不读取钉钉源库内容、不创建或改动数据目录；仅查看已记录源目录中数据库与 WAL 的文件元数据以判断快照是否过期。
+
+默认字段：`snapshot`、`uid`、`synced_at`、`latest_message_at`、`conversations`、`unread_conversations`、`unread_messages`、`users`、`messages`。`--fields` 可选 `synced_at_ms`、`latest_message_time`、`all`。新鲜快照自包含并省略 `help[]`；快照过期时在顶层输出 `stale: true` 并附刷新命令。
 
 ### conversations
 
@@ -91,7 +133,7 @@ dingtalk-reader status
 dingtalk-reader conversations [参数]
 ```
 
-默认置顶优先、再按最后活跃时间倒序。
+默认置顶优先、再按最后活跃时间倒序。默认列：`cid, kind, title, unread, last_at`（`kind` 归并为 `single|group|project|bot`）。
 
 | 参数 | 说明 |
 |---|---|
@@ -100,13 +142,17 @@ dingtalk-reader conversations [参数]
 | `--project-only` | 只列项目群 |
 | `--no-bots` | 排除机器人会话 |
 | `--unread-only` | 只列桌面端未读数大于 0 的会话 |
-| `--awaiting-reply` | 只列等待我回复的会话：单聊看最后一条可见消息是否来自对方；群聊看最近一次单独 @我 之后我是否尚未发言。默认跳过机器人会话、机器人发送的消息、卡片/日程/互动卡片等无需回复的消息、我已用表情回应的消息，且只看 `--awaiting-since` 之后的消息 |
-| `--awaiting-since T` | 待回复的时间下限，默认 `-7`（最近 7 天）；`all` 表示不限。显式传入非法值或空值时以退出码 2 拒绝 |
+| `--awaiting-reply` | 只列等待我回复的会话，并追加 `awaiting_sender, awaiting_at, awaiting_text` |
+| `--awaiting-since T` | 待回复的时间下限，默认 `-7`；`all` 表示不限。显式传入非法值或空值时以退出码 2 拒绝 |
 | `--no-top` | 忽略置顶排序，全部按最后活跃时间倒序 |
 | `--active-since T` | 只列 T 之后有活动的会话 |
 | `--include-archived` | 包含已归档会话（默认排除） |
 | `--limit N` / `--offset N` | 默认 50 / 0；`--limit 0` 表示不限制 |
+| `--fields LIST` | 追加字段：`member_count, is_top, is_archived, owner_id, other_uid, create_at, last_modify, all` |
+| `--full` | 不截断 `awaiting_text`（默认 300 字） |
 | `--sync` | 先同步再读 |
+
+`--awaiting-reply` 的判定保留既有规则：单聊看最后一条可见消息是否来自对方；群聊看最近一次单独 @我 之后我是否尚未发言；默认跳过机器人会话、机器人消息、无需回复内容、我已用表情回应的消息，只看 `--awaiting-since` 之后的消息。
 
 ### unread
 
@@ -116,10 +162,13 @@ dingtalk-reader unread [参数]
 
 列出桌面端未读数大于 0 的会话，并给出每个会话最近 N 条未读的他人消息正文。排序为 @我 > 单聊 > 群聊 > 机器人，同级按最后活跃时间倒序。未读计数会被桌面端清零；需要不依赖计数的「待回复」时用 `conversations --awaiting-reply`。
 
+输出字段：`count`、`conversations[]`；每个会话含 `cid, kind, title, unread, flags, last_at, messages[]`，消息表为 `mid, at, sender, text`（正文默认 300 字，`--full` 关闭截断；`flags` 标注 `@我`、`@所有人`、`机器人`）。
+
 | 参数 | 说明 |
 |---|---|
 | `--max-messages N` | 每个会话最多返回的未读正文条数，默认 5 |
 | `--no-bots` | 排除机器人会话 |
+| `--full` | 不截断正文 |
 | `--sync` | 先同步再读 |
 
 ### contacts
@@ -128,12 +177,14 @@ dingtalk-reader unread [参数]
 dingtalk-reader contacts [QUERY] [参数]
 ```
 
-`QUERY` 可匹配姓名、昵称、拼音、别名或 UID；省略时列出联系人。
+`QUERY` 可匹配姓名、昵称、拼音、别名或 UID；省略时列出联系人。默认列：`uid, name, single_cid, groups_count`。`--fields` 可选 `groups, alias, aliases, all`。列表顶部 `count` 为截断前真实匹配总数。
 
 | 参数 | 说明 |
 |---|---|
 | `--no-bots` | 排除机器人 |
 | `--limit N` | 默认 50；`0` 表示不限制 |
+| `--offset N` | 默认 `0` |
+| `--fields LIST` | 追加字段：`groups`（共同群）、`alias`、`aliases`、`all` |
 | `--sync` | 先同步再读 |
 
 ### members
@@ -142,12 +193,14 @@ dingtalk-reader contacts [QUERY] [参数]
 dingtalk-reader members <cid> [参数]
 ```
 
-列出群成员：UID、姓名、群昵称、角色、是否群主与历史发言次数。
+列出群成员、群昵称与发言次数。默认列：`uid, name, role, messages`。`--fields` 可选 `group_nick, alias, aliases, is_owner, is_bot, all`。`count` 为截断前真实匹配总数；发言次数忽略已撤回与系统消息。
 
 | 参数 | 说明 |
 |---|---|
 | `--keyword K` | 过滤姓名、昵称、别名、群昵称或 UID |
 | `--limit N` | 默认 100；`0` 表示不限制 |
+| `--offset N` | 默认 `0` |
+| `--fields LIST` | 追加字段：`group_nick, alias, aliases, is_owner, is_bot, all` |
 | `--sync` | 先同步再读 |
 
 ### messages
@@ -158,6 +211,8 @@ dingtalk-reader messages [<cid>] [参数]
 
 给出 `<cid>` 时读取该会话，按时间正序；`--offset 0` 是最近一页，继续翻页向更早移动。省略 `<cid>` 时跨全部会话拉取时间窗内最近的消息，按时间倒序；`--offset 0` 同样是最新一页，`--group-by-conv` 可把结果按会话分组。
 
+默认列：单会话为 `mid, at, sender, text`；跨会话为 `mid, cid, conv, at, sender, text`。`--fields` 可选 `sender_id, content_type, created_at, quote, card, attachments, images, reactions, at_ids, flags, all`。列表正文默认 300 字；`--around` 上下文视图默认 1000 字；`--full` 关闭截断。
+
 | 参数 | 说明 |
 |---|---|
 | `--date D` | 指定某一天（仅日期） |
@@ -165,15 +220,17 @@ dingtalk-reader messages [<cid>] [参数]
 | `--sender S` | 发送者姓名、别名、昵称、拼音或 UID |
 | `--mentions-me` | 只看 @我 的消息 |
 | `--mentions-all` | 只看 @所有人 的消息 |
-| `--around MID` | 以指定消息为中心取前后上下文，必须同时给出 `<cid>` |
+| `--around MID` | 以指定消息为中心取前后上下文，必须同时给出 `<cid>`；默认 1000 字截断 |
 | `--context N` | `--around` 的前后条数，默认 5；`0` 表示只取该条 |
 | `--no-bots` | 排除机器人会话与机器人发送的消息 |
 | `--include-recalled` | 包含已撤回消息（默认过滤）；用 `--around` 时同样生效 |
 | `--group-by-conv` | 按会话分组：单聊 > 有 @我 的群 > 我参与发言的群 > 项目群 > 普通群，同级按组内最新消息时间倒序 |
 | `--limit N` / `--offset N` | 默认 50 / 0；`--limit 0` 表示不限制 |
+| `--fields LIST` | 追加字段：`sender_id, content_type, created_at, quote, card, attachments, images, reactions, at_ids, flags, all` |
+| `--full` | 不截断正文 |
 | `--sync` | 先同步再读 |
 
-`--date` 与 `--from` / `--to` 互斥。`--around` 与 `--date` / `--from` / `--to` / `--sender` / `--mentions-me` / `--mentions-all` / `--group-by-conv` 互斥，且不应用 `--limit` / `--offset`。
+`--date` 与 `--from` / `--to` 互斥。`--around` 与 `--date` / `--from` / `--to` / `--sender` / `--mentions-me` / `--mentions-all` / `--group-by-conv` 互斥，且不应用 `--limit` / `--offset`。`--group-by-conv` 分组输出 `groups[]`（含 `cid, kind, title, count, messages[]`）。
 
 ### search
 
@@ -181,7 +238,7 @@ dingtalk-reader messages [<cid>] [参数]
 dingtalk-reader search <词...> [参数]
 ```
 
-搜索消息正文、卡片、引用原文、合并转发摘要、名片与附件描述。多个参数按 AND 匹配；用引号包住的一个参数表示精确短语。结果按时间倒序。
+搜索消息正文、卡片、引用原文、合并转发摘要、名片与附件描述。多个参数按 AND 匹配；用引号包住的一个参数表示精确短语。结果按时间倒序，默认列与跨会话 `messages` 相同（`mid, cid, conv, at, sender, text`），`--fields` 可选字段与 `messages` 相同。正文默认 300 字截断，`--full` 关闭。
 
 | 参数 | 说明 |
 |---|---|
@@ -193,21 +250,41 @@ dingtalk-reader search <词...> [参数]
 | `--mentions-me` | 只看 @我 的消息 |
 | `--include-recalled` | 包含已撤回消息（默认过滤） |
 | `--limit N` / `--offset N` | 默认 50 / 0；`--limit 0` 表示不限制 |
+| `--fields LIST` | 追加字段：`sender_id, content_type, created_at, quote, card, attachments, images, reactions, at_ids, flags, all` |
+| `--full` | 不截断正文 |
 | `--sync` | 先同步再读 |
+
+### message
+
+```sh
+dingtalk-reader message <cid> <mid> [--full] [--sync]
+```
+
+按 `(cid, mid)` 直接读取单条消息详情，不过滤机器人与已撤回消息；撤回标注在 `flags`。
+
+默认字段：`mid, cid, conv, at, sender, text`。正文默认 1000 字截断，`--full` 输出全文并省略 `help[]`（新鲜快照下自包含）。按需展示完整结构化元数据：`flags`、`quote`、`card`、`attachments`、`images`、`reactions`、`media`、`contact`、`ding`、`at_ids`。消息不存在时返回 `NOT_FOUND` 与退出码 1，并在 `help[]` 给出 `messages <cid> --around <mid>` / `message <cid> <mid> --sync` 模板。
 
 ### version 与 help
 
 ```sh
-dingtalk-reader version
+dingtalk-reader -v
+dingtalk-reader -V
 dingtalk-reader --version
-dingtalk-reader version -v
-dingtalk-reader version --format json
+dingtalk-reader version
+dingtalk-reader version --verbose
+dingtalk-reader --help
 dingtalk-reader help
 dingtalk-reader help messages
 dingtalk-reader messages --help
 ```
 
-`version` 与 `--version` 默认输出单行纯文本版本号：正式发版如 `0.2.0`，`go install ...@latest` 输出模块版本去掉前缀 `v` 后的结果，`make build` / `make install` 注入 `git describe` 版本（无标签时为短 SHA，有标签后如 `0.2.0-1-g<sha>`）。直接 `go build` 不注入版本时优先取 Go 构建信息中的模块版本（去掉前缀 `v`，如带标签仓库的 `v0.2.0` 或本地伪版本），模块版本为空或为 `(devel)` 时按 VCS 信息兜底为 `dev+<7 位短 SHA>`（工作区有未提交改动时追加 `-dirty`），无 VCS 信息时输出 `dev`。`version -v` 输出详细单行信息：`<version> (commit <sha>, built <date>, <goVersion>)`，缺失的 commit 或构建时间显示 `unknown`。仅当显式传入 `--format json` 时输出 JSON 对象，字段为 `version`、`commit`、`date`、`go_version` 与 `dirty`；无参 `dingtalk-reader version` 即使全局默认格式是 JSON，仍输出单行版本号。`help [命令]` 与对应命令的 `--help` 等价。
+裸 `-v` / `-V` / `--version` 在入口短路，输出单行裸版本号并退出 0；`version` 行为相同。`version --verbose` 输出详细构建单行：`<version> (commit <sha>, built <date>, <goVersion>)`，缺失的 commit 或构建时间显示 `unknown`。
+
+子命令误传 `-v` 会返回退出码 2，并提示「`-v` 已用于查看版本，调试日志请用 `--verbose`」；调试日志统一改用 `--verbose`。`version --format json` 等旧调用会返回退出码 2，提示 `--format` 已移除、现统一输出 TOON。
+
+版本号来源：正式发版如 `0.2.0`；`go install ...@latest` 输出模块版本去掉前缀 `v` 后的结果；`make build` / `make install` 注入 `git describe` 版本（无标签时为短 SHA，有标签后如 `0.2.0-1-g<sha>`）。直接 `go build` 不注入版本时优先取 Go 构建信息中的模块版本（去掉前缀 `v`，如带标签仓库的 `v0.2.0` 或本地伪版本），模块版本为空或为 `(devel)` 时按 VCS 信息兜底为 `dev+<7 位短 SHA>`（工作区有未提交改动时追加 `-dirty`），无 VCS 信息时输出 `dev`。
+
+`help [命令]` 与 `--help` 输出纯文本帮助；不存在的帮助命令返回 TOON `VALIDATION_ERROR` 与退出码 2。
 
 ### 时间参数
 
@@ -216,90 +293,100 @@ dingtalk-reader messages --help
 ### 常用示例
 
 ```sh
-# 解密一次最新数据
+# 首页概览（无快照也优雅退出 0）
+dingtalk-reader --data ~/.local/share/dingtalk-reader-cli
+
+# 解密一次最新数据；无变化时幂等退出 0
 dingtalk-reader sync
 dingtalk-reader sync --force
 
-# 快照状态（只读，不触发同步）
+# 快照状态（只读；过期时顶层 stale: true）
 dingtalk-reader status
+dingtalk-reader status --fields all
 
-# 会话列表
+# 会话列表与待回复
 dingtalk-reader conversations --keyword 项目 --type group --limit 20
-dingtalk-reader conversations --unread-only --format text
-dingtalk-reader conversations --awaiting-reply --include-archived
+dingtalk-reader conversations --unread-only
+dingtalk-reader conversations --awaiting-reply --fields member_count --full
 dingtalk-reader conversations --project-only --active-since -7
 
 # 未读速览
-dingtalk-reader unread --max-messages 5
-dingtalk-reader unread --no-bots --format text
+dingtalk-reader unread --max-messages 5 --no-bots
+dingtalk-reader unread --full
 
-# 联系人、群成员
-dingtalk-reader contacts 张三
-dingtalk-reader contacts zhang --format text
-dingtalk-reader members g123 --keyword 张
+# 联系人、群成员（count 为截断前真实总数）
+dingtalk-reader contacts 张三 --fields groups,alias,aliases
+dingtalk-reader members g123 --keyword 张 --limit 1
 
 # 某个会话的消息
 dingtalk-reader messages 42424242:77777777 --limit 50
-dingtalk-reader messages g123 --date 2026-12-07 --format text
+dingtalk-reader messages g123 --date 2026-12-07 --full
 dingtalk-reader messages g123 --from -7 --to today
-dingtalk-reader messages g123 --around 12345 --context 3
+dingtalk-reader messages g123 --around 12345 --context 3 --full
 
-# 跨会话消息流
-dingtalk-reader messages --from today --mentions-me
+# 跨会话消息流与分组
+dingtalk-reader messages --from today --mentions-me --fields flags,sender_id
 dingtalk-reader messages --group-by-conv --limit 100
 
 # 全库搜索
 dingtalk-reader search 部署 失败 --limit 20
-dingtalk-reader search "部署 失败" --cid g123 --format text
+dingtalk-reader search "部署 失败" --cid g123 --full --fields card,attachments
+
+# 单条消息详情（含撤回消息）
+dingtalk-reader message g123 12345
+dingtalk-reader message g123 12345 --full
 ```
 
 ## 同步策略
 
-读取命令（`conversations` / `unread` / `contacts` / `members` / `messages` / `search`）默认直接读已有快照，不打开钉钉数据库。需要实时数据时显式加 `--sync`。尚无快照且未加 `--sync` 时，命令以退出码 3 结束并提示先执行 `dingtalk-reader sync`。
+读取命令（`conversations` / `unread` / `contacts` / `members` / `messages` / `search` / `message`）默认只读打开已有快照与数据目录，不创建数据目录，也不触发解密；需要实时数据时显式加 `--sync`。尚无快照且未加 `--sync` 时，命令向 stdout 输出 `NO_SNAPSHOT` 并以退出码 3 结束，`help[]` 提示先执行 `dingtalk-reader sync`。
 
-不加 `--sync` 的读取命令会轻量检查钉钉源库的大小与修改时间；若源库在快照同步后发生变化，会在 stderr 提示快照可能过期，stdout 仍保持纯净。同步状态会记录产生当前快照的源目录，之后读取时优先检查该目录；用 `--dingtalk-dir` 同步后无需在读取时重复指定（旧状态才回退到显式目录或自动发现）。
+不加 `--sync` 的读取命令（含 `status`）会只读检查已记录源目录中数据库与 WAL 的文件元数据（大小与修改时间），不读取数据库内容也不修改文件；若源库在快照同步后发生变化，在 stdout 顶层输出 `stale: true` 并在 `help[]` 附刷新命令，stderr 保持空。
 
-`status` 始终只读：不加 `--sync`、不访问钉钉源库，也不创建或改动数据目录。
+`status` 始终只读：只查看源目录数据库与 WAL 的文件元数据，不读取数据库内容、不创建或改动数据目录。
 
-快照会记录同步时的账号 UID；显式指定 `--uid`（或 `DINGTALK_UID`）且与快照不一致时，读取命令以退出码 1 结束，需先重新 `sync`。
+快照会记录同步时的账号 UID；显式指定 `--uid`（或 `DINGTALK_UID`）且与快照不一致时，读取命令以退出码 1 结束，输出 `UID_MISMATCH` 并提示先重新 `sync`。
 
-`sync` 会比较 `dingtalk.db` 与 `dingtalk.db-wal` 的大小和修改时间；未变化时直接短路，输出 `skipped: true`。
+`sync` 会比较 `dingtalk.db` 与 `dingtalk.db-wal` 的大小和修改时间；未变化时直接短路，输出 `status: unchanged`、`skipped: true` 并退出 0。
 
 ## 全局参数
 
 | 参数 | 环境变量 | 说明 |
 |---|---|---|
-| `--data` | `DINGTALK_READER_DATA` | 数据目录 |
-| `--dingtalk-dir` | `DINGTALK_DIR` | 钉钉账号目录，默认自动查找 |
-| `--uid` | `DINGTALK_UID` | 钉钉数字 UID，默认自动识别 |
-| `--format json\|text` | - | 输出格式，默认 `json` |
-| `-v` | - | 调试日志输出到 stderr |
-| `-h`, `--help` | - | 查看帮助 |
+| `--data DIR` | `DINGTALK_READER_DATA` | 数据目录 |
+| `--dingtalk-dir DIR` | `DINGTALK_DIR` | 钉钉账号目录，默认自动查找 |
+| `--uid UID` | `DINGTALK_UID` | 钉钉数字 UID，默认自动识别 |
+| `--verbose` | - | 输出调试日志到 stderr |
+| `-h`, `--help` | - | 查看帮助（纯文本） |
+
+旧 `--format json|text` 已移除；显式传入返回退出码 2 与 TOON `VALIDATION_ERROR`。`-v`、`-V`、`--version` 只在裸入口作为版本快捷旗标；作为子命令参数传入时 `-v` 返回定向迁移提示，其余按未知参数退出码 2 拒绝。全局参数可放在子命令前或子命令后，显式值会自动透传到 `help[]` 重跑模板。
 
 ## 退出码
 
 | 退出码 | 含义 |
 |---|---|
-| 0 | 成功 |
-| 1 | 运行错误（解密失败、数据库损坏等） |
-| 2 | 参数错误 |
-| 3 | 尚无快照，需要先运行 `sync` 或加 `--sync` |
+| 0 | 成功（包括首页无快照降级、`sync` 无变化幂等、版本与帮助） |
+| 1 | 运行错误（`NOT_FOUND`、`UID_MISMATCH`、`SYNC_BUSY`、`DECRYPT_ERROR`、`RUNTIME_ERROR` 等） |
+| 2 | 参数错误（`VALIDATION_ERROR`，含未知参数、非法字段、显式 `--format`、子命令误传 `-v`） |
+| 3 | 尚无快照（`NO_SNAPSHOT`，需先 `sync` 或加 `--sync`） |
 
 ## 隐私与安全
 
 - 严格只读钉钉账号目录，不修改源数据库及其 WAL。
-- 不联网。
+- 不联网；不实现自更新命令。
 - 日志与错误信息不打印 UID、盐值、联系人姓名、会话名、消息正文或源目录路径。
-- `sync` 与 `status` 只输出运行状态、时间、快照路径与计数等元信息，不含联系人姓名、消息正文或源目录路径。
+- 所有输出均为纯 Go、零 CGO 构建；错误统一为 stdout TOON，stderr 仅输出 `--verbose` 调试日志。
 - 仅限读取本人设备上的本人数据；使用者须确保对数据拥有合法访问权限并自行承担合规责任。
 
 ## 测试
 
 ```sh
+go vet ./...
 go test ./...
+ael check --strict
 ```
 
-端到端测试会在临时目录构造加密 V3（`user_config` 盐 + 数据库 + WAL）与 V2 夹具，运行编译产物走通 `sync`、二次跳过、`status`、`conversations`、`unread`、`contacts`、`members`、`messages`、`search`、`version`、过滤条件与 `--help`，并核验源文件零变化与日志脱敏。
+端到端测试会在临时目录构造加密 V3（`user_config` 盐 + 数据库 + WAL）与 V2 夹具，运行编译产物走通首页（有/无快照、0 未读、过期）、`sync`、`status`、`conversations`、`unread`、`contacts`、`members`、`messages`、`search`、`message`、`version`、`--help`、`--fields`、截断与 `--full`、未知 flag 与错误输出、`-v`/`--format` 定向迁移提示、隐私脱敏，并用 `toon.DecodeString` 做严格结构断言。
 
 ## 许可
 
