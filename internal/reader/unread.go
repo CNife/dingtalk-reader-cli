@@ -31,13 +31,9 @@ func (r *Reader) Unread(maxMessages int, noBots bool) ([]UnreadConversation, err
 		if noBots && c.IsBot {
 			continue
 		}
-		recent := []Message{}
-		if table := r.cidTable[c.CID]; table != "" {
-			var err error
-			recent, err = r.recentMessages(table, c.CID, int(c.UnreadCount))
-			if err != nil {
-				return nil, err
-			}
+		recent, err := r.recentMessages(c.CID, int(c.UnreadCount))
+		if err != nil {
+			return nil, err
 		}
 		for j, k := 0, len(recent)-1; j < k; j, k = j+1, k-1 {
 			recent[j], recent[k] = recent[k], recent[j]
@@ -99,14 +95,14 @@ func unreadTail(msgs []Message, n int) []Message {
 	return out
 }
 
-func (r *Reader) recentMessages(table, cid string, limit int) ([]Message, error) {
-	rows, err := r.db.Query(`SELECT `+r.columns(table)+` FROM "`+table+`" WHERE cid = ? AND recallStatus = 0
-		ORDER BY createdAt DESC, mid DESC LIMIT ?`, cid, limit)
+func (r *Reader) recentMessages(cid string, limit int) ([]Message, error) {
+	rows, err := r.db.Query(`SELECT `+messageCols+` FROM messages WHERE cid = ? AND is_recalled = 0
+		ORDER BY created_at DESC, mid DESC LIMIT ?`, cid, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	msgs, err := r.scanMessages(rows, true, true)
+	msgs, err := r.scanMessages(rows)
 	if msgs == nil {
 		msgs = []Message{}
 	}

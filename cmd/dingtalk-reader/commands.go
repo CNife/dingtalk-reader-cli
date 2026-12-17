@@ -351,6 +351,7 @@ type searchFilter struct {
 	noBots, mentionsMe, includeRecalled bool
 	terms                               []string
 	fields                              string
+	snippetChars                        int
 }
 
 func (a *app) searchCommand(f searchFilter, limit, offset int, full bool) string {
@@ -391,6 +392,9 @@ func (a *app) searchCommand(f searchFilter, limit, offset int, full bool) string
 	}
 	if full {
 		parts = append(parts, "--full")
+	}
+	if f.snippetChars > 0 && f.snippetChars != listTextLimit {
+		parts = append(parts, "--snippet-chars", strconv.Itoa(f.snippetChars))
 	}
 	parts = append(parts, "--limit", strconv.Itoa(limit), "--offset", strconv.Itoa(offset))
 	return a.cmd(strings.Join(parts, " "))
@@ -1121,6 +1125,18 @@ func messageColumns(single bool, sel map[string]bool, all bool) []string {
 }
 
 func messageRow(m reader.Message, cols []string, limit int, full bool) (toon.Object, bool) {
+	return messageRowWithText(m, cols, limit, full, func() (string, bool) {
+		return messageText(m, full, limit)
+	})
+}
+
+func searchMessageRow(m reader.Message, cols []string, limit int, full bool, terms []string) (toon.Object, bool) {
+	return messageRowWithText(m, cols, limit, full, func() (string, bool) {
+		return searchMessageText(m, full, limit, terms)
+	})
+}
+
+func messageRowWithText(m reader.Message, cols []string, limit int, full bool, textFn func() (string, bool)) (toon.Object, bool) {
 	fields := make([]toon.Field, 0, len(cols))
 	truncated := false
 	for _, col := range cols {
@@ -1137,7 +1153,7 @@ func messageRow(m reader.Message, cols []string, limit int, full bool) (toon.Obj
 		case "sender":
 			v = messageSender(m)
 		case "text":
-			text, t := messageText(m, full, limit)
+			text, t := textFn()
 			if t {
 				truncated = true
 			}
@@ -1516,6 +1532,7 @@ func commandSearch(args []string) int {
 	var cid, typ, from, to, sender, fieldsRaw string
 	var noBots, mentionsMe, includeRecalled, full, refresh bool
 	limit, offset := 50, 0
+	snippetChars := listTextLimit
 	fs, positionals, code, done := parseCommand("search", searchUsage, args, func(fs *pflag.FlagSet) {
 		fs.StringVar(&cid, "cid", "", "")
 		fs.StringVar(&typ, "type", "", "")
@@ -1527,6 +1544,7 @@ func commandSearch(args []string) int {
 		fs.BoolVar(&includeRecalled, "include-recalled", false, "")
 		fs.IntVar(&limit, "limit", 50, "")
 		fs.IntVar(&offset, "offset", 0, "")
+		fs.IntVar(&snippetChars, "snippet-chars", listTextLimit, "")
 		fs.StringVar(&fieldsRaw, "fields", "", "")
 		fs.BoolVar(&full, "full", false, "")
 		fs.BoolVar(&refresh, "sync", false, "")
@@ -1546,6 +1564,9 @@ func commandSearch(args []string) int {
 	}
 	if limit < 0 || offset < 0 {
 		return emitError(codeValidation, "--limit 和 --offset 不能为负数", subErrorHelp("search", fs))
+	}
+	if snippetChars < 1 || snippetChars > 2000 {
+		return emitError(codeValidation, "--snippet-chars 必须在 1 到 2000 之间", subErrorHelp("search", fs))
 	}
 	if err := reader.ValidateQuery(reader.Query{From: from, To: to}); err != nil {
 		return emitError(codeValidation, err.Error(), subErrorHelp("search", fs))
@@ -1572,7 +1593,7 @@ func commandSearch(args []string) int {
 	rows := make([]toon.Object, 0, len(msgs))
 	truncated := false
 	for _, m := range msgs {
-		row, trunc := messageRow(m, cols, listTextLimit, full)
+		row, trunc := searchMessageRow(m, cols, snippetChars, full, terms)
 		if trunc {
 			truncated = true
 		}
@@ -1581,7 +1602,7 @@ func commandSearch(args []string) int {
 	filter := searchFilter{
 		cid: cid, typ: typ, from: from, to: to, sender: sender,
 		noBots: noBots, mentionsMe: mentionsMe, includeRecalled: includeRecalled,
-		terms: terms, fields: fieldsRaw,
+		terms: terms, fields: fieldsRaw, snippetChars: snippetChars,
 	}
 	o := obj(field("count", countValue(total, len(rows))))
 	if s.stale {
@@ -1829,6 +1850,108 @@ func messageText(m reader.Message, full bool, limit int) (string, bool) {
 		return renderMessageTextLimit(m, false, 0), false
 	}
 	return renderMessageTextLimit(m, false, limit) + fmt.Sprintf("... (已截断，共 %d 字)", total), true
+}
+
+func firstHitRune(text string, terms []string) int {
+	lower := strings.ToLower(text)
+	best := -1
+	for _, term := range terms {
+		t := strings.ToLower(strings.TrimSpace(term))
+		if t == "" {
+			continue
+		}
+		idx := strings.Index(lower, t)
+		if idx < 0 {
+			continue
+		}
+		r := utf8.RuneCountInString(lower[:idx])
+		if best < 0 || r < best {
+			best = r
+		}
+	}
+	return best
+}
+
+func renderMessageSegment(m reader.Message, t string, full bool) string {
+	own := m.OwnText()
+	var files []string
+	for _, a := range m.Attachments {
+		if a.Filename != "" {
+			files = append(files, fileText(a))
+		}
+	}
+	if own != "" {
+		rendered := renderOwnText(m, own, files)
+		if rendered != own {
+			if i := strings.LastIndex(t, own); i >= 0 {
+				t = t[:i] + rendered + t[i+len(own):]
+			}
+		}
+	} else if len(files) > 0 {
+		t = appendFilesText(t, files)
+	}
+	if !full {
+		uids := make([]string, 0, len(m.AtIDs))
+		for uid := range m.AtIDs {
+			uids = append(uids, uid)
+		}
+		sort.Strings(uids)
+		for _, uid := range uids {
+			if name := m.AtIDs[uid]; name != "" {
+				t = strings.ReplaceAll(t, "@"+uid, "@"+name)
+			}
+		}
+	}
+	var links []string
+	if m.Card != nil && m.Card.URL != "" {
+		links = append(links, m.Card.URL)
+	}
+	if action := m.ActionURL(); action != "" {
+		links = append(links, action)
+	}
+	for _, link := range links {
+		if strings.TrimSpace(t) != "" {
+			t += " "
+		}
+		t += "[链接: " + link + "]"
+	}
+	if t == "" {
+		t = "[" + m.ContentTypeName + "]"
+	}
+	return t
+}
+
+func searchMessageText(m reader.Message, full bool, limit int, terms []string) (string, bool) {
+	if full {
+		return renderMessageTextLimit(m, true, 0), false
+	}
+	total := utf8.RuneCountInString(m.Text)
+	if total <= limit {
+		return renderMessageTextLimit(m, false, 0), false
+	}
+	runes := []rune(m.Text)
+	start := 0
+	if hit := firstHitRune(m.Text, terms); hit >= 0 {
+		start = hit - limit/2
+		if start < 0 {
+			start = 0
+		}
+		if maxStart := total - limit; start > maxStart {
+			start = maxStart
+		}
+	}
+	end := start + limit
+	window := renderMessageSegment(m, string(runes[start:end]), false)
+	var b strings.Builder
+	if start > 0 {
+		b.WriteString("...")
+	}
+	b.WriteString(window)
+	if end < total {
+		b.WriteString("...")
+	}
+	b.WriteString(fmt.Sprintf(" (已截断，共 %d 字)", total))
+	return b.String(), true
 }
 
 func renderImages(text string, images []reader.Image) string {

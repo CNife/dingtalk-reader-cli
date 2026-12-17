@@ -1,10 +1,38 @@
 package vault
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
+
+func TestWriterLeaseBlocksConcurrentWriterAndReleases(t *testing.T) {
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, "writer.lock.sqlite")
+	release, err := acquireWriterLease(context.Background(), lockPath, time.Second, 10*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acquireWriterLease(context.Background(), lockPath, 80*time.Millisecond, 10*time.Millisecond); !errors.Is(err, ErrBusy) {
+		t.Fatalf("second writer err = %v, want ErrBusy", err)
+	}
+	release()
+	release2, err := acquireWriterLease(context.Background(), lockPath, time.Second, 10*time.Millisecond)
+	if err != nil {
+		t.Fatalf("reacquire after release: %v", err)
+	}
+	release2()
+	info, err := os.Stat(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("lock mode = %#o, want 0600", info.Mode().Perm())
+	}
+}
 
 func TestOpenReadOnlyLeavesDataDirUntouched(t *testing.T) {
 	root := t.TempDir()

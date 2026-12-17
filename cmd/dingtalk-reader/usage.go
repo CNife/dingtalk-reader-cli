@@ -264,7 +264,8 @@ const searchUsage = `用法:
   --offset N          默认 0
   --fields LIST       追加字段：sender_id, content_type, created_at, quote, card,
                        attachments, images, reactions, at_ids, flags, all
-  --full              不截断正文（默认 300 字）
+  --snippet-chars N   未传 --full 时围绕首个命中位置截取 N 字（1-2000，默认 300）
+  --full              不截断正文
   --sync              先同步再读
 
 ` + timeHelp + `

@@ -4,11 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
-
-	"github.com/CNife/dingtalk-reader-cli/internal/sqlitex"
 )
 
 type ConvQuery struct {
@@ -152,266 +149,114 @@ func (r *Reader) Conversations(q ConvQuery) (int, []Conversation, error) {
 	return total, hits[q.Offset:end], nil
 }
 
-func (r *Reader) botSenderCond() (string, []any) {
-	if len(r.botIDs) == 0 {
-		return "", nil
-	}
-	args := make([]any, len(r.botIDs))
-	for i, id := range r.botIDs {
-		args[i] = id
-	}
-	return "senderId NOT IN (" + placeholders(len(r.botIDs)) + ")", args
-}
-
-func (r *Reader) botCIDCond() (string, []any) {
-	if len(r.botCIDs) == 0 {
-		return "", nil
-	}
-	args := make([]any, len(r.botCIDs))
-	for i, id := range r.botCIDs {
-		args[i] = id
-	}
-	return "cid NOT IN (" + placeholders(len(r.botCIDs)) + ")", args
-}
-
 func placeholders(n int) string {
-	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
-}
-
-func (r *Reader) mentionKeyCond() (string, []any) {
-	return `(json_valid(atIds) AND EXISTS (SELECT 1 FROM json_each(atIds) WHERE json_each.key = ?))`,
-		[]any{strconv.FormatInt(r.myUID, 10)}
-}
-
-func mentionsMatch(m Message, q Query) bool {
-	if !q.MentionsMe && !q.MentionsAll {
-		return true
+	if n <= 0 {
+		return ""
 	}
-	return (q.MentionsMe && m.MentionsMe) || (q.MentionsAll && m.MentionsAll)
+	return strings.Repeat("?,", n-1) + "?"
 }
 
 func (r *Reader) messageConds(cid string, from, to int64, hasFrom, hasTo bool, q Query, senders []int64) (string, []any) {
 	conds := []string{"1 = 1"}
 	var args []any
 	if !q.IncludeRecalled {
-		conds = append(conds, "recallStatus = 0")
+		conds = append(conds, "is_recalled = 0")
 	}
 	if cid != "" {
 		conds = append(conds, "cid = ?")
 		args = append(args, cid)
 	}
 	if hasFrom {
-		conds = append(conds, "createdAt >= ?")
+		conds = append(conds, "created_at >= ?")
 		args = append(args, from)
 	}
 	if hasTo {
-		conds = append(conds, "createdAt < ?")
+		conds = append(conds, "created_at < ?")
 		args = append(args, to)
 	}
 	if len(senders) > 0 {
-		conds = append(conds, "senderId IN ("+placeholders(len(senders))+")")
+		conds = append(conds, "sender_id IN ("+placeholders(len(senders))+")")
 		for _, id := range senders {
 			args = append(args, id)
 		}
 	}
 	if q.NoBots {
-		if cond, a := r.botSenderCond(); cond != "" {
-			conds = append(conds, cond)
-			args = append(args, a...)
-		}
+		conds = append(conds, "is_bot_sender = 0")
 		if cid == "" {
-			if cond, a := r.botCIDCond(); cond != "" {
-				conds = append(conds, cond)
-				args = append(args, a...)
-			}
+			conds = append(conds, "is_bot_conv = 0")
+		}
+	}
+	if q.MentionsMe || q.MentionsAll {
+		switch {
+		case q.MentionsMe && q.MentionsAll:
+			conds = append(conds, "(mentions_me = 1 OR mentions_all = 1)")
+		case q.MentionsMe:
+			conds = append(conds, "mentions_me = 1")
+		default:
+			conds = append(conds, "mentions_all = 1")
 		}
 	}
 	return strings.Join(conds, " AND "), args
 }
 
-type messageSet struct {
-	r      *Reader
-	tables []string
-	where  string
-	args   []any
+func (r *Reader) countMessages(where string, args []any) (int, error) {
+	var total int
+	err := r.db.QueryRow(`SELECT count(*) FROM messages WHERE `+where, args...).Scan(&total)
+	return total, err
 }
 
-func (r *Reader) newMessageSet(cid string, q Query) (*messageSet, error) {
+func (r *Reader) collectMessages(where string, args []any, order string, limit, offset int) ([]Message, error) {
+	query := `SELECT ` + messageCols + ` FROM messages WHERE ` + where + ` ORDER BY ` + order
+	qargs := append([]any{}, args...)
+	if limit > 0 {
+		query += ` LIMIT ? OFFSET ?`
+		qargs = append(qargs, limit, offset)
+	} else if offset > 0 {
+		query += ` LIMIT -1 OFFSET ?`
+		qargs = append(qargs, offset)
+	}
+	rows, err := r.db.Query(query, qargs...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	msgs, err := r.scanMessages(rows)
+	if msgs == nil {
+		msgs = []Message{}
+	}
+	return msgs, err
+}
+
+func (r *Reader) newMessageWhere(cid string, q Query) (string, []any, bool, error) {
 	if err := validateQuery(q); err != nil {
-		return nil, fmt.Errorf("%w：%v", ErrInvalidQuery, err)
+		return "", nil, false, fmt.Errorf("%w：%v", ErrInvalidQuery, err)
 	}
 	from, to, hasFrom, hasTo, err := parseRange(q)
 	if err != nil {
-		return nil, fmt.Errorf("%w：%v", ErrInvalidQuery, err)
+		return "", nil, false, fmt.Errorf("%w：%v", ErrInvalidQuery, err)
 	}
 	var senders []int64
 	if q.Sender != "" {
 		senders = r.ResolveSenders(q.Sender)
 		if len(senders) == 0 {
-			return &messageSet{r: r}, nil
+			return "", nil, false, nil
 		}
 	}
-	tables := r.tables
 	if cid != "" {
 		if q.NoBots {
 			if c := r.convByID[cid]; c != nil && c.IsBot {
-				return &messageSet{r: r}, nil
+				return "", nil, false, nil
 			}
 		}
-		t := r.cidTable[cid]
-		if t == "" {
-			return &messageSet{r: r}, nil
+		if c := r.convByID[cid]; c == nil {
+			var one int
+			if err := r.db.QueryRow(`SELECT 1 FROM messages WHERE cid = ? LIMIT 1`, cid).Scan(&one); err != nil {
+				return "", nil, false, nil
+			}
 		}
-		tables = []string{t}
-	}
-	if len(tables) == 0 {
-		return &messageSet{r: r}, nil
 	}
 	where, args := r.messageConds(cid, from, to, hasFrom, hasTo, q, senders)
-	return &messageSet{r: r, tables: tables, where: where, args: args}, nil
-}
-
-func (s *messageSet) union() (string, []any) {
-	parts := make([]string, 0, len(s.tables))
-	args := make([]any, 0, len(s.tables)*len(s.args))
-	for _, t := range s.tables {
-		parts = append(parts, `SELECT `+s.r.columns(t)+` FROM "`+t+`" WHERE `+s.where)
-		args = append(args, s.args...)
-	}
-	return strings.Join(parts, " UNION ALL "), args
-}
-
-func (s *messageSet) selectSQL(order string) (string, []any) {
-	if len(s.tables) == 1 {
-		return `SELECT ` + s.r.columns(s.tables[0]) + ` FROM "` + s.tables[0] + `" WHERE ` + s.where + ` ORDER BY ` + order, append([]any{}, s.args...)
-	}
-	union, args := s.union()
-	return `SELECT * FROM (` + union + `) ORDER BY ` + order, args
-}
-
-func (s *messageSet) count() (int, error) {
-	var total int
-	if len(s.tables) == 1 {
-		err := s.r.db.QueryRow(`SELECT COUNT(*) FROM "`+s.tables[0]+`" WHERE `+s.where, s.args...).Scan(&total)
-		return total, err
-	}
-	union, args := s.union()
-	err := s.r.db.QueryRow(`SELECT COUNT(*) FROM (`+union+`)`, args...).Scan(&total)
-	return total, err
-}
-
-func (s *messageSet) page(cid string, q Query) (int, []Message, error) {
-	total, err := s.count()
-	if err != nil {
-		return 0, nil, err
-	}
-	if total == 0 {
-		return 0, []Message{}, nil
-	}
-	order := "createdAt DESC, mid DESC"
-	limit, offset := q.Limit, max(0, q.Offset)
-	if cid != "" {
-		order = "createdAt ASC, mid ASC"
-		start, n := pageBounds(total, q.Offset, q.Limit)
-		if n == 0 {
-			return total, []Message{}, nil
-		}
-		limit, offset = n, start
-	} else {
-		if offset >= total {
-			return total, []Message{}, nil
-		}
-		if limit <= 0 || limit > total-offset {
-			limit = total - offset
-		}
-	}
-	sqlText, args := s.selectSQL(order)
-	sqlText += ` LIMIT ? OFFSET ?`
-	args = append(args, limit, offset)
-	rows, err := s.r.db.Query(sqlText, args...)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer rows.Close()
-	msgs, err := s.r.scanMessages(rows, true, true)
-	if msgs == nil {
-		msgs = []Message{}
-	}
-	return total, msgs, err
-}
-
-type pageOpts struct {
-	ascending    bool
-	scanQuote    bool
-	resolveQuote bool
-	attachImages bool
-}
-
-func (s *messageSet) filteredPage(match func(Message) bool, opts pageOpts, offset, limit int) (int, []Message, error) {
-	if len(s.tables) == 0 {
-		return 0, []Message{}, nil
-	}
-	sqlText, args := s.selectSQL("createdAt DESC, mid DESC")
-	rows, err := s.r.db.Query(sqlText, args...)
-	if err != nil {
-		return 0, nil, err
-	}
-	total := 0
-	hits := []Message{}
-	for rows.Next() {
-		m, err := s.r.scanMessage(rows, opts.scanQuote, false)
-		if err != nil {
-			rows.Close()
-			return 0, nil, err
-		}
-		if !match(m) {
-			continue
-		}
-		idx := total
-		total++
-		if idx < offset {
-			continue
-		}
-		if limit > 0 && len(hits) >= limit {
-			continue
-		}
-		hits = append(hits, m)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return 0, nil, err
-	}
-	rows.Close()
-	if opts.ascending {
-		for i, j := 0, len(hits)-1; i < j; i, j = i+1, j-1 {
-			hits[i], hits[j] = hits[j], hits[i]
-		}
-	}
-	for i := range hits {
-		if opts.resolveQuote {
-			s.r.resolveMessageQuote(&hits[i])
-		}
-		if opts.attachImages {
-			s.r.attachImage(&hits[i])
-		}
-	}
-	return total, hits, nil
-}
-
-func (r *Reader) Messages(cid string, q Query) (int, []Message, error) {
-	set, err := r.newMessageSet(cid, q)
-	if err != nil {
-		return 0, nil, err
-	}
-	if q.MentionsMe || q.MentionsAll {
-		return set.filteredPage(func(m Message) bool {
-			return mentionsMatch(m, q)
-		}, pageOpts{ascending: cid != "", resolveQuote: true, attachImages: true}, max(0, q.Offset), q.Limit)
-	}
-	if len(set.tables) == 0 {
-		return 0, []Message{}, nil
-	}
-	return set.page(cid, q)
+	return where, args, true, nil
 }
 
 func pageBounds(total, offset, limit int) (int, int) {
@@ -430,6 +275,50 @@ func pageBounds(total, offset, limit int) (int, int) {
 		start = 0
 	}
 	return start, n
+}
+
+func (r *Reader) Messages(cid string, q Query) (int, []Message, error) {
+	where, args, ok, err := r.newMessageWhere(cid, q)
+	if err != nil {
+		return 0, nil, err
+	}
+	if !ok {
+		return 0, []Message{}, nil
+	}
+	total, err := r.countMessages(where, args)
+	if err != nil {
+		return 0, nil, err
+	}
+	if total == 0 {
+		return 0, []Message{}, nil
+	}
+	offset := q.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	if cid != "" {
+		start, n := pageBounds(total, offset, q.Limit)
+		if n == 0 {
+			return total, []Message{}, nil
+		}
+		msgs, err := r.collectMessages(where, args, "created_at ASC, mid ASC", n, start)
+		if err != nil {
+			return 0, nil, err
+		}
+		return total, msgs, nil
+	}
+	if offset >= total {
+		return total, []Message{}, nil
+	}
+	limit := q.Limit
+	if limit <= 0 || limit > total-offset {
+		limit = total - offset
+	}
+	msgs, err := r.collectMessages(where, args, "created_at DESC, mid DESC", limit, offset)
+	if err != nil {
+		return 0, nil, err
+	}
+	return total, msgs, nil
 }
 
 func parseSearchTerms(query string) []string {
@@ -462,16 +351,6 @@ func parseSearchTerms(query string) []string {
 	return terms
 }
 
-func matchSearchText(text string, terms []string) bool {
-	lower := strings.ToLower(text)
-	for _, term := range terms {
-		if !strings.Contains(lower, term) {
-			return false
-		}
-	}
-	return true
-}
-
 func (r *Reader) Search(keyword string, q Query) (int, []Message, error) {
 	terms := parseSearchTerms(keyword)
 	if len(terms) == 0 {
@@ -490,25 +369,44 @@ func (r *Reader) SearchTerms(terms []string, q Query) (int, []Message, error) {
 	if len(cleaned) == 0 {
 		return 0, nil, errors.New("搜索词不能为空")
 	}
-	set, err := r.newMessageSet(q.CID, q)
+	where, args, ok, err := r.newMessageWhere(q.CID, q)
 	if err != nil {
 		return 0, nil, err
 	}
-	if len(set.tables) == 0 {
+	if !ok {
 		return 0, []Message{}, nil
 	}
-	return set.filteredPage(func(m Message) bool {
-		if q.Type != "" {
-			c := r.convByID[m.CID]
-			if c == nil || c.Type != q.Type {
-				return false
-			}
-		}
-		if !mentionsMatch(m, q) {
-			return false
-		}
-		return matchSearchText(m.searchText, cleaned)
-	}, pageOpts{scanQuote: true, attachImages: true}, max(0, q.Offset), q.Limit)
+	for _, term := range cleaned {
+		where += " AND instr(search_text, ?) > 0"
+		args = append(args, term)
+	}
+	if q.Type != "" {
+		where += " AND cid IN (SELECT cid FROM conversations WHERE type = ?)"
+		args = append(args, q.Type)
+	}
+	total, err := r.countMessages(where, args)
+	if err != nil {
+		return 0, nil, err
+	}
+	if total == 0 {
+		return 0, []Message{}, nil
+	}
+	offset := q.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	if offset >= total {
+		return total, []Message{}, nil
+	}
+	limit := q.Limit
+	if limit <= 0 || limit > total-offset {
+		limit = total - offset
+	}
+	msgs, err := r.collectMessages(where, args, "created_at DESC, mid DESC", limit, offset)
+	if err != nil {
+		return 0, nil, err
+	}
+	return total, msgs, nil
 }
 
 func (r *Reader) Around(cid string, mid int64, context int, noBots bool) (int, []Message, error) {
@@ -519,85 +417,70 @@ func (r *Reader) AroundRecalled(cid string, mid int64, context int, noBots bool,
 	if context < 0 {
 		context = 0
 	}
-	table := r.cidTable[cid]
-	if table == "" {
-		return 0, nil, fmt.Errorf("%w：未找到指定会话", ErrNotFound)
-	}
-	if noBots {
-		if c := r.convByID[cid]; c != nil && c.IsBot {
-			return 0, []Message{}, nil
-		}
-	}
-	cols := r.columns(table)
-	recallCond := "recallStatus = 0"
+	recallCond := "is_recalled = 0"
 	if includeRecalled {
 		recallCond = "1 = 1"
 	}
-	var target Message
-	found := false
-	rows, err := r.db.Query(`SELECT `+cols+` FROM "`+table+`" WHERE cid = ? AND mid = ? AND `+recallCond, cid, mid)
+	target, err := r.queryOne(`SELECT `+messageCols+` FROM messages WHERE cid = ? AND mid = ? AND `+recallCond, cid, mid)
 	if err != nil {
 		return 0, nil, err
 	}
-	if rows.Next() {
-		target, err = r.scanMessage(rows, true, true)
-		if err != nil {
-			rows.Close()
-			return 0, nil, err
-		}
-		found = true
-	}
-	rows.Close()
-	if !found {
+	if target == nil {
 		return 0, nil, fmt.Errorf("%w：未找到指定消息", ErrNotFound)
 	}
-	if noBots && r.isBotSender(target.SenderID) {
-		return 0, []Message{}, nil
-	}
-
-	botCond := ""
-	var botArgs []any
+	neighbor := recallCond
 	if noBots {
-		botCond, botArgs = r.botSenderCond()
-		if botCond != "" {
-			botCond = " AND " + botCond
-		}
+		neighbor += " AND is_bot_sender = 0"
 	}
-	beforeQuery := `SELECT ` + cols + ` FROM "` + table + `" WHERE cid = ? AND ` + recallCond + `
-		AND (createdAt < ? OR (createdAt = ? AND mid < ?))` + botCond + ` ORDER BY createdAt DESC, mid DESC LIMIT ?`
-	beforeArgs := append([]any{cid, target.CreatedAt, target.CreatedAt, mid}, botArgs...)
-	beforeArgs = append(beforeArgs, context)
-	before, err := r.collect(beforeQuery, beforeArgs...)
+	beforeQuery := `SELECT ` + messageCols + ` FROM messages WHERE cid = ? AND ` + neighbor + `
+		AND (created_at < ? OR (created_at = ? AND mid < ?)) ORDER BY created_at DESC, mid DESC LIMIT ?`
+	before, err := r.collectMessagesRaw(beforeQuery, cid, target.CreatedAt, target.CreatedAt, mid, context)
 	if err != nil {
 		return 0, nil, err
 	}
 	for i, j := 0, len(before)-1; i < j; i, j = i+1, j-1 {
 		before[i], before[j] = before[j], before[i]
 	}
-	afterQuery := `SELECT ` + cols + ` FROM "` + table + `" WHERE cid = ? AND ` + recallCond + `
-		AND (createdAt > ? OR (createdAt = ? AND mid > ?))` + botCond + ` ORDER BY createdAt ASC, mid ASC LIMIT ?`
-	afterArgs := append([]any{cid, target.CreatedAt, target.CreatedAt, mid}, botArgs...)
-	afterArgs = append(afterArgs, context)
-	after, err := r.collect(afterQuery, afterArgs...)
+	afterQuery := `SELECT ` + messageCols + ` FROM messages WHERE cid = ? AND ` + neighbor + `
+		AND (created_at > ? OR (created_at = ? AND mid > ?)) ORDER BY created_at ASC, mid ASC LIMIT ?`
+	after, err := r.collectMessagesRaw(afterQuery, cid, target.CreatedAt, target.CreatedAt, mid, context)
 	if err != nil {
 		return 0, nil, err
 	}
-	out := append(before, target)
+	out := make([]Message, 0, len(before)+1+len(after))
+	out = append(out, before...)
+	out = append(out, *target)
 	out = append(out, after...)
 	return len(out), out, nil
 }
 
-func (r *Reader) collect(query string, args ...any) ([]Message, error) {
+func (r *Reader) collectMessagesRaw(query string, args ...any) ([]Message, error) {
 	rows, err := r.db.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	msgs, err := r.scanMessages(rows, true, true)
+	msgs, err := r.scanMessages(rows)
 	if msgs == nil {
 		msgs = []Message{}
 	}
 	return msgs, err
+}
+
+func (r *Reader) queryOne(query string, args ...any) (*Message, error) {
+	rows, err := r.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return nil, rows.Err()
+	}
+	m, err := r.scanMessage(rows)
+	if err != nil {
+		return nil, err
+	}
+	return &m, nil
 }
 
 func (r *Reader) AwaitingReplies() ([]Awaiting, error) {
@@ -615,19 +498,15 @@ func (r *Reader) awaitingRepliesSince(sinceMS int64, hasSince bool) ([]Awaiting,
 		if c.IsBot {
 			continue
 		}
-		table := r.cidTable[c.CID]
-		if table == "" {
-			continue
-		}
 		var m *Message
 		var err error
 		reason := ""
 		switch c.Type {
 		case "single":
-			m, err = r.newestVisible(table, c.CID)
+			m, err = r.newestVisible(c.CID)
 			reason = "单聊未回复"
 		case "group":
-			m, err = r.newestMention(table, c.CID)
+			m, err = r.newestMention(c.CID)
 			reason = "群里@我未回复"
 		default:
 			continue
@@ -642,7 +521,7 @@ func (r *Reader) awaitingRepliesSince(sinceMS int64, hasSince bool) ([]Awaiting,
 			continue
 		}
 		if c.Type == "group" {
-			lastMineAt, lastMineMID := r.latestMine(table, c.CID)
+			lastMineAt, lastMineMID := r.latestMine(c.CID)
 			if lastMineAt > m.CreatedAt || (lastMineAt == m.CreatedAt && lastMineMID > m.ID) {
 				continue
 			}
@@ -667,30 +546,14 @@ func awaitingOf(c *Conversation, m *Message, reason string) Awaiting {
 }
 
 func (r *Reader) Message(cid string, mid int64) (*Message, error) {
-	tables := r.tables
-	if t := r.cidTable[cid]; t != "" {
-		tables = []string{t}
+	m, err := r.queryOne(`SELECT `+messageCols+` FROM messages WHERE cid = ? AND mid = ?`, cid, mid)
+	if err != nil {
+		return nil, err
 	}
-	for _, t := range tables {
-		rows, err := r.db.Query(`SELECT `+r.columns(t)+` FROM "`+t+`" WHERE cid = ? AND mid = ?`, cid, mid)
-		if err != nil {
-			return nil, err
-		}
-		if rows.Next() {
-			m, err := r.scanMessage(rows, true, true)
-			rows.Close()
-			if err != nil {
-				return nil, err
-			}
-			return &m, nil
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, err
-		}
+	if m == nil {
+		return nil, ErrNotFound
 	}
-	return nil, ErrNotFound
+	return m, nil
 }
 
 func (r *Reader) UnreadSummary() (int, int64) {
@@ -707,60 +570,27 @@ func (r *Reader) UnreadSummary() (int, int64) {
 	return convs, msgs
 }
 
-func (r *Reader) newestVisible(table, cid string) (*Message, error) {
-	rows, err := r.db.Query(`SELECT `+r.columns(table)+` FROM "`+table+`" WHERE cid = ? AND recallStatus = 0
-		ORDER BY createdAt DESC, mid DESC`, cid)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		m, err := r.scanMessage(rows, true, false)
-		if err != nil {
-			return nil, err
-		}
-		if m.IsSystem {
-			continue
-		}
-		if !m.IsMine && (isNoReplyContent(&m) || r.isBotSender(m.SenderID) || m.myReaction) {
-			continue
-		}
-		return &m, nil
-	}
-	return nil, rows.Err()
+const noReplyCond = `NOT (content_type IN (1600, 2900, 2950, 1201) OR (content_type = 300 AND card_json IS NOT NULL AND card_json != ''))`
+
+func (r *Reader) newestVisible(cid string) (*Message, error) {
+	return r.queryOne(`SELECT `+messageCols+` FROM messages WHERE cid = ? AND is_recalled = 0 AND is_system = 0
+		AND (is_mine = 1 OR (is_bot_sender = 0 AND my_reaction = 0 AND `+noReplyCond+`))
+		ORDER BY created_at DESC, mid DESC LIMIT 1`, cid)
 }
 
-func (r *Reader) newestMention(table, cid string) (*Message, error) {
-	cond, condArgs := r.mentionKeyCond()
-	args := append([]any{cid}, condArgs...)
-	rows, err := r.db.Query(`SELECT `+r.columns(table)+` FROM "`+table+`" WHERE cid = ? AND recallStatus = 0
-		AND `+cond+` ORDER BY createdAt DESC, mid DESC`, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		m, err := r.scanMessage(rows, true, false)
-		if err != nil {
-			return nil, err
-		}
-		if m.IsMine || m.IsSystem || !m.MentionsMe || m.MentionsAll {
-			continue
-		}
-		if isNoReplyContent(&m) || r.isBotSender(m.SenderID) || m.myReaction {
-			continue
-		}
-		return &m, nil
-	}
-	return nil, rows.Err()
+func (r *Reader) newestMention(cid string) (*Message, error) {
+	return r.queryOne(`SELECT `+messageCols+` FROM messages WHERE cid = ? AND is_recalled = 0
+		AND is_mine = 0 AND is_system = 0 AND mentions_me = 1 AND mentions_all = 0
+		AND is_bot_sender = 0 AND my_reaction = 0 AND `+noReplyCond+`
+		ORDER BY created_at DESC, mid DESC LIMIT 1`, cid)
 }
 
-func (r *Reader) latestMine(table, cid string) (int64, int64) {
-	var created, mid any
-	err := r.db.QueryRow(`SELECT createdAt, mid FROM "`+table+`" WHERE cid = ? AND senderId = ? AND recallStatus = 0
-		AND NOT (`+systemMsgCond+`) ORDER BY createdAt DESC, mid DESC LIMIT 1`, cid, r.myUID).Scan(&created, &mid)
+func (r *Reader) latestMine(cid string) (int64, int64) {
+	var created, mid int64
+	err := r.db.QueryRow(`SELECT created_at, mid FROM messages WHERE cid = ? AND is_mine = 1
+		AND is_recalled = 0 AND is_system = 0 ORDER BY created_at DESC, mid DESC LIMIT 1`, cid).Scan(&created, &mid)
 	if err != nil {
 		return 0, 0
 	}
-	return sqlitex.Int(created), sqlitex.Int(mid)
+	return created, mid
 }

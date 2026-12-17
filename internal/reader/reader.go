@@ -7,36 +7,27 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
+	"github.com/CNife/dingtalk-reader-cli/internal/snapshot"
 	"github.com/CNife/dingtalk-reader-cli/internal/sqlitex"
 )
 
 type Reader struct {
-	path         string
-	db           *sql.DB
-	myUID        int64
-	users        map[int64]User
-	aliases      map[int64][]string
-	seats        map[string]map[int64]seat
-	convs        []Conversation
-	convByID     map[string]*Conversation
-	cidTable     map[string]string
-	tables       []string
-	quoteCache   map[string]*quoteHit
-	quoteLookups int
-	hasExt       map[string]bool
-	botIDs       []int64
-	botCIDs      []string
-	memberOnce   sync.Once
-	membership   map[int64][]string
-	spoken       map[string]bool
-}
-
-type quoteHit struct {
-	quote *Quote
-	full  string
+	path       string
+	db         *sql.DB
+	myUID      int64
+	uid        string
+	meta       map[string]string
+	users      map[int64]User
+	singleCID  map[int64]string
+	seats      map[string]map[int64]seat
+	convs      []Conversation
+	convByID   map[string]*Conversation
+	botIDs     []int64
+	botCIDs    []string
+	membership map[int64][]string
+	spoken     map[string]bool
 }
 
 type User struct {
@@ -109,7 +100,13 @@ func Open(path, myUID string) (*Reader, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(8)
-	r := &Reader{path: filepath.Clean(path), db: db, quoteCache: map[string]*quoteHit{}, spoken: map[string]bool{}}
+	r := &Reader{
+		path:      filepath.Clean(path),
+		db:        db,
+		spoken:    map[string]bool{},
+		meta:      map[string]string{},
+		singleCID: map[int64]string{},
+	}
 	r.myUID, _ = strconv.ParseInt(myUID, 10, 64)
 	if err := r.load(); err != nil {
 		db.Close()
@@ -136,261 +133,151 @@ func (r *Reader) MyUID() string {
 	return strconv.FormatInt(r.myUID, 10)
 }
 
+func (r *Reader) Meta(key string) string {
+	return r.meta[key]
+}
+
 func (r *Reader) load() error {
-	rows, err := r.db.Query(`SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'tbmsg\_%' ESCAPE '\'`)
+	rows, err := r.db.Query(`SELECT key, COALESCE(value, '') FROM meta`)
 	if err != nil {
-		return err
+		return snapshot.ErrLegacySnapshot
 	}
 	for rows.Next() {
-		var n string
-		rows.Scan(&n)
-		if len(n) == len("tbmsg_000") {
-			r.tables = append(r.tables, n)
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			rows.Close()
+			return err
 		}
+		r.meta[k] = v
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
 	}
 	rows.Close()
-	sort.Strings(r.tables)
-
-	r.hasExt = map[string]bool{}
-	for _, t := range r.tables {
-		r.hasExt[t] = r.tableHasColumn(t, "extension")
+	if err := snapshot.ValidateMeta(r.meta); err != nil {
+		return err
 	}
-
-	r.loadUsers()
-	r.loadAliases()
-	r.loadSeats()
+	if uid := strings.TrimSpace(r.meta[snapshot.MetaUID]); uid != "" && r.uid == "" {
+		r.uid = uid
+	}
+	if err := r.loadUsers(); err != nil {
+		return err
+	}
+	if err := r.loadSeats(); err != nil {
+		return err
+	}
 	if err := r.loadConversations(); err != nil {
 		return err
 	}
-
-	r.cidTable = map[string]string{}
-	for _, t := range r.tables {
-		rows, err := r.db.Query(`SELECT DISTINCT cid FROM "` + t + `"`)
-		if err != nil {
-			continue
-		}
-		for rows.Next() {
-			var cid any
-			rows.Scan(&cid)
-			r.cidTable[sqlitex.Str(cid)] = t
-		}
-		rows.Close()
-	}
 	return nil
 }
 
-func scanAll(db *sql.DB, query string) ([]map[string]any, error) {
-	rows, err := db.Query(query)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	cols, err := rows.Columns()
-	if err != nil {
-		return nil, err
-	}
-	out := []map[string]any{}
-	for rows.Next() {
-		vals := make([]any, len(cols))
-		ptrs := make([]any, len(cols))
-		for i := range vals {
-			ptrs[i] = &vals[i]
-		}
-		if err := rows.Scan(ptrs...); err != nil {
-			return nil, err
-		}
-		row := make(map[string]any, len(cols))
-		for i, c := range cols {
-			row[strings.ToLower(c)] = vals[i]
-		}
-		out = append(out, row)
-	}
-	return out, rows.Err()
-}
-
-func rowValue(row map[string]any, names ...string) any {
-	for _, n := range names {
-		if v, ok := row[strings.ToLower(n)]; ok {
-			return v
-		}
-	}
-	return nil
-}
-
-func rowStr(row map[string]any, names ...string) string {
-	return cleanText(sqlitex.Str(rowValue(row, names...)))
-}
-
-func rowInt(row map[string]any, names ...string) int64 {
-	return sqlitex.Int(rowValue(row, names...))
-}
-
-func (r *Reader) loadUsers() {
+func (r *Reader) loadUsers() error {
 	r.users = map[int64]User{}
-	rows, err := scanAll(r.db, `SELECT * FROM tbuser_profile_v2`)
+	r.singleCID = map[int64]string{}
+	rows, err := r.db.Query(`SELECT uid, COALESCE(name, ''), COALESCE(real_name, ''), COALESCE(nick, ''),
+		COALESCE(pinyin, ''), COALESCE(alias, ''), COALESCE(aliases_json, ''), COALESCE(is_bot, 0),
+		COALESCE(single_cid, '') FROM users`)
 	if err != nil {
-		return
+		return err
 	}
-	for _, row := range rows {
-		u := User{
-			UID:      rowInt(row, "uid"),
-			Nick:     rowStr(row, "nick"),
-			RealName: rowStr(row, "realName", "real_name", "name"),
-			Pinyin:   rowStr(row, "nickPinyin", "nick_pinyin", "pinyin"),
-			Alias:    rowStr(row, "alias"),
-			Mobile:   rowStr(row, "mobile", "phone"),
-			Email:    rowStr(row, "email"),
-			UserType: rowInt(row, "userType", "user_type"),
+	for rows.Next() {
+		var uid, isBot int64
+		var name, realName, nick, pinyin, alias, aliasesJSON, single string
+		if err := rows.Scan(&uid, &name, &realName, &nick, &pinyin, &alias, &aliasesJSON, &isBot, &single); err != nil {
+			rows.Close()
+			return err
 		}
-		r.users[u.UID] = u
-	}
-	for uid, u := range r.users {
-		if u.IsBot() {
+		var aliases []string
+		if aliasesJSON != "" {
+			json.Unmarshal([]byte(aliasesJSON), &aliases)
+		}
+		u := User{
+			UID: uid, Nick: nick, RealName: realName, Pinyin: pinyin,
+			Alias: alias, Aliases: aliases,
+		}
+		if isBot != 0 {
+			u.UserType = 2
 			r.botIDs = append(r.botIDs, uid)
 		}
-	}
-	sort.Slice(r.botIDs, func(i, j int) bool { return r.botIDs[i] < r.botIDs[j] })
-}
-
-var aliasColumns = []string{"aliasname", "alias_name", "alias", "name", "remarkname", "remark_name", "remark", "nick"}
-
-func (r *Reader) loadAliases() {
-	r.aliases = map[int64][]string{}
-	rows, err := scanAll(r.db, `SELECT * FROM tbuser_alias_name`)
-	if err != nil {
-		return
-	}
-	for _, row := range rows {
-		uid := rowInt(row, "uid", "userid", "user_id")
-		if uid == 0 {
-			continue
-		}
-		name := rowStr(row, aliasColumns...)
-		if name == "" {
-			continue
-		}
-		r.aliases[uid] = appendUnique(r.aliases[uid], name)
-	}
-	for uid, list := range r.aliases {
-		u := r.users[uid]
-		u.UID = uid
-		u.Aliases = list
-		if u.Alias == "" {
-			u.Alias = list[0]
+		if u.Name() == "" {
+			u.Alias = name
 		}
 		r.users[uid] = u
-	}
-}
-
-func parseSeatExtension(raw string) (nick, role string) {
-	if raw == "" {
-		return "", ""
-	}
-	var m map[string]any
-	if json.Unmarshal([]byte(raw), &m) != nil {
-		return "", ""
-	}
-	get := func(keys ...string) string {
-		for _, k := range keys {
-			for mk, mv := range m {
-				if strings.EqualFold(mk, k) {
-					if v := cleanText(sqlitex.Str(mv)); v != "" {
-						return v
-					}
-				}
-			}
+		if single != "" {
+			r.singleCID[uid] = single
 		}
-		return ""
 	}
-	nick = get("groupNick", "nickName", "nick", "realName")
-	role = get("role", "roleName", "memberRole", "memberTag")
-	return nick, role
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	sort.Slice(r.botIDs, func(i, j int) bool { return r.botIDs[i] < r.botIDs[j] })
+	return nil
 }
 
-func (r *Reader) loadSeats() {
+func (r *Reader) loadSeats() error {
 	r.seats = map[string]map[int64]seat{}
-	rows, err := scanAll(r.db, `SELECT * FROM tbuser_group_nick`)
+	rows, err := r.db.Query(`SELECT cid, uid, COALESCE(group_nick, ''), COALESCE(role, '') FROM group_members`)
 	if err != nil {
-		return
+		return err
 	}
-	for _, row := range rows {
-		cid := rowStr(row, "cid")
-		uid := rowInt(row, "uid")
-		if cid == "" || uid == 0 {
-			continue
-		}
-		nick := rowStr(row, "groupnick", "group_nick", "nickname", "nick")
-		role := ""
-		ext := rowStr(row, "memberextension", "member_extension", "extension", "ext")
-		extNick, extRole := parseSeatExtension(ext)
-		if nick == "" {
-			nick = extNick
-		}
-		if role == "" {
-			role = extRole
+	for rows.Next() {
+		var cid, nick, role string
+		var uid int64
+		if err := rows.Scan(&cid, &uid, &nick, &role); err != nil {
+			rows.Close()
+			return err
 		}
 		if r.seats[cid] == nil {
 			r.seats[cid] = map[int64]seat{}
 		}
 		r.seats[cid][uid] = seat{nick: nick, role: role}
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	return nil
 }
 
 func (r *Reader) loadConversations() error {
 	r.convByID = map[string]*Conversation{}
-	rows, err := scanAll(r.db, `SELECT * FROM tbconversation`)
+	rows, err := r.db.Query(`SELECT cid, COALESCE(kind, ''), COALESCE(type, ''), COALESCE(title, ''),
+		COALESCE(member_count, 0), COALESCE(unread_count, 0), COALESCE(is_top, 0), COALESCE(top_order, 0),
+		COALESCE(is_project, 0), COALESCE(is_bot, 0), COALESCE(is_archived, 0), COALESCE(is_notification, 0),
+		COALESCE(owner_id, 0), COALESCE(other_uid, ''), COALESCE(create_at, 0), COALESCE(last_modify, 0),
+		COALESCE(search_text, '') FROM conversations`)
 	if err != nil {
 		return err
 	}
-	myUID := strconv.FormatInt(r.myUID, 10)
-	for _, row := range rows {
-		c := Conversation{
-			CID:            rowStr(row, "cid"),
-			Title:          rowStr(row, "title"),
-			MemberCount:    rowInt(row, "memberCount", "member_count"),
-			CreateAt:       rowInt(row, "createAt", "create_at"),
-			LastModify:     rowInt(row, "lastModify", "last_modify"),
-			UnreadCount:    rowInt(row, "unreadCount", "unread_count"),
-			top:            rowInt(row, "top"),
-			OwnerID:        rowInt(row, "ownerId", "owner_id", "owner"),
-			IsNotification: rowInt(row, "isNotification", "is_notification") != 0,
+	for rows.Next() {
+		var c Conversation
+		var memberCount, unread, isTop, topOrder, isProject, isBot, isArchived, isNotif, ownerID, createAt, lastModify int64
+		var otherUID, search string
+		if err := rows.Scan(&c.CID, new(string), &c.Type, &c.Title, &memberCount, &unread, &isTop, &topOrder,
+			&isProject, &isBot, &isArchived, &isNotif, &ownerID, &otherUID, &createAt, &lastModify, &search); err != nil {
+			rows.Close()
+			return err
 		}
+		c.MemberCount, c.UnreadCount, c.top = memberCount, unread, topOrder
+		c.IsTop, c.IsProject, c.IsBot, c.IsArchived, c.IsNotification = isTop != 0, isProject != 0, isBot != 0, isArchived != 0, isNotif != 0
+		c.OwnerID, c.OtherUID, c.CreateAt, c.LastModify = ownerID, otherUID, createAt, lastModify
+		c.LastModifyAt = formatMS(c.LastModify)
+		c.search = search
 		if c.CID == "" {
 			continue
 		}
-		if _, ok := row["status"]; ok {
-			c.IsArchived = rowInt(row, "status") != 1
-		}
-		c.IsTop = c.top > 0
-		c.LastModifyAt = formatMS(c.LastModify)
-		if rowInt(row, "type") == 1 {
-			c.Type = "single"
-			other := ""
-			for _, part := range strings.Split(c.CID, ":") {
-				if part != "" && part != myUID {
-					other = part
-					break
-				}
-			}
-			c.OtherUID = other
-			if id, err := strconv.ParseInt(other, 10, 64); err == nil {
-				if u, ok := r.users[id]; ok {
-					if name := u.Name(); name != "" {
-						c.Title = name
-					}
-					c.IsBot = u.IsBot()
-				} else if c.Title == "" {
-					c.Title = other
-				}
-			}
-			c.search = r.singleSearchText(&c)
-		} else {
-			c.Type = "group"
-			c.IsProject = isProjectGroup(rowStr(row, "extension"))
-			c.search = strings.ToLower(c.Title + " " + c.CID)
-		}
 		r.convs = append(r.convs, c)
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
 	sort.SliceStable(r.convs, func(i, j int) bool {
 		a, b := r.convs[i], r.convs[j]
 		if a.IsArchived != b.IsArchived {
@@ -409,60 +296,6 @@ func (r *Reader) loadConversations() error {
 	}
 	sort.Strings(r.botCIDs)
 	return nil
-}
-
-func (r *Reader) singleSearchText(c *Conversation) string {
-	parts := []string{c.Title, c.CID, c.OtherUID}
-	if id, err := strconv.ParseInt(c.OtherUID, 10, 64); err == nil {
-		if u, ok := r.users[id]; ok {
-			parts = append(parts, u.matchFields()...)
-		}
-	}
-	return strings.ToLower(strings.Join(parts, " "))
-}
-
-func (r *Reader) tableHasColumn(table, column string) bool {
-	rows, err := r.db.Query(`PRAGMA table_info("` + table + `")`)
-	if err != nil {
-		return false
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var cid, name, typ, notNull, dflt, pk any
-		if rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk) != nil {
-			return false
-		}
-		if sqlitex.Str(name) == column {
-			return true
-		}
-	}
-	return false
-}
-
-func (r *Reader) columns(table string) string {
-	if r.hasExt[table] {
-		return msgCols
-	}
-	return msgColsLegacy
-}
-
-func isProjectGroup(ext string) bool {
-	if ext == "" || !strings.Contains(ext, "project") {
-		return false
-	}
-	var m map[string]any
-	if json.Unmarshal([]byte(ext), &m) != nil {
-		return false
-	}
-	if sqlitex.Str(m["sceneGroupCode"]) == "project" || sqlitex.Str(m["groupTagConfig"]) == "project" {
-		return true
-	}
-	for _, t := range strings.Split(sqlitex.Str(m["tagCodes"]), ",") {
-		if strings.TrimSpace(t) == "project" {
-			return true
-		}
-	}
-	return false
 }
 
 func (r *Reader) GroupNick(cid string, uid int64) string {
@@ -512,13 +345,10 @@ func (r *Reader) HasSpoken(cid string) bool {
 		return v
 	}
 	found := false
-	if table := r.cidTable[cid]; table != "" {
-		var one any
-		err := r.db.QueryRow(`SELECT 1 FROM "`+table+`" WHERE cid = ? AND senderId = ? AND recallStatus = 0
-			AND NOT (`+systemMsgCond+`) LIMIT 1`,
-			cid, r.myUID).Scan(&one)
-		found = err == nil
-	}
+	var one int
+	err := r.db.QueryRow(`SELECT 1 FROM messages WHERE cid = ? AND sender_id = ? AND is_recalled = 0 AND is_system = 0 LIMIT 1`,
+		cid, r.myUID).Scan(&one)
+	found = err == nil
 	r.spoken[cid] = found
 	return found
 }
@@ -567,41 +397,32 @@ func (r *Reader) ResolveSenders(s string) []int64 {
 	return out
 }
 
-var systemMsgCond = `COALESCE(creatorType, 0) = 2 OR COALESCE(contentType, 0) IN (102, 104, 1202)`
-
 func (r *Reader) groupMembership() map[int64][]string {
-	r.memberOnce.Do(func() {
-		r.membership = map[int64][]string{}
-		for i := range r.convs {
-			c := &r.convs[i]
-			if c.Type != "group" {
+	if r.membership != nil {
+		return r.membership
+	}
+	r.membership = map[int64][]string{}
+	for i := range r.convs {
+		c := &r.convs[i]
+		if c.Type != "group" {
+			continue
+		}
+		seats := r.seats[c.CID]
+		if len(seats) == 0 {
+			continue
+		}
+		uids := make([]int64, 0, len(seats))
+		for uid := range seats {
+			uids = append(uids, uid)
+		}
+		sort.Slice(uids, func(i, j int) bool { return uids[i] < uids[j] })
+		for _, uid := range uids {
+			if uid == 0 || uid == r.myUID {
 				continue
 			}
-			seen := map[int64]bool{}
-			add := func(uid int64) {
-				if uid == 0 || uid == r.myUID || seen[uid] {
-					return
-				}
-				seen[uid] = true
-				r.membership[uid] = append(r.membership[uid], c.CID)
-			}
-			add(c.OwnerID)
-			for uid := range r.seats[c.CID] {
-				add(uid)
-			}
-			if t := r.cidTable[c.CID]; t != "" {
-				rows, err := r.db.Query(`SELECT senderId, COUNT(*) FROM "`+t+`" WHERE cid = ? AND recallStatus = 0 AND NOT (`+systemMsgCond+`) GROUP BY senderId`, c.CID)
-				if err == nil {
-					for rows.Next() {
-						var uid, n any
-						rows.Scan(&uid, &n)
-						add(sqlitex.Int(uid))
-					}
-					rows.Close()
-				}
-			}
+			r.membership[uid] = append(r.membership[uid], c.CID)
 		}
-	})
+	}
 	return r.membership
 }
 
@@ -614,31 +435,20 @@ type Stats struct {
 }
 
 func (r *Reader) Stats() Stats {
-	st := Stats{Users: len(r.users)}
-	for i := range r.convs {
-		if !r.convs[i].IsArchived {
-			st.Conversations++
-		}
+	st := Stats{}
+	if err := r.db.QueryRow(`SELECT count(*) FROM conversations WHERE is_archived = 0`).Scan(&st.Conversations); err != nil {
+		st.Conversations = 0
 	}
-	for _, t := range r.tables {
-		var n, mx any
-		r.db.QueryRow(`SELECT COUNT(*), MAX(createdAt) FROM "`+t+`" WHERE recallStatus = 0`).Scan(&n, &mx)
-		st.Messages += sqlitex.Int(n)
-		if v := sqlitex.Int(mx); v > st.LatestMessageTime {
-			st.LatestMessageTime = v
-		}
+	if err := r.db.QueryRow(`SELECT count(*) FROM users`).Scan(&st.Users); err != nil {
+		st.Users = 0
 	}
+	var lx any
+	if err := r.db.QueryRow(`SELECT count(*), MAX(created_at) FROM messages WHERE is_recalled = 0`).Scan(&st.Messages, &lx); err != nil {
+		st.Messages = 0
+	}
+	st.LatestMessageTime = sqlitex.Int(lx)
 	st.LatestMessageAt = formatMS(st.LatestMessageTime)
 	return st
-}
-
-func appendUnique(list []string, v string) []string {
-	for _, x := range list {
-		if x == v {
-			return list
-		}
-	}
-	return append(list, v)
 }
 
 func formatMS(ms int64) string {

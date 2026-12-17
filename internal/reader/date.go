@@ -1,6 +1,7 @@
 package reader
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -79,10 +80,10 @@ func parseRange(q Query) (int64, int64, bool, bool, error) {
 		return d.UnixMilli(), d.AddDate(0, 0, 1).UnixMilli(), true, true, nil
 	}
 	var from, to time.Time
-	var fromDay, toDay bool
+	var toDay bool
 	var err error
 	if q.From != "" {
-		if from, fromDay, err = parseTime(q.From); err != nil {
+		if from, _, err = parseTime(q.From); err != nil {
 			return 0, 0, false, false, err
 		}
 	}
@@ -92,8 +93,7 @@ func parseRange(q Query) (int64, int64, bool, bool, error) {
 		}
 	}
 	if q.From != "" && q.To != "" && to.Before(from) {
-		from, to = to, from
-		toDay = fromDay
+		return 0, 0, false, false, errors.New("--from 不能晚于 --to")
 	}
 	var fromMS int64
 	if q.From != "" {

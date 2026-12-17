@@ -10,6 +10,9 @@ ael.Component("reader") {
         ael.Use(ref.component("sqlitex")) {
             purpose = "以只读 immutable 模式打开快照。"
         }
+        ael.Use(ref.component("snapshot")) {
+            purpose = "读取快照 meta 并校验 schema_version。"
+        }
     ]
     forbids = [
         ael.Forbid(ref.component("vault")) {
@@ -26,17 +29,18 @@ ael.Invariant("half_open_time_window") {
     scope = [ref.component("reader")]
     title = "时间窗半开区间"
     statement = "时间过滤包含起点、排除终点，纯日期的 --to 取次日零点。"
-    description = "From 与 To 都以毫秒比较；只有日期的 To 在解析时推进到次日零点。"
+    description = "From 与 To 都以毫秒比较；只有日期的 To 在解析时推进到次日零点；--from 晚于 --to 时返回参数错误而不静默互换。"
 }
 
 ael.Operation(ref.component("reader"), "open") {
     title = "打开快照"
-    statement = "以 mode=ro&immutable=1 打开明文快照并加载用户、会话与消息表索引。"
+    statement = "以 mode=ro&immutable=1 打开规范化快照，校验 meta.schema_version 并加载会话、用户、群成员与消息表。"
     effects = { has = ["io"] }
     pre = ["调用方传入已发布的明文快照绝对路径。"]
     post = [
         "Reader 只持有只读连接，任何写语句被 SQLite 拒绝。"
-        "表结构与已知钉钉版本不符时返回错误，不修改快照。"
+        "旧格式快照缺少 meta.schema_version 时返回提示要求重新 sync，不修改快照。"
+        "表结构与已知 schema_version 不符时返回错误，不修改快照。"
     ]
     errors = {
         OpenError = "快照不存在或不是可读 SQLite 库时返回。"
@@ -66,9 +70,10 @@ ael.Operation(ref.component("reader"), "messages") {
     post = [
         "单会话按时间正序返回，跨会话按时间倒序返回。"
         "时间窗遵守半开区间，分页边界外的消息不进入结果。"
+        "--around 锚点在存在且可见（受 include-recalled 控制）时始终保留在结果窗口内，--no-bots 等过滤仅作用于前后邻近消息。"
     ]
     errors = {
-        InvalidQuery = "around 缺少 cid 或参数互斥时返回。"
+        InvalidQuery = "around 缺少 cid、参数互斥或 --from 晚于 --to 时返回。"
         QueryError = "SQLite 查询失败时返回。"
     }
     preserves = [ref.invariant("half_open_time_window")]
@@ -76,7 +81,7 @@ ael.Operation(ref.component("reader"), "messages") {
 
 ael.Operation(ref.component("reader"), "search") {
     title = "全库搜索"
-    statement = "按 AND 匹配多个词与引号短语，检索正文、卡片、引用、转发、名片与附件描述。"
+    statement = "直接查询规范化 messages.search_text，按 AND 匹配多个词与引号短语，检索正文、卡片、引用、转发、名片与附件描述。"
     pre = ["至少有一个非空搜索词。"]
     post = [
         "多个参数按 AND 过滤，引号包裹的参数作为精确短语。"

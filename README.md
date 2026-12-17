@@ -5,12 +5,12 @@
 ## 功能
 
 - 自动发现本机钉钉账号目录（`*_v3` / `*_v2`），从客户端日志识别真实数字 UID。
-- 原生解密：AES-128-ECB 按块解密 `dingtalk.db`，回放并校验 `dingtalk.db-wal`（页大小须与主库一致），生成不可变明文快照；绝不写入钉钉源目录。
+- 原生解密与规范化投影：AES-128-ECB 按块解密 `dingtalk.db`，回放并校验 `dingtalk.db-wal`（页大小须与主库一致），一次性解析 `tbmsg_*` 与元表并写入不可变只读快照（7 张公开表 + 基础索引）；绝不写入钉钉源目录。
 - 读取单聊、群聊、项目群的历史消息：文本、富文本、引用（自动解析并递归展开被引用的原文，富文本引用回查完整原文）、卡片与互动卡片、合并转发、媒体、名片、日程、附件、图片缓存状态、回应表情、@ 提及。
 - 纯 TOON 输出面：所有命令成功与失败都向 stdout 输出 TOON；只有版本号与 `--help` 为纯文本。`stderr` 仅保留 `--verbose` 调试日志。
 - 无参首页：裸跑 `dingtalk-reader`（可附带 `--data` 等全局参数）输出 `bin`、中文 `description`、快照概览、未读会话速览（最多 8 条；0 未读时明确输出 `0 个未读会话` 与最近活跃 5 条 `recent[]`）和 `help[]`；无快照时优雅降级为 `snapshot: none`，仍退出 0。
 - 极简默认 Schema：列表默认只输出 4–6 个标量列，通过 `--fields` 追加元数据或 `all`；非法字段退出码 2 并列出全部合法字段。动态字段用 `toon.Object` 有序输出。
-- 正文按 Unicode rune 截断：列表默认 300 字，单条与上下文默认 1000 字，截断附 `... (已截断，共 N 字)`；`--full` 输出完整原文与完整结构化元数据（保留原始空白与 @ 提及原文，不按 at_ids 改写），非 full 视图按原文 rune 计数，仅实际截断时才在 `help[]` 给出保留原查询条件的重跑命令。
+- 正文按 Unicode rune 截断：列表默认 300 字，单条与上下文默认 1000 字，截断附 `... (已截断，共 N 字)`；`search` 未传 `--full` 时围绕首个命中位置居中截取 `--snippet-chars` 窗口（默认 300，合法范围 1–2000，前后按需补 `...`，保留总字数提示），保证关键词可见；`--full` 输出完整原文与完整结构化元数据（保留原始空白与 @ 提及原文，不按 at_ids 改写），非 full 视图按原文 rune 计数，仅实际截断时才在 `help[]` 给出保留原查询条件的重跑命令。
 - 预计算计数与过期信号：列表与查询顶部输出全量 `count`（受 `--limit`/`--offset` 截断时为 `"50 of 312 total"`）；`status` 与首页带未读会话数/未读消息数聚合；源库变化时 stdout 顶层输出 `stale: true` 并附刷新提示。
 - 明确空态：0 命中输出带生效过滤条件的中文说明（如 `0 条匹配消息 (cid=g1, from=2026-12-17)`）与上下文 `help[]`。
 - 大声拒绝未知参数：在触碰 vault/SQLite 前校验全部参数；未知 flag 退出码 2，stdout 输出 TOON 错误并在 `help[]` 内联列出该子命令合法参数与全局参数。
@@ -54,6 +54,10 @@ go build -o dingtalk-reader ./cmd/dingtalk-reader
 默认 `~/.local/share/dingtalk-reader-cli`（遵循 `XDG_DATA_HOME`）。可用 `--data` 或 `DINGTALK_READER_DATA` 覆盖。
 
 明文快照位于 `<data>/decrypted/dingtalk_<时间戳>.db`，`<data>/decrypted/current` 指向当前快照。旧快照会在同步后自动清理。
+
+快照是自描述、不可变的规范化只读数据库（数据目录 0700，文件 0600）：`meta`、`conversations`、`users`、`group_members`、`messages`、`message_mentions`、`message_links` 7 张公开表，以及 `idx_msg_conv_time`、`idx_msg_time`、`idx_msg_quote`、`idx_gm_uid` 基础索引。`meta` 原子写入 `schema_version`、`uid`、`source_fingerprint`、`source_dir`、`synced_at_ms`、`latest_message_ms`；`current` 原子 rename 生效后快照与元数据严格一致。`sync_state.json` 仅作兼容状态缓存，读取层以快照 `meta` 为准。旧格式快照若缺少 `meta.schema_version`，读取命令会明确提示重新运行 `sync`。
+
+同一数据目录的同步使用独立的 `writer.lock.sqlite` 跨进程写租约：以 `PRAGMA busy_timeout=0` + `BEGIN IMMEDIATE` 获取，短时退避重试默认最多等待 3 秒，超时返回 `SYNC_BUSY`（退出码 1）；进程崩溃时锁由操作系统/SQLite 立即释放，不再有超时删锁逻辑。
 
 ## 用法
 
@@ -101,7 +105,7 @@ dingtalk-reader --data /path/to/data
 - **结构化错误**：错误输出到 stdout，字段为 `error`、`code`、`help[]`。错误码全英文：`VALIDATION_ERROR`、`NO_SNAPSHOT`、`UID_MISMATCH`、`NOT_FOUND`、`SYNC_BUSY`、`DECRYPT_ERROR`、`RUNTIME_ERROR`；说明与 `help[]` 为简明中文。
 - **退出码**：`0` 成功；`1` 运行错误；`2` 参数错误；`3` 尚无快照。`NO_SNAPSHOT` 返回退出码 3 并在 `help[]` 给出 `dingtalk-reader sync`。
 - **stderr**：默认不输出任何内容；仅 `--verbose` 时输出调试日志到 stderr，且日志与错误不泄露 UID、盐值、联系人姓名、会话名、消息正文或源目录路径。
-- **截断**：按 Unicode rune 计数。列表视图（`messages`、`search`、`unread`、`conversations --awaiting-reply`）默认 300 字；单条/上下文视图（`message`、`messages --around`）默认 1000 字。超长时追加 `... (已截断，共 N 字)`，且仅实际截断时在 `help[]` 给出保留原查询条件的 `--full` 重跑命令；`--full` 输出完整原文与完整结构化元数据，保留原始空白与 @ 提及原文，不按 at_ids 改写。
+- **截断**：按 Unicode rune 计数。列表视图（`messages`、`search`、`unread`、`conversations --awaiting-reply`）默认 300 字；单条/上下文视图（`message`、`messages --around`）默认 1000 字。`search` 未传 `--full` 时按 `--snippet-chars`（默认 300，范围 1–2000）围绕首个命中位置居中截取窗口，前后按需补 `...`，并保留总字数提示，保证关键词在截断结果中可见。其余列表超长时追加 `... (已截断，共 N 字)`，且仅实际截断时在 `help[]` 给出保留原查询条件的 `--full` 重跑命令；`--full` 输出完整原文与完整结构化元数据，保留原始空白与 @ 提及原文，不按 at_ids 改写。
 - **计数**：列表顶部 `count` 输出全量匹配总数；受 `--limit`/`--offset` 截断时为 `"打印数 of 总数 total"`（如 `"50 of 312 total"`）。`Contacts` 与 `Members` 返回截断前真实匹配总数。
 - **空态**：0 命中输出带生效过滤条件的中文说明（如 `messages: "0 条匹配消息 (cid=g1, from=2026-12-17)"`、`conversations: "0 个匹配会话 (..."`、`contacts: "0 个匹配联系人 (...)"`、`members: "0 个匹配成员 (...)"`）并附上下文 `help[]`。
 - **上下文 `help[]`**：默认命令模板使用 `<cid>`、`<mid>`、`"<关键词>"` 占位，并透传显式 `--data`/`--dingtalk-dir`/`--uid`；完整视图与分页提示保留原查询的具体条件（cid、mid、搜索词、字段选择等）与 `--offset N`。自包含输出（新鲜 `status`、未截断且新鲜的 `message --full`、`version`）省略 `help[]`。
@@ -113,7 +117,7 @@ dingtalk-reader --data /path/to/data
 dingtalk-reader sync [--force]
 ```
 
-把钉钉账号目录中的加密 `dingtalk.db` 与 WAL 解密为不可变明文快照。账号目录与 UID 未显式指定时自动发现；源库大小和修改时间未变化时跳过解密。`--force` 强制重建快照，仅在怀疑快照异常时使用。
+把钉钉账号目录中的加密 `dingtalk.db` 与 WAL 解密、校验并投影为不可变规范化明文快照。账号目录与 UID 未显式指定时自动发现；源库大小、修改时间与快照 `meta.source_fingerprint` 未变化时跳过解密。`--force` 强制重建快照，仅在怀疑快照异常时使用。并发同步等待写租约最多 3 秒，超时返回 `SYNC_BUSY`。
 
 默认输出字段：`status`（`synced` 或 `unchanged`）、`skipped`、`duration_ms`、`wal_frames`、`latest_message_at`、`conversations`、`users`，并附 `help[]`。无变化时幂等输出 `status: unchanged`、`skipped: true` 并退出 0。
 
@@ -222,7 +226,7 @@ dingtalk-reader messages [<cid>] [参数]
 | `--mentions-all` | 只看 @所有人 的消息 |
 | `--around MID` | 以指定消息为中心取前后上下文，必须同时给出 `<cid>`；默认 1000 字截断 |
 | `--context N` | `--around` 的前后条数，默认 5；`0` 表示只取该条 |
-| `--no-bots` | 排除机器人会话与机器人发送的消息 |
+| `--no-bots` | 排除机器人会话与机器人发送的消息；用于 `--around` 时只过滤前后邻近消息，锚点始终保留 |
 | `--include-recalled` | 包含已撤回消息（默认过滤）；用 `--around` 时同样生效 |
 | `--group-by-conv` | 按会话分组：单聊 > 有 @我 的群 > 我参与发言的群 > 项目群 > 普通群，同级按组内最新消息时间倒序 |
 | `--limit N` / `--offset N` | 默认 50 / 0；`--limit 0` 表示不限制 |
@@ -230,7 +234,7 @@ dingtalk-reader messages [<cid>] [参数]
 | `--full` | 不截断正文 |
 | `--sync` | 先同步再读 |
 
-`--date` 与 `--from` / `--to` 互斥。`--around` 与 `--date` / `--from` / `--to` / `--sender` / `--mentions-me` / `--mentions-all` / `--group-by-conv` 互斥，且不应用 `--limit` / `--offset`。`--group-by-conv` 分组输出 `groups[]`（含 `cid, kind, title, count, messages[]`）。
+`--date` 与 `--from` / `--to` 互斥；`--from` 晚于 `--to` 时返回 `VALIDATION_ERROR`（退出码 2），不再静默互换。`--around` 与 `--date` / `--from` / `--to` / `--sender` / `--mentions-me` / `--mentions-all` / `--group-by-conv` 互斥，且不应用 `--limit` / `--offset`；显式锚点只要存在且可见（受 `--include-recalled` 控制）就始终保留，`--no-bots` 等过滤仅作用于前后邻近消息。`--group-by-conv` 分组输出 `groups[]`（含 `cid, kind, title, count, messages[]`）。
 
 ### search
 
@@ -238,7 +242,7 @@ dingtalk-reader messages [<cid>] [参数]
 dingtalk-reader search <词...> [参数]
 ```
 
-搜索消息正文、卡片、引用原文、合并转发摘要、名片与附件描述。多个参数按 AND 匹配；用引号包住的一个参数表示精确短语。结果按时间倒序，默认列与跨会话 `messages` 相同（`mid, cid, conv, at, sender, text`），`--fields` 可选字段与 `messages` 相同。正文默认 300 字截断，`--full` 关闭。
+搜索消息正文、卡片、引用原文、合并转发摘要、名片与附件描述。多个参数按 AND 匹配；用引号包住的一个参数表示精确短语。结果按时间倒序，默认列与跨会话 `messages` 相同（`mid, cid, conv, at, sender, text`），`--fields` 可选字段与 `messages` 相同。未传 `--full` 时正文围绕首个命中位置居中截取 `--snippet-chars` 窗口（默认 300），`--full` 关闭截断。
 
 | 参数 | 说明 |
 |---|---|
@@ -251,6 +255,7 @@ dingtalk-reader search <词...> [参数]
 | `--include-recalled` | 包含已撤回消息（默认过滤） |
 | `--limit N` / `--offset N` | 默认 50 / 0；`--limit 0` 表示不限制 |
 | `--fields LIST` | 追加字段：`sender_id, content_type, created_at, quote, card, attachments, images, reactions, at_ids, flags, all` |
+| `--snippet-chars N` | 未传 `--full` 时的居中片段长度，默认 300，合法范围 1–2000 |
 | `--full` | 不截断正文 |
 | `--sync` | 先同步再读 |
 
@@ -288,7 +293,7 @@ dingtalk-reader messages --help
 
 ### 时间参数
 
-时间参数 T 支持 `YYYY-MM-DD`（整日）、`today`、`yesterday`、`-N`（N 天前）、`YYYY-MM-DD HH:MM`、`RFC3339` 与 `-2h` / `-30m`（相对现在的小时/分钟）；区间含起点、不含终点，纯日期的 `--to` 表示该日结束。
+时间参数 T 支持 `YYYY-MM-DD`（整日）、`today`、`yesterday`、`-N`（N 天前）、`YYYY-MM-DD HH:MM`、`RFC3339` 与 `-2h` / `-30m`（相对现在的小时/分钟）；区间含起点、不含终点，纯日期的 `--to` 表示该日结束；`--from` 晚于 `--to` 返回 `VALIDATION_ERROR` 与退出码 2。
 
 ### 常用示例
 
@@ -347,7 +352,7 @@ dingtalk-reader message g123 12345 --full
 
 快照会记录同步时的账号 UID；显式指定 `--uid`（或 `DINGTALK_UID`）且与快照不一致时，读取命令以退出码 1 结束，输出 `UID_MISMATCH` 并提示先重新 `sync`。
 
-`sync` 会比较 `dingtalk.db` 与 `dingtalk.db-wal` 的大小和修改时间；未变化时直接短路，输出 `status: unchanged`、`skipped: true` 并退出 0。
+`sync` 会比较 `dingtalk.db` 与 `dingtalk.db-wal` 的大小、修改时间及快照 `meta.source_fingerprint`；未变化时直接短路，输出 `status: unchanged`、`skipped: true` 并退出 0。
 
 ## 全局参数
 
@@ -386,7 +391,7 @@ go test ./...
 ael check --strict
 ```
 
-端到端测试会在临时目录构造加密 V3（`user_config` 盐 + 数据库 + WAL）与 V2 夹具，运行编译产物走通首页（有/无快照、0 未读、过期）、`sync`、`status`、`conversations`、`unread`、`contacts`、`members`、`messages`、`search`、`message`、`version`、`--help`、`--fields`、截断与 `--full`、未知 flag 与错误输出、`-v`/`--format` 定向迁移提示、隐私脱敏，并用 `toon.DecodeString` 做严格结构断言。
+端到端测试会在临时目录构造加密 V3（`user_config` 盐 + 数据库 + WAL）与 V2 夹具，运行编译产物走通首页（有/无快照、0 未读、过期）、`sync`、`status`、`conversations`、`unread`、`contacts`、`members`、`messages`、`search`、`message`、`version`、`--help`、`--fields`、截断与 `--full`、未知 flag 与错误输出、`-v`/`--format` 定向迁移提示、隐私脱敏，并覆盖规范化快照 7 张表与索引、并发 Writer Lease（等待超时 `SYNC_BUSY` 与释放恢复）、时间倒置拒绝、`--around --no-bots` 锚点保留、`search` 居中截断命中词与 `--snippet-chars`、旧格式快照提示，以及用 `toon.DecodeString` 做严格结构断言。
 
 ## 许可
 

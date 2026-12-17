@@ -1,6 +1,7 @@
 package vault
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/CNife/dingtalk-reader-cli/internal/snapshot"
 	"github.com/CNife/dingtalk-reader-cli/internal/sqlitex"
 )
 
@@ -117,7 +119,7 @@ func (v *Vault) checkDataDir() error {
 		v.statePath() + ".tmp",
 		v.pointerPath(),
 		v.pointerPath() + ".tmp",
-		filepath.Join(v.dataDir, "sync.lock"),
+		v.lockPath(),
 	}
 	for _, target := range targets {
 		for _, src := range sources {
@@ -215,11 +217,31 @@ func (v *Vault) SnapshotUID() string {
 }
 
 func (v *Vault) SyncedAt() int64 {
+	if path, _, err := v.Current(); err == nil {
+		if meta, err := snapshot.ReadMeta(path); err == nil && snapshot.ValidateMeta(meta) == nil {
+			if ms, err := strconv.ParseInt(meta[snapshot.MetaSyncedAtMS], 10, 64); err == nil && ms > 0 {
+				return ms
+			}
+		}
+	}
 	return v.state.SyncedAt
 }
 
 func (v *Vault) SourceChanged() bool {
-	if v.state.Fingerprint == "" {
+	fingerprintValue := v.state.Fingerprint
+	sourceDir := v.state.SourceDir
+	if p, err := v.readPointer(); err == nil {
+		path := filepath.Join(v.dataDir, "decrypted", p.Snapshot)
+		if meta, err := snapshot.ReadMeta(path); err == nil && snapshot.ValidateMeta(meta) == nil {
+			if fp := meta[snapshot.MetaSourceFingerprint]; fp != "" {
+				fingerprintValue = fp
+			}
+			if sd := meta[snapshot.MetaSourceDir]; sd != "" {
+				sourceDir = sd
+			}
+		}
+	}
+	if fingerprintValue == "" {
 		return false
 	}
 	p, err := v.readPointer()
@@ -228,8 +250,8 @@ func (v *Vault) SourceChanged() bool {
 	}
 	var dirs []string
 	switch {
-	case v.state.SourceDir != "":
-		dirs = append(dirs, v.state.SourceDir)
+	case sourceDir != "":
+		dirs = append(dirs, sourceDir)
 	case v.dingtalkDir != "":
 		dirs = append(dirs, v.dingtalkDir)
 	default:
@@ -247,7 +269,7 @@ func (v *Vault) SourceChanged() bool {
 			continue
 		}
 		observed = true
-		if fp == v.state.Fingerprint {
+		if fp == fingerprintValue {
 			return false
 		}
 	}
@@ -272,6 +294,10 @@ func (v *Vault) statePath() string {
 
 func (v *Vault) pointerPath() string {
 	return filepath.Join(v.dataDir, "decrypted", "current")
+}
+
+func (v *Vault) lockPath() string {
+	return filepath.Join(v.dataDir, "writer.lock.sqlite")
 }
 
 func (v *Vault) loadState() state {
@@ -325,6 +351,8 @@ func (v *Vault) cleanup() {
 		cur = p.Snapshot
 	}
 	files, _ := filepath.Glob(filepath.Join(v.dataDir, "decrypted", "dingtalk_*.db*"))
+	raws, _ := filepath.Glob(filepath.Join(v.dataDir, "decrypted", "raw_*.db*"))
+	files = append(files, raws...)
 	for _, f := range files {
 		if strings.HasPrefix(filepath.Base(f), cur) {
 			continue
@@ -337,21 +365,7 @@ func (v *Vault) cleanup() {
 }
 
 func (v *Vault) lock() (func(), error) {
-	p := filepath.Join(v.dataDir, "sync.lock")
-	for i := 0; i < 2; i++ {
-		f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err == nil {
-			fmt.Fprintf(f, "%d", os.Getpid())
-			f.Close()
-			return func() { os.Remove(p) }, nil
-		}
-		if st, serr := os.Stat(p); serr == nil && time.Since(st.ModTime()) > 10*time.Minute {
-			os.Remove(p)
-			continue
-		}
-		return nil, ErrBusy
-	}
-	return nil, ErrBusy
+	return acquireWriterLease(context.Background(), v.lockPath(), writerLeaseWait, writerLeaseRetry)
 }
 
 func fingerprint(accountDir, uid string) string {
@@ -393,22 +407,37 @@ func (v *Vault) Sync(force bool) (*SyncResult, error) {
 	}
 	v.uid = uid
 	curPath, curUID, curErr := v.Current()
-	if !force && curErr == nil && v.state.Fingerprint == fp && curUID == uid && filepath.Base(curPath) == v.state.Snapshot {
-		v.uid = uid
-		v.state.SourceDir = filepath.Clean(dir)
-		v.state.SyncedAt = time.Now().UnixMilli()
-		if err := v.saveState(); err != nil {
-			return nil, err
+	if !force && curErr == nil && curUID == uid {
+		if meta, merr := snapshot.ReadMeta(curPath); merr == nil && snapshot.ValidateMeta(meta) == nil &&
+			meta[snapshot.MetaSourceFingerprint] == fp && meta[snapshot.MetaUID] == uid {
+			if v.state.Fingerprint != fp || v.state.Snapshot != filepath.Base(curPath) {
+				if stats, serr := inspectSnapshot(curPath); serr == nil {
+					v.state.Fingerprint = fp
+					v.state.Snapshot = filepath.Base(curPath)
+					v.state.LatestMS = stats.latestMS
+					v.state.Conversations = stats.conversations
+					v.state.Users = stats.users
+				}
+			}
+			if latest, err := strconv.ParseInt(meta[snapshot.MetaLatestMessageMS], 10, 64); err == nil {
+				v.state.LatestMS = latest
+			}
+			v.uid = uid
+			v.state.SourceDir = filepath.Clean(dir)
+			v.state.SyncedAt = time.Now().UnixMilli()
+			if err := v.saveState(); err != nil {
+				return nil, err
+			}
+			slog.Debug("钉钉数据未变化，跳过解密", "duration_ms", time.Since(start).Milliseconds())
+			return &SyncResult{
+				Skipped:           true,
+				DurationMS:        time.Since(start).Milliseconds(),
+				LatestMessageTime: v.state.LatestMS,
+				LatestMessageAt:   formatMS(v.state.LatestMS),
+				Conversations:     v.state.Conversations,
+				Users:             v.state.Users,
+			}, nil
 		}
-		slog.Debug("钉钉数据未变化，跳过解密", "duration_ms", time.Since(start).Milliseconds())
-		return &SyncResult{
-			Skipped:           true,
-			DurationMS:        time.Since(start).Milliseconds(),
-			LatestMessageTime: v.state.LatestMS,
-			LatestMessageAt:   formatMS(v.state.LatestMS),
-			Conversations:     v.state.Conversations,
-			Users:             v.state.Users,
-		}, nil
 	}
 	res, err := buildSnapshot(dir, uid, filepath.Join(v.dataDir, "decrypted"))
 	if err != nil {
@@ -431,7 +460,7 @@ func (v *Vault) Sync(force bool) (*SyncResult, error) {
 		LatestMS:      stats.latestMS,
 		Conversations: stats.conversations,
 		Users:         stats.users,
-		SyncedAt:      time.Now().UnixMilli(),
+		SyncedAt:      res.syncedAt,
 	}
 	if err := v.saveState(); err != nil {
 		return nil, err
@@ -455,36 +484,27 @@ type snapshotStats struct {
 }
 
 func inspectSnapshot(path string) (*snapshotStats, error) {
+	meta, err := snapshot.ReadMeta(path)
+	if err != nil {
+		return nil, snapshot.ErrLegacySnapshot
+	}
+	if err := snapshot.ValidateMeta(meta); err != nil {
+		return nil, err
+	}
 	db, err := sqlitex.Open(path, "mode=ro&immutable=1")
 	if err != nil {
 		return nil, fmt.Errorf("无法读取解密后的快照")
 	}
 	defer db.Close()
 	st := &snapshotStats{}
-	if err := db.QueryRow(`SELECT count(*) FROM tbconversation WHERE status = 1`).Scan(&st.conversations); err != nil {
-		if err := db.QueryRow(`SELECT count(*) FROM tbconversation`).Scan(&st.conversations); err != nil {
-			return nil, fmt.Errorf("无法读取会话表")
-		}
+	if err := db.QueryRow(`SELECT count(*) FROM conversations WHERE is_archived = 0`).Scan(&st.conversations); err != nil {
+		return nil, fmt.Errorf("无法读取会话表")
 	}
-	db.QueryRow(`SELECT count(*) FROM tbuser_profile_v2`).Scan(&st.users)
-	rows, err := db.Query(`SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'tbmsg\_%' ESCAPE '\'`)
-	if err != nil {
-		return nil, fmt.Errorf("无法读取消息表")
+	if err := db.QueryRow(`SELECT count(*) FROM users`).Scan(&st.users); err != nil {
+		return nil, fmt.Errorf("无法读取用户表")
 	}
-	var tables []string
-	for rows.Next() {
-		var n string
-		if rows.Scan(&n) == nil && len(n) == len("tbmsg_000") {
-			tables = append(tables, n)
-		}
-	}
-	rows.Close()
-	for _, t := range tables {
-		var mx any
-		db.QueryRow(`SELECT MAX(createdAt) FROM "` + t + `"`).Scan(&mx)
-		if v := sqlitex.Int(mx); v > st.latestMS {
-			st.latestMS = v
-		}
+	if latest, err := strconv.ParseInt(meta[snapshot.MetaLatestMessageMS], 10, 64); err == nil {
+		st.latestMS = latest
 	}
 	return st, nil
 }

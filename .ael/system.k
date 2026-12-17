@@ -30,13 +30,14 @@ ael.Interface("cli_api") {
 
 ael.Interface("snapshot_format") {
     mechanism = "format"
-    compatibility = "每次同步生成新快照文件，current 指针只引用已完整发布的那一个"
+    compatibility = "schema_version=1；每次同步生成全新规范化快照，current 指针只引用已完整发布且 meta 自描述的那一个；旧格式快照要求重新 sync"
     title = "明文快照格式"
-    statement = "数据目录中的 dingtalk_<时间戳>.db 快照与 current 指针构成读取层使用的明文格式。"
+    statement = "数据目录中的 dingtalk_<时间戳>.db 快照与 current 指针构成读取层使用的单一规范化明文格式：7 张公开表（meta、conversations、users、group_members、messages、message_mentions、message_links）与 4 个基础索引；meta 记录 schema_version、uid、source_fingerprint、source_dir、synced_at_ms、latest_message_ms。"
     preserves = [
         ref.invariant("atomic_publish")
         ref.invariant("wal_page_size_bound")
         ref.invariant("wal_checksum_verified")
+        ref.invariant("snapshot_metadata")
     ]
 }
 
@@ -52,8 +53,3 @@ ael.Decision("readonly_scope") {
     }
 }
 
-ael.Assumption("stale_sync_lock") {
-    title = "十分钟锁可回收"
-    statement = "超过十分钟未释放的 sync.lock 来自崩溃残留，可以安全删除后重新同步。"
-    if_broken = "活跃同步的锁被另一个进程删除，两个进程同时写同一数据目录并互相覆盖快照。"
-}
