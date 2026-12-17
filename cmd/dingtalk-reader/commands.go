@@ -307,8 +307,13 @@ type messageFilter struct {
 	mentionsMe, mentionsAll, noBots, groupByConv bool
 	includeRecalled                              bool
 	fields                                       string
+	contentTypes                                 string
 	around                                       int64
 	context                                      int
+	beforeCount                                  int
+	afterCount                                   int
+	asymmetric                                   bool
+	quoteChain                                   bool
 }
 
 func (a *app) messagesCommand(f messageFilter, limit, offset int, full bool) string {
@@ -317,7 +322,12 @@ func (a *app) messagesCommand(f messageFilter, limit, offset int, full bool) str
 		parts = append(parts, shellQuote(f.cid))
 	}
 	if f.around != 0 {
-		parts = append(parts, "--around", strconv.FormatInt(f.around, 10), "--context", strconv.Itoa(f.context))
+		parts = append(parts, "--around", strconv.FormatInt(f.around, 10))
+		if f.asymmetric {
+			parts = append(parts, "--before-count", strconv.Itoa(f.beforeCount), "--after-count", strconv.Itoa(f.afterCount))
+		} else {
+			parts = append(parts, "--context", strconv.Itoa(f.context))
+		}
 	}
 	if f.date != "" {
 		parts = append(parts, "--date", shellQuote(f.date))
@@ -346,11 +356,17 @@ func (a *app) messagesCommand(f messageFilter, limit, offset int, full bool) str
 	if f.includeRecalled {
 		parts = append(parts, "--include-recalled")
 	}
+	if f.contentTypes != "" {
+		parts = append(parts, "--content-type", shellQuote(f.contentTypes))
+	}
 	if f.fields != "" {
 		parts = append(parts, "--fields", shellQuote(f.fields))
 	}
 	if full {
 		parts = append(parts, "--full")
+	}
+	if f.quoteChain {
+		parts = append(parts, "--quote-chain")
 	}
 	if f.around == 0 {
 		parts = append(parts, "--limit", strconv.Itoa(limit), "--offset", strconv.Itoa(offset))
@@ -364,6 +380,9 @@ type searchFilter struct {
 	terms                               []string
 	fields                              string
 	snippetChars                        int
+	contentTypes                        string
+	searchContext                       int
+	fallback                            string
 }
 
 func (a *app) searchCommand(f searchFilter, limit, offset int, full bool) string {
@@ -380,6 +399,9 @@ func (a *app) searchCommand(f searchFilter, limit, offset int, full bool) string
 	}
 	if f.typ != "" {
 		parts = append(parts, "--type", shellQuote(f.typ))
+	}
+	if f.contentTypes != "" {
+		parts = append(parts, "--content-type", shellQuote(f.contentTypes))
 	}
 	if f.noBots {
 		parts = append(parts, "--no-bots")
@@ -407,6 +429,12 @@ func (a *app) searchCommand(f searchFilter, limit, offset int, full bool) string
 	}
 	if f.snippetChars > 0 && f.snippetChars != listTextLimit {
 		parts = append(parts, "--snippet-chars", strconv.Itoa(f.snippetChars))
+	}
+	if f.searchContext > 0 {
+		parts = append(parts, "--context", strconv.Itoa(f.searchContext))
+	}
+	if f.fallback != "" {
+		parts = append(parts, "--fallback", shellQuote(f.fallback))
 	}
 	parts = append(parts, "--limit", strconv.Itoa(limit), "--offset", strconv.Itoa(offset))
 	return a.cmd(strings.Join(parts, " "))
@@ -1182,7 +1210,7 @@ func messageRowWithText(m reader.Message, cols []string, limit int, full bool, t
 	return toon.Object{Fields: fields}, truncated
 }
 
-func messageEmptyMessage(cid, date, from, to, sender string, mentionsMe, mentionsAll, noBots, includeRecalled, groupBy bool) string {
+func messageEmptyMessage(cid, date, from, to, sender string, mentionsMe, mentionsAll, noBots, includeRecalled, groupBy bool, contentTypes []string) string {
 	var filters []string
 	if cid != "" {
 		filters = append(filters, "cid="+cid)
@@ -1211,6 +1239,9 @@ func messageEmptyMessage(cid, date, from, to, sender string, mentionsMe, mention
 	if includeRecalled {
 		filters = append(filters, "include-recalled")
 	}
+	if len(contentTypes) > 0 {
+		filters = append(filters, "content-type="+strings.Join(contentTypes, ","))
+	}
 	if groupBy {
 		filters = append(filters, "group-by-conv")
 	}
@@ -1221,7 +1252,7 @@ func messageEmptyMessage(cid, date, from, to, sender string, mentionsMe, mention
 	return msg
 }
 
-func searchEmptyMessage(terms []string, cid, typ, from, to, sender string, mentionsMe, noBots, includeRecalled bool) string {
+func searchEmptyMessage(terms []string, cid, typ, from, to, sender string, mentionsMe, noBots, includeRecalled bool, contentTypes []string, fallback string) string {
 	var filters []string
 	if len(terms) > 0 {
 		filters = append(filters, "q="+strings.Join(terms, " "))
@@ -1249,6 +1280,12 @@ func searchEmptyMessage(terms []string, cid, typ, from, to, sender string, menti
 	}
 	if includeRecalled {
 		filters = append(filters, "include-recalled")
+	}
+	if len(contentTypes) > 0 {
+		filters = append(filters, "content-type="+strings.Join(contentTypes, ","))
+	}
+	if fallback != "" {
+		filters = append(filters, "fallback="+fallback)
 	}
 	msg := "0 条匹配消息"
 	if len(filters) > 0 {
@@ -1332,22 +1369,66 @@ func searchTerms(positionals []string) []string {
 	return terms
 }
 
+const aroundCountMax = 50
+
+func parseContentTypes(raw string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	valid := map[string]bool{}
+	for _, k := range reader.ValidContentKinds {
+		valid[k] = true
+	}
+	seen := map[string]bool{}
+	out := []string{}
+	for _, tok := range strings.Split(raw, ",") {
+		tok = strings.TrimSpace(tok)
+		if tok == "" || !valid[tok] {
+			return nil, fmt.Errorf("--content-type 包含不支持的取值 %q；合法值: %s", tok, strings.Join(reader.ValidContentKinds, ", "))
+		}
+		if !seen[tok] {
+			seen[tok] = true
+			out = append(out, tok)
+		}
+	}
+	return out, nil
+}
+
+func quoteChainRows(chain []reader.Message, full bool) ([]toon.Object, bool) {
+	cols := []string{"mid", "cid", "conv", "at", "sender", "text", "flags"}
+	rows := make([]toon.Object, 0, len(chain))
+	truncated := false
+	for _, m := range chain {
+		row, trunc := messageRow(m, cols, detailTextLimit, full)
+		if trunc {
+			truncated = true
+		}
+		rows = append(rows, row)
+	}
+	return rows, truncated
+}
+
 func commandMessages(args []string) int {
 	a := currentApp
-	var date, from, to, sender, fieldsRaw string
-	var mentionsMe, mentionsAll, noBots, groupByConv, includeRecalled, full, refresh bool
+	var date, from, to, sender, fieldsRaw, contentTypeRaw string
+	var mentionsMe, mentionsAll, noBots, groupByConv, includeRecalled, full, refresh, quoteChain bool
 	around := int64(0)
 	context := 5
+	beforeCount, afterCount := 0, 0
 	limit, offset := 50, 0
 	fs, positionals, code, done := parseCommand("messages", messagesUsage, args, func(fs *pflag.FlagSet) {
 		fs.StringVar(&date, "date", "", "")
 		fs.StringVar(&from, "from", "", "")
 		fs.StringVar(&to, "to", "", "")
 		fs.StringVar(&sender, "sender", "", "")
+		fs.StringVar(&contentTypeRaw, "content-type", "", "")
 		fs.BoolVar(&mentionsMe, "mentions-me", false, "")
 		fs.BoolVar(&mentionsAll, "mentions-all", false, "")
 		fs.Int64Var(&around, "around", 0, "")
 		fs.IntVar(&context, "context", 5, "")
+		fs.IntVar(&beforeCount, "before-count", 0, "")
+		fs.IntVar(&afterCount, "after-count", 0, "")
+		fs.BoolVar(&quoteChain, "quote-chain", false, "")
 		fs.BoolVar(&noBots, "no-bots", false, "")
 		fs.BoolVar(&groupByConv, "group-by-conv", false, "")
 		fs.BoolVar(&includeRecalled, "include-recalled", false, "")
@@ -1376,14 +1457,29 @@ func commandMessages(args []string) int {
 	if limit < 0 || offset < 0 {
 		return emitError(codeValidation, "--limit 和 --offset 不能为负数", subErrorHelp("messages", fs))
 	}
-	if context < 0 {
-		return emitError(codeValidation, "--context 不能为负数", subErrorHelp("messages", fs))
+	if context < 0 || context > aroundCountMax {
+		return emitError(codeValidation, fmt.Sprintf("--context 必须在 0 到 %d 之间", aroundCountMax), subErrorHelp("messages", fs))
+	}
+	if fs.Changed("before-count") && (beforeCount < 0 || beforeCount > aroundCountMax) {
+		return emitError(codeValidation, fmt.Sprintf("--before-count 必须在 0 到 %d 之间", aroundCountMax), subErrorHelp("messages", fs))
+	}
+	if fs.Changed("after-count") && (afterCount < 0 || afterCount > aroundCountMax) {
+		return emitError(codeValidation, fmt.Sprintf("--after-count 必须在 0 到 %d 之间", aroundCountMax), subErrorHelp("messages", fs))
 	}
 	if fs.Changed("around") && around <= 0 {
 		return emitError(codeValidation, "--around 需要正整数 mid", subErrorHelp("messages", fs))
 	}
 	if around < 0 {
 		return emitError(codeValidation, "--around 需要正整数 mid", subErrorHelp("messages", fs))
+	}
+	if fs.Changed("context") && (fs.Changed("before-count") || fs.Changed("after-count")) {
+		return emitError(codeValidation, "--context 与 --before-count/--after-count 不能同时使用", subErrorHelp("messages", fs))
+	}
+	if (fs.Changed("before-count") || fs.Changed("after-count")) && around == 0 {
+		return emitError(codeValidation, "--before-count/--after-count 仅用于 --around", subErrorHelp("messages", fs))
+	}
+	if quoteChain && around == 0 {
+		return emitError(codeValidation, "--quote-chain 仅用于 message 或 messages --around", subErrorHelp("messages", fs))
 	}
 	if around != 0 {
 		if cid == "" {
@@ -1392,6 +1488,25 @@ func commandMessages(args []string) int {
 		if date != "" || from != "" || to != "" || sender != "" || mentionsMe || mentionsAll || groupByConv {
 			return emitError(codeValidation, "--around 不能与 --date/--from/--to/--sender/--mentions-me/--mentions-all/--group-by-conv 同时使用", subErrorHelp("messages", fs))
 		}
+	}
+	var contentKinds []string
+	if fs.Changed("content-type") && strings.TrimSpace(contentTypeRaw) == "" {
+		return emitError(codeValidation, "--content-type 不能为空；合法值: "+strings.Join(reader.ValidContentKinds, ", "), subErrorHelp("messages", fs))
+	}
+	if contentTypeRaw != "" {
+		var err error
+		contentKinds, err = parseContentTypes(contentTypeRaw)
+		if err != nil {
+			return emitError(codeValidation, err.Error(), subErrorHelp("messages", fs))
+		}
+	}
+	beforeN, afterN := context, context
+	asymmetric := fs.Changed("before-count") || fs.Changed("after-count")
+	if fs.Changed("before-count") {
+		beforeN = beforeCount
+	}
+	if fs.Changed("after-count") {
+		afterN = afterCount
 	}
 	sel, all, err := parseFieldSet(fieldsRaw, messageAllFields)
 	if err != nil {
@@ -1407,9 +1522,16 @@ func commandMessages(args []string) int {
 	defer s.r.Close()
 
 	if around != 0 {
-		total, msgs, err := s.r.AroundRecalled(cid, around, context, noBots, includeRecalled)
+		total, msgs, err := s.r.AroundWindow(cid, around, beforeN, afterN, noBots, includeRecalled, contentKinds)
 		if err != nil {
 			return a.runtimeError(err, []string{a.cmd("messages <cid> --sync"), a.cmd("message <cid> <mid>")})
+		}
+		var chain []reader.Message
+		if quoteChain {
+			chain, err = s.r.QuoteChain(cid, around, 10)
+			if err != nil {
+				return a.runtimeError(err, subErrorHelp("messages", fs))
+			}
 		}
 		rows := make([]toon.Object, 0, len(msgs))
 		truncated := false
@@ -1417,6 +1539,13 @@ func commandMessages(args []string) int {
 			row, trunc := messageRow(m, cols, detailTextLimit, full)
 			if trunc {
 				truncated = true
+			}
+			if quoteChain && m.ID == around && m.CID == cid {
+				chainRows, chainTrunc := quoteChainRows(chain, full)
+				row.Fields = append(row.Fields, field("quote_chain", chainRows))
+				if chainTrunc {
+					truncated = true
+				}
 			}
 			rows = append(rows, row)
 		}
@@ -1428,13 +1557,14 @@ func commandMessages(args []string) int {
 			o.Fields = append(o.Fields, field("stale", true))
 		}
 		if total == 0 || len(rows) == 0 {
-			o.Fields = append(o.Fields, field("messages", messageEmptyMessage(cid, date, from, to, sender, mentionsMe, mentionsAll, noBots, includeRecalled, groupByConv)))
+			o.Fields = append(o.Fields, field("messages", messageEmptyMessage(cid, date, from, to, sender, mentionsMe, mentionsAll, noBots, includeRecalled, groupByConv, contentKinds)))
 		} else {
 			o.Fields = append(o.Fields, field("messages", rows))
 		}
 		aroundFilter := messageFilter{
 			cid: cid, from: from, to: to, noBots: noBots, includeRecalled: includeRecalled,
-			fields: fieldsRaw, around: around, context: context,
+			fields: fieldsRaw, contentTypes: strings.Join(contentKinds, ","), around: around, context: context,
+			beforeCount: beforeN, afterCount: afterN, asymmetric: asymmetric, quoteChain: quoteChain,
 		}
 		help := []string{}
 		if truncated {
@@ -1456,7 +1586,7 @@ func commandMessages(args []string) int {
 	total, msgs, err := s.r.Messages(cid, reader.Query{
 		Date: date, From: from, To: to, Sender: sender, MentionsMe: mentionsMe,
 		MentionsAll: mentionsAll, NoBots: noBots, IncludeRecalled: includeRecalled,
-		Limit: limit, Offset: offset,
+		Limit: limit, Offset: offset, ContentKinds: contentKinds,
 	})
 	if err != nil {
 		return a.runtimeError(err, subErrorHelp("messages", fs))
@@ -1469,6 +1599,7 @@ func commandMessages(args []string) int {
 		cid: cid, date: date, from: from, to: to, sender: sender,
 		mentionsMe: mentionsMe, mentionsAll: mentionsAll, noBots: noBots,
 		groupByConv: groupByConv, includeRecalled: includeRecalled, fields: fieldsRaw,
+		contentTypes: strings.Join(contentKinds, ","),
 	}
 	truncated := false
 	if groupByConv && total > 0 {
@@ -1498,7 +1629,7 @@ func commandMessages(args []string) int {
 			o.Fields = append(o.Fields, field("groups", groupRows))
 		}
 	} else if total == 0 {
-		o.Fields = append(o.Fields, field("messages", messageEmptyMessage(cid, date, from, to, sender, mentionsMe, mentionsAll, noBots, includeRecalled, groupByConv)))
+		o.Fields = append(o.Fields, field("messages", messageEmptyMessage(cid, date, from, to, sender, mentionsMe, mentionsAll, noBots, includeRecalled, groupByConv, contentKinds)))
 	} else if len(msgs) == 0 {
 		o.Fields = append(o.Fields, field("messages", []toon.Object{}))
 	} else {
@@ -1541,13 +1672,15 @@ func commandMessages(args []string) int {
 
 func commandSearch(args []string) int {
 	a := currentApp
-	var cid, typ, from, to, sender, fieldsRaw string
+	var cid, typ, from, to, sender, fieldsRaw, contentTypeRaw, fallback string
 	var noBots, mentionsMe, includeRecalled, full, refresh bool
 	limit, offset := 50, 0
 	snippetChars := listTextLimit
+	searchContext := 0
 	fs, positionals, code, done := parseCommand("search", searchUsage, args, func(fs *pflag.FlagSet) {
 		fs.StringVar(&cid, "cid", "", "")
 		fs.StringVar(&typ, "type", "", "")
+		fs.StringVar(&contentTypeRaw, "content-type", "", "")
 		fs.BoolVar(&noBots, "no-bots", false, "")
 		fs.StringVar(&from, "from", "", "")
 		fs.StringVar(&to, "to", "", "")
@@ -1557,6 +1690,8 @@ func commandSearch(args []string) int {
 		fs.IntVar(&limit, "limit", 50, "")
 		fs.IntVar(&offset, "offset", 0, "")
 		fs.IntVar(&snippetChars, "snippet-chars", listTextLimit, "")
+		fs.IntVar(&searchContext, "context", 0, "")
+		fs.StringVar(&fallback, "fallback", "", "")
 		fs.StringVar(&fieldsRaw, "fields", "", "")
 		fs.BoolVar(&full, "full", false, "")
 		fs.BoolVar(&refresh, "sync", false, "")
@@ -1580,6 +1715,23 @@ func commandSearch(args []string) int {
 	if snippetChars < 1 || snippetChars > 2000 {
 		return emitError(codeValidation, "--snippet-chars 必须在 1 到 2000 之间", subErrorHelp("search", fs))
 	}
+	if searchContext < 0 || searchContext > 6 {
+		return emitError(codeValidation, "--context 必须是 0 到 6 的整数", subErrorHelp("search", fs))
+	}
+	if fallback != "" && fallback != "or" {
+		return emitError(codeValidation, "--fallback 目前只支持 or", subErrorHelp("search", fs))
+	}
+	if fs.Changed("content-type") && strings.TrimSpace(contentTypeRaw) == "" {
+		return emitError(codeValidation, "--content-type 不能为空；合法值: "+strings.Join(reader.ValidContentKinds, ", "), subErrorHelp("search", fs))
+	}
+	var contentKinds []string
+	if contentTypeRaw != "" {
+		var err error
+		contentKinds, err = parseContentTypes(contentTypeRaw)
+		if err != nil {
+			return emitError(codeValidation, err.Error(), subErrorHelp("search", fs))
+		}
+	}
 	if err := reader.ValidateQuery(reader.Query{From: from, To: to}); err != nil {
 		return emitError(codeValidation, err.Error(), subErrorHelp("search", fs))
 	}
@@ -1595,12 +1747,23 @@ func commandSearch(args []string) int {
 	}
 	defer s.r.Close()
 
-	total, msgs, err := s.r.SearchTerms(terms, reader.Query{
+	query := reader.Query{
 		CID: cid, Type: typ, NoBots: noBots, From: from, To: to, Sender: sender,
 		MentionsMe: mentionsMe, IncludeRecalled: includeRecalled, Limit: limit, Offset: offset,
-	})
+		ContentKinds: contentKinds,
+	}
+	total, msgs, err := s.r.SearchTerms(terms, query)
 	if err != nil {
 		return a.runtimeError(err, subErrorHelp("search", fs))
+	}
+	fallbackUsed := false
+	if fallback == "or" && total == 0 && len(terms) > 1 {
+		query.MatchAny = true
+		total, msgs, err = s.r.SearchTerms(terms, query)
+		if err != nil {
+			return a.runtimeError(err, subErrorHelp("search", fs))
+		}
+		fallbackUsed = true
 	}
 	rows := make([]toon.Object, 0, len(msgs))
 	truncated := false
@@ -1609,19 +1772,42 @@ func commandSearch(args []string) int {
 		if trunc {
 			truncated = true
 		}
+		if searchContext > 0 {
+			ctxMsgs, err := s.r.Neighbors(m.CID, m.CreatedAt, m.ID, searchContext, searchContext, noBots, includeRecalled, nil)
+			if err != nil {
+				return a.runtimeError(err, subErrorHelp("search", fs))
+			}
+			ctxRows := make([]toon.Object, 0, len(ctxMsgs))
+			for _, cm := range ctxMsgs {
+				ctxRow, ctxTrunc := messageRow(cm, cols, listTextLimit, full)
+				if ctxTrunc {
+					truncated = true
+				}
+				ctxRows = append(ctxRows, ctxRow)
+			}
+			row.Fields = append(row.Fields, field("context", ctxRows))
+		}
 		rows = append(rows, row)
 	}
 	filter := searchFilter{
 		cid: cid, typ: typ, from: from, to: to, sender: sender,
 		noBots: noBots, mentionsMe: mentionsMe, includeRecalled: includeRecalled,
-		terms: terms, fields: fieldsRaw, snippetChars: snippetChars,
+		terms: terms, fields: fieldsRaw, snippetChars: snippetChars, contentTypes: strings.Join(contentKinds, ","),
+		searchContext: searchContext, fallback: fallback,
 	}
 	o := obj(field("count", countValue(total, len(rows))))
+	if fallbackUsed {
+		o.Fields = append(o.Fields, field("fallback", "or"))
+	}
 	if s.stale {
 		o.Fields = append(o.Fields, field("stale", true))
 	}
+	effectiveFallback := ""
+	if fallbackUsed {
+		effectiveFallback = "or"
+	}
 	if total == 0 {
-		o.Fields = append(o.Fields, field("messages", searchEmptyMessage(terms, cid, typ, from, to, sender, mentionsMe, noBots, includeRecalled)))
+		o.Fields = append(o.Fields, field("messages", searchEmptyMessage(terms, cid, typ, from, to, sender, mentionsMe, noBots, includeRecalled, contentKinds, effectiveFallback)))
 	} else if len(rows) == 0 {
 		o.Fields = append(o.Fields, field("messages", []toon.Object{}))
 	} else {
@@ -1652,9 +1838,10 @@ func commandSearch(args []string) int {
 
 func commandMessage(args []string) int {
 	a := currentApp
-	full, refresh := false, false
+	full, refresh, quoteChain := false, false, false
 	fs, positionals, code, done := parseCommand("message", messageUsage, args, func(fs *pflag.FlagSet) {
 		fs.BoolVar(&full, "full", false, "")
+		fs.BoolVar(&quoteChain, "quote-chain", false, "")
 		fs.BoolVar(&refresh, "sync", false, "")
 	})
 	if done {
@@ -1727,6 +1914,17 @@ func commandMessage(args []string) int {
 	if m.Quote != nil {
 		fields = append(fields, field("quote", m.Quote))
 	}
+	if quoteChain {
+		chain, err := s.r.QuoteChain(cid, mid, 10)
+		if err != nil {
+			return a.runtimeError(err, subErrorHelp("message", fs))
+		}
+		chainRows, chainTrunc := quoteChainRows(chain, full)
+		if chainTrunc {
+			truncated = true
+		}
+		fields = append(fields, field("quote_chain", chainRows))
+	}
 	if m.Card != nil {
 		fields = append(fields, field("card", m.Card))
 	}
@@ -1756,7 +1954,11 @@ func commandMessage(args []string) int {
 	}
 	help := []string{}
 	if truncated {
-		help = append(help, a.cmd("message "+shellQuote(cid)+" "+strconv.FormatInt(mid, 10)+" --full"))
+		fullCmd := "message " + shellQuote(cid) + " " + strconv.FormatInt(mid, 10) + " --full"
+		if quoteChain {
+			fullCmd += " --quote-chain"
+		}
+		help = append(help, a.cmd(fullCmd))
 	}
 	if s.stale {
 		help = append(help, a.cmd("sync"))

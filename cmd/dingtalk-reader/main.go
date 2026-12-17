@@ -119,6 +119,10 @@ func run(args []string) int {
 		return commandSearch(cmdArgs)
 	case "message":
 		return commandMessage(cmdArgs)
+	case "schema":
+		return commandSchema(cmdArgs)
+	case "sql":
+		return commandSQL(cmdArgs)
 	default:
 		return emitError(codeValidation, "未知命令", rootErrorHelp())
 	}
@@ -255,7 +259,7 @@ func invalidArgumentFlag(msg string) string {
 
 func rootErrorHelp() []string {
 	help := []string{
-		"可用命令: sync status conversations unread contacts members messages search message version help",
+		"可用命令: sync status conversations unread contacts members messages search message schema sql version help",
 		"全局参数: --data --dingtalk-dir --uid --verbose --help",
 	}
 	if currentApp != nil {
@@ -406,6 +410,8 @@ func commandHelp(args []string) int {
 		"messages":      messagesUsage,
 		"search":        searchUsage,
 		"message":       messageUsage,
+		"schema":        schemaUsage,
+		"sql":           sqlUsage,
 	}
 	if usage, ok := usages[args[0]]; ok {
 		fmt.Print(usage)

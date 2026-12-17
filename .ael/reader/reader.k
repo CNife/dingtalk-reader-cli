@@ -5,7 +5,7 @@ import ael.ref
 ael.Component("reader") {
     runtime = "in_process_go_package"
     title = "只读查询层"
-    statement = "把明文快照当作只读 SQLite 库，提供会话、消息（含按 (cid, mid) 单条查询）、联系人、群成员、搜索与未读查询。"
+    statement = "把明文快照当作只读 SQLite 库，提供会话、消息（含按 (cid, mid) 单条查询、引用链与邻近消息）、联系人、群成员、搜索、未读查询，以及 schema 自省与四层只读护栏的 sql 逃生舱。"
     uses = [
         ael.Use(ref.component("sqlitex")) {
             purpose = "以只读 immutable 模式打开快照。"
@@ -21,7 +21,7 @@ ael.Component("reader") {
     ]
     consumes = [ref.interface("snapshot_format")]
     satisfies = [ref.requirement("readonly_cli")]
-    preserves = [ref.invariant("half_open_time_window")]
+    preserves = [ref.invariant("half_open_time_window"), ref.invariant("sql_readonly_sandbox")]
 }
 
 ael.Invariant("half_open_time_window") {
@@ -65,12 +65,14 @@ ael.Operation(ref.component("reader"), "conversations") {
 
 ael.Operation(ref.component("reader"), "messages") {
     title = "读取消息"
-    statement = "读取单会话或跨会话消息流，支持时间窗、发送者、@ 过滤与 around 上下文。"
+    statement = "读取单会话或跨会话消息流，支持时间窗、发送者、@ 过滤、content_kind 类型过滤与 around 上下文（含非对称窗口与引用链）。"
     pre = ["around 模式下必须给出 cid。"]
     post = [
         "单会话按时间正序返回，跨会话按时间倒序返回。"
         "时间窗遵守半开区间，分页边界外的消息不进入结果。"
         "--around 锚点在存在且可见（受 include-recalled 控制）时始终保留在结果窗口内，--no-bots 等过滤仅作用于前后邻近消息。"
+        "--content-type 与现有过滤条件正交组合；--around 时仅过滤邻近消息，显式锚点不因类型不符被滤除。"
+        "--around 支持 --before-count/--after-count（0..50），未传一侧沿用 --context 且与显式 --context 互斥；--quote-chain 在锚点行附加沿 (quote_cid, quote_mid) 向上展开的引用链，内置已访问集合防环与默认深度 10，缺失目标自然终止。"
     ]
     errors = {
         InvalidQuery = "around 缺少 cid、参数互斥或 --from 晚于 --to 时返回。"
@@ -81,11 +83,12 @@ ael.Operation(ref.component("reader"), "messages") {
 
 ael.Operation(ref.component("reader"), "search") {
     title = "全库搜索"
-    statement = "直接查询规范化 messages.search_text，按 AND 匹配多个词与引号短语，检索正文、卡片、引用、转发、名片与附件描述。"
+    statement = "直接查询规范化 messages.search_text，按 AND 匹配多个词与引号短语（可选 OR 回退），检索正文、卡片、引用、转发、名片与附件描述，并支持 content_kind 过滤与邻近消息内联。"
     pre = ["至少有一个非空搜索词。"]
     post = [
         "多个参数按 AND 过滤，引号包裹的参数作为精确短语。"
         "结果可按会话、类型、时间、发送者与提及继续过滤。"
+        "--content-type 按 content_kind 枚举过滤；--fallback or 仅在严格 AND 零命中时重试 OR 并在结果标注 fallback；N>0 时每条命中内联同会话前后 N 条邻近消息。"
     ]
     errors = {
         InvalidQuery = "过滤条件互斥或时间无法解析时返回。"
@@ -134,15 +137,58 @@ ael.Operation(ref.component("reader"), "members") {
 
 ael.Operation(ref.component("reader"), "message") {
     title = "读取单条消息"
-    statement = "按 (cid, mid) 直接查询单条消息，不过滤机器人与已撤回消息，撤回状态由 flags 标注。"
+    statement = "按 (cid, mid) 直接查询单条消息，不过滤机器人与已撤回消息，撤回状态由 flags 标注，并可按需展开向上引用链。"
     post = [
         "命中时返回完整结构化消息与元数据。"
         "指定 (cid, mid) 不存在时返回 ErrNotFound。"
+        "--quote-chain 沿 (quote_cid, quote_mid) 递归向上展开引用链，内置已访问集合防环与默认深度 10，不发明向下分支。"
     ]
     errors = {
         NotFound = "指定会话与消息不存在时返回 ErrNotFound。"
         QueryError = "SQLite 查询失败时返回。"
     }
+}
+
+ael.Operation(ref.component("reader"), "schema") {
+    title = "自省公开表结构"
+    statement = "列出 7 张公开表的用途与行数，或读取指定表的字段、约束、索引与 2 条只读 SQL 示例。"
+    effects = { has = ["io"] }
+    pre = ["表名必须属于 7 张固定公开表。"]
+    post = [
+        "表清单保持固定顺序并返回每表用途与当前行数。"
+        "单表详情包含字段名、类型、not_null、default、primary_key、索引列与 examples。"
+    ]
+    errors = {
+        InvalidQuery = "未知表名时返回 ErrInvalidQuery 并列出可用表。"
+        QueryError = "读取 pragma 表信息或行数失败时返回。"
+    }
+}
+
+ael.Operation(ref.component("reader"), "sql") {
+    title = "只读 SQL 沙箱"
+    statement = "校验单条 SELECT/WITH 前缀与单语句，在 mode=ro&immutable=1 连接上安装 Authorizer Denylist 并带 15 秒超时执行只读查询。"
+    effects = { has = ["io"] }
+    pre = [
+        "查询前缀为 SELECT 或 WITH（去前导空白与注释），仅允许一条语句且分号后只可跟空白/注释。"
+        "--limit 在 1..1000，--param 数量与 ? 占位符一致。"
+    ]
+    post = [
+        "Authorizer 在 Prepare 期拒绝写、DDL、ATTACH/DETACH、SAVEPOINT、REINDEX、ANALYZE 动作，允许递归 CTE 与 pragma_table_info TVF。"
+        "返回列名、按 limit 截断的行与 truncated 标志；快照与连接保持只读。"
+    ]
+    errors = {
+        InvalidQuery = "前缀非法、多语句、Authorizer 拒绝、语法错误或参数绑定失败时返回 ErrInvalidQuery。"
+        QueryError = "查询超时或底层连接失败时返回。"
+    }
+    preserves = [ref.invariant("sql_readonly_sandbox")]
+}
+
+ael.Invariant("sql_readonly_sandbox") {
+    category = "safety"
+    scope = [ref.component("reader")]
+    title = "只读 SQL 护栏"
+    statement = "sql 逃生舱固定使用 mode=ro&immutable=1，并以 SELECT/WITH 前缀、单语句校验、Prepare 期 Authorizer Denylist 与 15 秒超时四层保护，写操作不能执行或修改快照。"
+    description = "不依赖关键字正则，字面量与注释中的 update/delete 不误杀；Authorizer 只返回 SQLITE_DENY。"
 }
 
 impl.Bind(ref.component("reader")) {
@@ -161,6 +207,8 @@ impl.Bind(ref.component("reader").operation("messages")) {
     code = [
         impl.symbol("Reader::Messages")
         impl.symbol("Reader::Around")
+        impl.symbol("Reader::AroundWindow")
+        impl.symbol("Reader::Neighbors")
     ]
 }
 
@@ -184,7 +232,30 @@ impl.Bind(ref.component("reader").operation("members")) {
 }
 
 impl.Bind(ref.component("reader").operation("message")) {
-    code = [impl.symbol("Reader::Message")]
+    code = [
+        impl.symbol("Reader::Message")
+        impl.symbol("Reader::QuoteChain")
+    ]
+}
+
+impl.Bind(ref.component("reader").operation("schema")) {
+    code = [
+        impl.symbol("Reader::SchemaTables")
+        impl.symbol("Reader::SchemaTable")
+    ]
+}
+
+impl.Bind(ref.component("reader").operation("sql")) {
+    code = [
+        impl.symbol("Reader::QuerySQL")
+        impl.symbol("ValidateSQL")
+    ]
+}
+
+impl.Bind(ref.invariant("sql_readonly_sandbox")) {
+    verified_by = [
+        impl.symbol("TestCLIPhase2SQLGuards", purpose = "拒绝写/DDL/多语句/PRAGMA 语句并验证快照字节不变。")
+    ]
 }
 
 impl.Bind(ref.invariant("half_open_time_window")) {

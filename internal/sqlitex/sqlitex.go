@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"strings"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
 )
 
 func URI(path, query string) string {
@@ -29,6 +29,50 @@ func URI(path, query string) string {
 
 func Open(path, query string) (*sql.DB, error) {
 	return sql.Open("sqlite", URI(path, query))
+}
+
+func InstallReadOnlyAuthorizer(conn *sql.Conn) error {
+	return conn.Raw(func(driverConn any) error {
+		registerer, ok := driverConn.(sqlite.AuthorizerRegisterer)
+		if !ok {
+			return fmt.Errorf("SQLite 驱动不支持 Authorizer")
+		}
+		return registerer.RegisterAuthorizer(readOnlyAuthorizer)
+	})
+}
+
+func readOnlyAuthorizer(action sqlite.AuthorizerActionCode, _, _, _, _ string) sqlite.AuthorizerReturnCode {
+	switch action {
+	case sqlite.AuthInsert,
+		sqlite.AuthUpdate,
+		sqlite.AuthDelete,
+		sqlite.AuthCreateIndex,
+		sqlite.AuthCreateTable,
+		sqlite.AuthCreateTempIndex,
+		sqlite.AuthCreateTempTable,
+		sqlite.AuthCreateTempTrigger,
+		sqlite.AuthCreateTempView,
+		sqlite.AuthCreateTrigger,
+		sqlite.AuthCreateView,
+		sqlite.AuthDropIndex,
+		sqlite.AuthDropTable,
+		sqlite.AuthDropTempIndex,
+		sqlite.AuthDropTempTable,
+		sqlite.AuthDropTempTrigger,
+		sqlite.AuthDropTempView,
+		sqlite.AuthDropTrigger,
+		sqlite.AuthDropView,
+		sqlite.AuthAlterTable,
+		sqlite.AuthAttach,
+		sqlite.AuthDetach,
+		sqlite.AuthReindex,
+		sqlite.AuthAnalyze,
+		sqlite.AuthSavepoint,
+		sqlite.AuthCreateVTable,
+		sqlite.AuthDropVTable:
+		return sqlite.AuthorizerDeny
+	}
+	return sqlite.AuthorizerOK
 }
 
 func Int(v any) int64 {

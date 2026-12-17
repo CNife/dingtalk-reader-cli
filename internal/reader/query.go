@@ -1,9 +1,11 @@
 package reader
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -40,6 +42,8 @@ type Query struct {
 	IncludeRecalled bool
 	Limit           int
 	Offset          int
+	ContentKinds    []string
+	MatchAny        bool
 }
 
 type Awaiting struct {
@@ -194,6 +198,12 @@ func (r *Reader) messageConds(cid string, from, to int64, hasFrom, hasTo bool, q
 			conds = append(conds, "mentions_me = 1")
 		default:
 			conds = append(conds, "mentions_all = 1")
+		}
+	}
+	if len(q.ContentKinds) > 0 {
+		conds = append(conds, "content_kind IN ("+placeholders(len(q.ContentKinds))+")")
+		for _, kind := range q.ContentKinds {
+			args = append(args, kind)
 		}
 	}
 	return strings.Join(conds, " AND "), args
@@ -376,9 +386,15 @@ func (r *Reader) SearchTerms(terms []string, q Query) (int, []Message, error) {
 	if !ok {
 		return 0, []Message{}, nil
 	}
+	termConds := make([]string, 0, len(cleaned))
 	for _, term := range cleaned {
-		where += " AND instr(search_text, ?) > 0"
+		termConds = append(termConds, "instr(search_text, ?) > 0")
 		args = append(args, term)
+	}
+	if q.MatchAny {
+		where += " AND (" + strings.Join(termConds, " OR ") + ")"
+	} else {
+		where += " AND " + strings.Join(termConds, " AND ")
 	}
 	if q.Type != "" {
 		where += " AND cid IN (SELECT cid FROM conversations WHERE type = ?)"
@@ -414,8 +430,15 @@ func (r *Reader) Around(cid string, mid int64, context int, noBots bool) (int, [
 }
 
 func (r *Reader) AroundRecalled(cid string, mid int64, context int, noBots bool, includeRecalled bool) (int, []Message, error) {
-	if context < 0 {
-		context = 0
+	return r.AroundWindow(cid, mid, context, context, noBots, includeRecalled, nil)
+}
+
+func (r *Reader) AroundWindow(cid string, mid int64, before, after int, noBots bool, includeRecalled bool, contentKinds []string) (int, []Message, error) {
+	if before < 0 {
+		before = 0
+	}
+	if after < 0 {
+		after = 0
 	}
 	recallCond := "is_recalled = 0"
 	if includeRecalled {
@@ -428,30 +451,117 @@ func (r *Reader) AroundRecalled(cid string, mid int64, context int, noBots bool,
 	if target == nil {
 		return 0, nil, fmt.Errorf("%w：未找到指定消息", ErrNotFound)
 	}
-	neighbor := recallCond
+	beforeMsgs, afterMsgs, err := r.neighborSides(cid, target.CreatedAt, mid, before, after, noBots, includeRecalled, contentKinds)
+	if err != nil {
+		return 0, nil, err
+	}
+	out := make([]Message, 0, len(beforeMsgs)+1+len(afterMsgs))
+	out = append(out, beforeMsgs...)
+	out = append(out, *target)
+	out = append(out, afterMsgs...)
+	return len(out), out, nil
+}
+
+func (r *Reader) Neighbors(cid string, created, mid int64, before, after int, noBots bool, includeRecalled bool, contentKinds []string) ([]Message, error) {
+	beforeMsgs, afterMsgs, err := r.neighborSides(cid, created, mid, before, after, noBots, includeRecalled, contentKinds)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Message, 0, len(beforeMsgs)+len(afterMsgs))
+	out = append(out, beforeMsgs...)
+	out = append(out, afterMsgs...)
+	return out, nil
+}
+
+func (r *Reader) neighborSides(cid string, created, mid int64, before, after int, noBots bool, includeRecalled bool, contentKinds []string) ([]Message, []Message, error) {
+	neighbor := "is_recalled = 0"
+	if includeRecalled {
+		neighbor = "1 = 1"
+	}
+	var args []any
 	if noBots {
 		neighbor += " AND is_bot_sender = 0"
 	}
-	beforeQuery := `SELECT ` + messageCols + ` FROM messages WHERE cid = ? AND ` + neighbor + `
-		AND (created_at < ? OR (created_at = ? AND mid < ?)) ORDER BY created_at DESC, mid DESC LIMIT ?`
-	before, err := r.collectMessagesRaw(beforeQuery, cid, target.CreatedAt, target.CreatedAt, mid, context)
-	if err != nil {
-		return 0, nil, err
+	if len(contentKinds) > 0 {
+		neighbor += " AND content_kind IN (" + placeholders(len(contentKinds)) + ")"
+		for _, kind := range contentKinds {
+			args = append(args, kind)
+		}
 	}
-	for i, j := 0, len(before)-1; i < j; i, j = i+1, j-1 {
-		before[i], before[j] = before[j], before[i]
+	beforeMsgs := []Message{}
+	if before > 0 {
+		qargs := append([]any{cid}, args...)
+		qargs = append(qargs, created, created, mid, before)
+		beforeQuery := `SELECT ` + messageCols + ` FROM messages WHERE cid = ? AND ` + neighbor + `
+			AND (created_at < ? OR (created_at = ? AND mid < ?)) ORDER BY created_at DESC, mid DESC LIMIT ?`
+		var err error
+		beforeMsgs, err = r.collectMessagesRaw(beforeQuery, qargs...)
+		if err != nil {
+			return nil, nil, err
+		}
+		for i, j := 0, len(beforeMsgs)-1; i < j; i, j = i+1, j-1 {
+			beforeMsgs[i], beforeMsgs[j] = beforeMsgs[j], beforeMsgs[i]
+		}
 	}
-	afterQuery := `SELECT ` + messageCols + ` FROM messages WHERE cid = ? AND ` + neighbor + `
-		AND (created_at > ? OR (created_at = ? AND mid > ?)) ORDER BY created_at ASC, mid ASC LIMIT ?`
-	after, err := r.collectMessagesRaw(afterQuery, cid, target.CreatedAt, target.CreatedAt, mid, context)
-	if err != nil {
-		return 0, nil, err
+	afterMsgs := []Message{}
+	if after > 0 {
+		qargs := append([]any{cid}, args...)
+		qargs = append(qargs, created, created, mid, after)
+		afterQuery := `SELECT ` + messageCols + ` FROM messages WHERE cid = ? AND ` + neighbor + `
+			AND (created_at > ? OR (created_at = ? AND mid > ?)) ORDER BY created_at ASC, mid ASC LIMIT ?`
+		var err error
+		afterMsgs, err = r.collectMessagesRaw(afterQuery, qargs...)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
-	out := make([]Message, 0, len(before)+1+len(after))
-	out = append(out, before...)
-	out = append(out, *target)
-	out = append(out, after...)
-	return len(out), out, nil
+	return beforeMsgs, afterMsgs, nil
+}
+
+func (r *Reader) QuoteChain(cid string, mid int64, maxDepth int) ([]Message, error) {
+	if maxDepth <= 0 {
+		maxDepth = 10
+	}
+	visited := map[string]bool{}
+	visited[quoteKey(cid, mid)] = true
+	chain := []Message{}
+	currentCID, currentMID := cid, mid
+	for range maxDepth {
+		var quoteCID sql.NullString
+		var quoteMID sql.NullInt64
+		err := r.db.QueryRow(`SELECT quote_cid, quote_mid FROM messages WHERE cid = ? AND mid = ?`, currentCID, currentMID).Scan(&quoteCID, &quoteMID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				break
+			}
+			return nil, err
+		}
+		if !quoteMID.Valid || quoteMID.Int64 == 0 || quoteCID.String == "" {
+			break
+		}
+		key := quoteKey(quoteCID.String, quoteMID.Int64)
+		if visited[key] {
+			break
+		}
+		visited[key] = true
+		m, err := r.queryOne(`SELECT `+messageCols+` FROM messages WHERE cid = ? AND mid = ?`, quoteCID.String, quoteMID.Int64)
+		if err != nil {
+			return nil, err
+		}
+		if m == nil {
+			break
+		}
+		chain = append(chain, *m)
+		currentCID, currentMID = quoteCID.String, quoteMID.Int64
+	}
+	for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
+		chain[i], chain[j] = chain[j], chain[i]
+	}
+	return chain, nil
+}
+
+func quoteKey(cid string, mid int64) string {
+	return cid + "\x00" + strconv.FormatInt(mid, 10)
 }
 
 func (r *Reader) collectMessagesRaw(query string, args ...any) ([]Message, error) {

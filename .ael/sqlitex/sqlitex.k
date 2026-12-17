@@ -5,7 +5,7 @@ import ael.ref
 ael.Component("sqlitex") {
     runtime = "in_process_go_package"
     title = "SQLite 助手"
-    statement = "把路径转成 file URI 并按给定查询参数打开 SQLite，只依赖标准库与纯 Go 驱动。"
+    statement = "把路径转成 file URI 并按给定查询参数打开 SQLite，提供只读 Authorizer 安装助手，只依赖标准库与纯 Go 驱动。"
     forbids = [
         ael.Forbid(ref.component("cli")) {
             reason = "叶子助手不感知命令行参数与输出格式。"
@@ -40,6 +40,14 @@ ael.Operation(ref.component("sqlitex"), "open") {
     }
 }
 
+ael.Operation(ref.component("sqlitex"), "authorize_readonly") {
+    title = "安装只读 Authorizer"
+    statement = "在单个物理连接的 Prepare 期安装 SQLite Authorizer Denylist，拒绝写、DDL、ATTACH/DETACH、SAVEPOINT、REINDEX、ANALYZE 动作。"
+    effects = { has = ["io"] }
+    pre = ["连接由 modernc.org/sqlite 打开且尚未执行用户查询。"]
+    post = ["拒绝动作返回 SQLITE_DENY，读、递归 CTE 与 pragma 表值函数默认放行。"]
+}
+
 impl.Bind(ref.component("sqlitex")) {
     owns = [impl.glob("internal/sqlitex/**")]
 }
@@ -50,4 +58,8 @@ impl.Bind(ref.component("sqlitex").operation("uri")) {
 
 impl.Bind(ref.component("sqlitex").operation("open")) {
     code = [impl.symbol("Open", file = "internal/sqlitex/sqlitex.go")]
+}
+
+impl.Bind(ref.component("sqlitex").operation("authorize_readonly")) {
+    code = [impl.symbol("InstallReadOnlyAuthorizer")]
 }
