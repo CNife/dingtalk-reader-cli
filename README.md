@@ -265,7 +265,7 @@ dingtalk-reader search <词...> [参数]
 | `--fields LIST` | 追加字段：`sender_id, content_type, created_at, quote, card, attachments, images, reactions, at_ids, flags, all` |
 | `--snippet-chars N` | 未传 `--full` 时的居中片段长度，默认 300，合法范围 1–2000 |
 | `--context N` | 每条命中内联返回同会话前后 N 条邻近消息 `context[]`；整数 0–6，默认 0 |
-| `--fallback or` | 仅严格 AND 命中为 0 时放宽为 OR 重试；触发时顶层输出 `fallback: or` |
+| `--fallback or` | 多个词且严格 AND 命中为 0 时放宽为 OR 重试；触发时顶层输出 `fallback: or` |
 | `--full` | 不截断正文 |
 | `--sync` | 先同步再读 |
 
@@ -295,7 +295,7 @@ dingtalk-reader sql "<SELECT/WITH>" [--param V]... [--limit N] [--full] [--sync]
 
 执行单条只读 `SELECT` / `WITH` 查询并输出 `count`、`columns[]`、`rows[]`、`truncated`、`stale`（仅快照过期时）、`help[]`。`--param V` 可重复，按 `?` 位置安全绑定；`--limit N` 默认 200、合法范围 1–1000；`--full` 关闭单元格 300 rune 截断；`--sync` 先同步再读。
 
-四层只读护栏：① 词法前缀必须为 `SELECT` 或 `WITH`（拒绝语句级 `PRAGMA`，允许 `pragma_table_info(...)` 表值函数）；② Prepare 期 SQLite Authorizer Denylist 拒绝写、DDL、`ATTACH`/`DETACH`、`SAVEPOINT`、`REINDEX`、`ANALYZE` 等动作（不靠关键字正则，`SELECT 'update delete'` 等字面量可正常通过）；③ 强校验单语句，仅允许分号后的尾部空白与注释；④ 固定 `mode=ro&immutable=1` 不可变只读连接并带 15 秒查询超时。越权、多语句、参数数量不匹配与 SQL 语法错误均在触碰快照前或 Prepare/执行阶段以 `VALIDATION_ERROR`（退出码 2）返回，不修改快照。
+四层只读护栏：① 词法前缀必须为 `SELECT` 或 `WITH`（拒绝语句级 `PRAGMA`，允许 `pragma_table_info(...)` 表值函数）；② Prepare 期 SQLite Authorizer Denylist 拒绝写、DDL、`ATTACH`/`DETACH`、`SAVEPOINT`、`REINDEX`、`ANALYZE` 等动作（不靠关键字正则，`SELECT 'update delete'` 等字面量可正常通过）；③ 强校验单语句，仅允许分号后的尾部空白与注释；④ 固定 `mode=ro&immutable=1` 不可变只读连接并带 15 秒查询超时。越权、多语句、参数数量不匹配、结果列名重复（需为每列设置唯一别名）与 SQL 语法错误均在触碰快照前或 Prepare/执行阶段以 `VALIDATION_ERROR`（退出码 2）返回，不修改快照。
 
 ### version 与 help
 
@@ -372,7 +372,7 @@ dingtalk-reader message g123 12345 --full
 
 ## 同步策略
 
-读取命令（`conversations` / `unread` / `contacts` / `members` / `messages` / `search` / `message`）默认只读打开已有快照与数据目录，不创建数据目录，也不触发解密；需要实时数据时显式加 `--sync`。尚无快照且未加 `--sync` 时，命令向 stdout 输出 `NO_SNAPSHOT` 并以退出码 3 结束，`help[]` 提示先执行 `dingtalk-reader sync`。
+读取命令（`conversations` / `unread` / `contacts` / `members` / `messages` / `search` / `message` / `sql`）默认只读打开已有快照与数据目录，不创建数据目录，也不触发解密；需要实时数据时显式加 `--sync`。`schema` 同样只读打开已有快照且不创建数据目录，但不支持 `--sync`。尚无快照且未加 `--sync` 时，命令向 stdout 输出 `NO_SNAPSHOT` 并以退出码 3 结束，`help[]` 提示先执行 `dingtalk-reader sync`。
 
 不加 `--sync` 的读取命令（含 `status`）会只读检查已记录源目录中数据库与 WAL 的文件元数据（大小与修改时间），不读取数据库内容也不修改文件；若源库在快照同步后发生变化，在 stdout 顶层输出 `stale: true` 并在 `help[]` 附刷新命令，stderr 保持空。
 
