@@ -15,12 +15,12 @@
 - 明确空态：0 命中输出带生效过滤条件的中文说明（如 `0 条匹配消息 (cid=g1, from=2026-12-17)`）与上下文 `help[]`。
 - 大声拒绝未知参数：在触碰 vault/SQLite 前校验全部参数；未知 flag 退出码 2，stdout 输出 TOON 错误并在 `help[]` 内联列出该子命令合法参数与全局参数。
 - 会话与消息查询：`conversations` 支持关键词、类型、项目群、机器人、未读、待回复、置顶、活跃时间与归档过滤；`unread` 提供未读正文速览；`messages` 支持省略 cid 的跨会话消息流、`--group-by-conv` 分组与 `--around` 上下文跳转；`message <cid> <mid>` 读取单条详情（含撤回标注与完整结构化元数据）。
-- 联系人检索：`contacts` 按姓名、昵称、拼音、别名或 UID 查询联系人及共同群；`members` 列出群成员、群昵称与历史发言次数；两者返回截断前真实匹配总数；`messages` / `search` 的 `--sender` 支持同样的匹配。
+- 联系人检索：`contacts` 按姓名、昵称、拼音、别名或 UID 查询联系人及当前共同群（只统计当前群成员关系，已退群的历史发言者不计入）；`members` 列出群成员、群昵称与历史发言次数（保留已退群历史发言者，其计数由可见消息推导）；两者返回截断前真实匹配总数；`messages` / `search` 的 `--sender` 支持同样的匹配。
 - 全库搜索：多个词按 AND 匹配，引号包裹为精确短语；结果可再按会话、类型、时间、发送者与提及过滤。
 - 只读自省与逃生舱：`schema [table]` 列出 7 张公开表的用途、行数与单表结构/索引/示例；`sql "<SELECT/WITH>"` 在四层只读护栏下执行单条查询，纯 TOON 输出 `count/columns[]/rows[]/truncated/stale/help[]`。
 - 查询接口补全：`search` 支持 `--context 0..6` 内联邻近消息、`--fallback or` 零命中放宽与 `--content-type` 类型过滤；`messages` 支持 `--content-type`、非对称 `--before-count`/`--after-count` 与 `--quote-chain` 引用链；`message` 支持 `--quote-chain`。
 - `status` 只读查看快照路径、账号 UID、同步时间、最新消息时间、未读聚合与会话/用户/消息计数，并只读检查源目录数据库/WAL 文件元数据以判断快照是否过期。
-- 保留已验证的富文本、图片缓存状态、文件、卡片与交互卡片链接渲染；已撤回状态在 `flags` 标注。`--format` 已移除，显式误传会返回退出码 2 并提示改用纯 TOON。
+- 保留已验证的富文本、图片缓存状态、文件、卡片与交互卡片链接渲染；图片与附件保留候选本地路径，读取时按当前文件可用性重新选择原图/缩略图/备用附件，无需重新同步即可反映文件出现或清理；已撤回状态在 `flags` 标注。`--format` 已移除，显式误传会返回退出码 2 并提示改用纯 TOON。
 - 不联网，不解密 `calendar_v2.db`；刻意不实现 `update` 自更新命令。
 
 ## 安装
@@ -55,9 +55,9 @@ go build -o dingtalk-reader ./cmd/dingtalk-reader
 
 默认 `~/.local/share/dingtalk-reader-cli`（遵循 `XDG_DATA_HOME`）。可用 `--data` 或 `DINGTALK_READER_DATA` 覆盖。
 
-明文快照位于 `<data>/decrypted/dingtalk_<时间戳>.db`，`<data>/decrypted/current` 指向当前快照。旧快照会在同步后自动清理。
+明文快照位于 `<data>/decrypted/dingtalk_<时间戳>.db`，`<data>/decrypted/current` 指向当前快照。同步先保存 `sync_state.json` 再切换 `current`，两者任一失败都会删除本轮快照并保留旧 `current`、旧快照与旧同步状态，全部成功后才清理旧快照。
 
-快照是自描述、不可变的规范化只读数据库（数据目录 0700，文件 0600）：`meta`、`conversations`、`users`、`group_members`、`messages`、`message_mentions`、`message_links` 7 张公开表，以及 `idx_msg_conv_time`、`idx_msg_time`、`idx_msg_quote`、`idx_gm_uid` 基础索引。`meta` 原子写入 `schema_version`、`uid`、`source_fingerprint`、`source_dir`、`synced_at_ms`、`latest_message_ms`；`current` 原子 rename 生效后快照与元数据严格一致。`sync_state.json` 仅作兼容状态缓存，读取层以快照 `meta` 为准。旧格式快照若缺少 `meta.schema_version`，读取命令会明确提示重新运行 `sync`。
+快照是自描述、不可变的规范化只读数据库（数据目录 0700，文件 0600）：`meta`、`conversations`、`users`、`group_members`、`messages`、`message_mentions`、`message_links` 7 张公开表，以及 `idx_msg_conv_time`、`idx_msg_time`、`idx_msg_quote`、`idx_gm_uid` 基础索引。`meta` 原子写入 `schema_version`、`projection_version`、`uid`、`source_fingerprint`、`source_dir`、`synced_at_ms`、`latest_message_ms`，其中 `latest_message_ms` 按排除已撤回消息后的可见消息时间计算，与 `status`/首页/`sync` 口径一致；`current` 原子 rename 生效后快照与元数据严格一致。`group_members` 只记录当前群成员，`members` 保留历史发言者的发言次数，`contacts` 的共同群与群数量只认当前成员关系。`sync_state.json` 仅作兼容状态缓存，读取层以快照 `meta` 为准。旧格式快照若缺少 `meta.schema_version`，读取命令会明确提示重新运行 `sync`；`schema_version=1` 但缺少当前 `meta.projection_version` 的旧投影仍可只读查询，普通 `sync` 会在源库未变化时重建并补上 `projection_version`。
 
 同一数据目录的同步使用独立的 `writer.lock.sqlite` 跨进程写租约：以 `PRAGMA busy_timeout=0` + `BEGIN IMMEDIATE` 获取，短时退避重试默认最多等待 3 秒，超时返回 `SYNC_BUSY`（退出码 1）；进程崩溃时锁由操作系统/SQLite 立即释放，不再有超时删锁逻辑。
 
@@ -121,7 +121,7 @@ dingtalk-reader --data /path/to/data
 dingtalk-reader sync [--force]
 ```
 
-把钉钉账号目录中的加密 `dingtalk.db` 与 WAL 解密、校验并投影为不可变规范化明文快照。账号目录与 UID 未显式指定时自动发现；源库大小、修改时间与快照 `meta.source_fingerprint` 未变化时跳过解密。`--force` 强制重建快照，仅在怀疑快照异常时使用。并发同步等待写租约最多 3 秒，超时返回 `SYNC_BUSY`。
+把钉钉账号目录中的加密 `dingtalk.db` 与 WAL 解密、校验并投影为不可变规范化明文快照。账号目录与 UID 未显式指定时自动发现；源库大小、修改时间与快照 `meta.source_fingerprint` 未变化且快照携带当前 `meta.projection_version` 时跳过解密。`--force` 强制重建快照，仅在怀疑快照异常时使用。并发同步等待写租约最多 3 秒，超时返回 `SYNC_BUSY`。
 
 默认输出字段：`status`（`synced` 或 `unchanged`）、`skipped`、`duration_ms`、`wal_frames`、`latest_message_at`、`conversations`、`users`，并附 `help[]`。无变化时幂等输出 `status: unchanged`、`skipped: true` 并退出 0。
 
@@ -185,7 +185,7 @@ dingtalk-reader unread [参数]
 dingtalk-reader contacts [QUERY] [参数]
 ```
 
-`QUERY` 可匹配姓名、昵称、拼音、别名或 UID；省略时列出联系人。默认列：`uid, name, single_cid, groups_count`。`--fields` 可选 `groups, alias, aliases, all`。列表顶部 `count` 为截断前真实匹配总数。
+`QUERY` 可匹配姓名、昵称、拼音、别名或 UID；省略时列出联系人。默认列：`uid, name, single_cid, groups_count`。`--fields` 可选 `groups, alias, aliases, all`。列表顶部 `count` 为截断前真实匹配总数。共同群与 `groups_count` 只统计当前群成员关系，仅由历史消息推断出的发言者不计入。
 
 | 参数 | 说明 |
 |---|---|
@@ -201,7 +201,7 @@ dingtalk-reader contacts [QUERY] [参数]
 dingtalk-reader members <cid> [参数]
 ```
 
-列出群成员、群昵称与发言次数。默认列：`uid, name, role, messages`。`--fields` 可选 `group_nick, alias, aliases, is_owner, is_bot, all`。`count` 为截断前真实匹配总数；发言次数忽略已撤回与系统消息。
+列出群成员、群昵称与发言次数，并保留已退群的历史发言者。默认列：`uid, name, role, messages`。`--fields` 可选 `group_nick, alias, aliases, is_owner, is_bot, all`。`count` 为截断前真实匹配总数；发言次数忽略已撤回与系统消息，历史发言者的计数由可见消息推导保留。
 
 | 参数 | 说明 |
 |---|---|
@@ -380,7 +380,7 @@ dingtalk-reader message g123 12345 --full
 
 快照会记录同步时的账号 UID；显式指定 `--uid`（或 `DINGTALK_UID`）且与快照不一致时，读取命令以退出码 1 结束，输出 `UID_MISMATCH` 并提示先重新 `sync`。
 
-`sync` 会比较 `dingtalk.db` 与 `dingtalk.db-wal` 的大小、修改时间及快照 `meta.source_fingerprint`；未变化时直接短路，输出 `status: unchanged`、`skipped: true` 并退出 0。
+`sync` 会比较 `dingtalk.db` 与 `dingtalk.db-wal` 的大小、修改时间及快照 `meta.source_fingerprint`；未变化且快照携带当前 `meta.projection_version` 时直接短路，输出 `status: unchanged`、`skipped: true` 并退出 0。
 
 ## 全局参数
 

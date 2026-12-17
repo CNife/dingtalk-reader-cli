@@ -31,7 +31,10 @@ ael.Operation(ref.component("snapshot"), "build") {
     pre = ["调用方已解密并完成 WAL 页大小、校验和与完整性验证。"]
     post = [
         "输出快照文件权限 0600，包含 7 张公开表与基础索引。"
-        "meta 记录 schema_version、uid、source_fingerprint、source_dir、synced_at_ms、latest_message_ms。"
+        "meta 记录 schema_version、projection_version、uid、source_fingerprint、source_dir、synced_at_ms、latest_message_ms。"
+        "latest_message_ms 按排除已撤回消息后的可见消息取最大时间，与读取层 status 口径一致。"
+        "group_members 只写入当前群成员，历史发言者不计入当前成员关系。"
+        "图片与附件记录保留候选本地路径，供读取层按当前可用文件重新选择。"
         "校验失败时删除半成品并返回错误。"
     ]
     errors = {

@@ -335,11 +335,25 @@ func (v *Vault) lockPath() string {
 	return filepath.Join(v.dataDir, "writer.lock.sqlite")
 }
 
-func (v *Vault) loadState() state {
+func (v *Vault) readState() (state, error) {
 	var s state
 	b, err := os.ReadFile(v.statePath())
-	if err == nil {
-		json.Unmarshal(b, &s)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return s, nil
+		}
+		return s, err
+	}
+	if err := json.Unmarshal(b, &s); err != nil {
+		return state{}, err
+	}
+	return s, nil
+}
+
+func (v *Vault) loadState() state {
+	s, err := v.readState()
+	if err != nil {
+		return state{}
 	}
 	return s
 }
@@ -365,7 +379,11 @@ func (v *Vault) saveState() error {
 	if err := writePrivateFile(tmp, b); err != nil {
 		return err
 	}
-	return os.Rename(tmp, v.statePath())
+	if err := os.Rename(tmp, v.statePath()); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func (v *Vault) publish(path, uid string) error {
@@ -377,7 +395,11 @@ func (v *Vault) publish(path, uid string) error {
 	if err := writePrivateFile(tmp, b); err != nil {
 		return err
 	}
-	return os.Rename(tmp, v.pointerPath())
+	if err := os.Rename(tmp, v.pointerPath()); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func (v *Vault) cleanup() {
@@ -429,6 +451,11 @@ func (v *Vault) Sync(force bool) (*SyncResult, error) {
 		return nil, err
 	}
 	defer unlock()
+	st, err := v.readState()
+	if err != nil {
+		return nil, fmt.Errorf("读取同步状态失败：%w", err)
+	}
+	v.state = st
 	v.cleanup()
 	dir, uid, err := v.resolve()
 	if err != nil {
@@ -442,6 +469,7 @@ func (v *Vault) Sync(force bool) (*SyncResult, error) {
 	curPath, curUID, curErr := v.Current()
 	if !force && curErr == nil && curUID == uid {
 		if meta, merr := snapshot.ReadMeta(curPath); merr == nil && snapshot.ValidateMeta(meta) == nil &&
+			meta[snapshot.MetaProjectionVersion] == snapshot.ProjectionVersion &&
 			meta[snapshot.MetaSourceFingerprint] == fp && meta[snapshot.MetaUID] == uid {
 			if v.state.Fingerprint != fp || v.state.Snapshot != filepath.Base(curPath) {
 				if stats, serr := inspectSnapshot(curPath); serr == nil {
@@ -482,11 +510,7 @@ func (v *Vault) Sync(force bool) (*SyncResult, error) {
 		removeSnapshot(res.path)
 		return nil, err
 	}
-	if err := v.publish(res.path, uid); err != nil {
-		removeSnapshot(res.path)
-		return nil, err
-	}
-	v.cleanup()
+	prevState := v.state
 	v.state = state{
 		Fingerprint:   res.fingerprint,
 		Snapshot:      filepath.Base(res.path),
@@ -497,8 +521,20 @@ func (v *Vault) Sync(force bool) (*SyncResult, error) {
 		SyncedAt:      res.syncedAt,
 	}
 	if err := v.saveState(); err != nil {
+		v.state = prevState
+		removeSnapshot(res.path)
 		return nil, err
 	}
+	if err := v.publish(res.path, uid); err != nil {
+		v.state = prevState
+		restoreErr := v.saveState()
+		removeSnapshot(res.path)
+		if restoreErr != nil {
+			return nil, fmt.Errorf("%w；恢复同步状态失败：%v", err, restoreErr)
+		}
+		return nil, err
+	}
+	v.cleanup()
 	slog.Debug("解密完成", "duration_ms", time.Since(start).Milliseconds(), "wal_frames", res.walFrames,
 		"conversations", stats.conversations, "users", stats.users)
 	return &SyncResult{

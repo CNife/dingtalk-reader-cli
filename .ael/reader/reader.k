@@ -5,7 +5,7 @@ import ael.ref
 ael.Component("reader") {
     runtime = "in_process_go_package"
     title = "只读查询层"
-    statement = "把明文快照当作只读 SQLite 库，提供会话、消息（含按 (cid, mid) 单条查询、引用链与邻近消息）、联系人、群成员、搜索、未读查询，以及 schema 自省与四层只读护栏的 sql 逃生舱。"
+    statement = "把明文快照当作只读 SQLite 库，提供会话、消息（含按 (cid, mid) 单条查询、引用链与邻近消息）、联系人、群成员、搜索、未读查询，以及 schema 自省与四层只读护栏的 sql 逃生舱，并在读取边界按当前可用文件重新选择图片与附件候选。"
     uses = [
         ael.Use(ref.component("sqlitex")) {
             purpose = "以只读 immutable 模式打开快照。"
@@ -73,6 +73,7 @@ ael.Operation(ref.component("reader"), "messages") {
         "--around 锚点在存在且可见（受 include-recalled 控制）时始终保留在结果窗口内，--no-bots 等过滤仅作用于前后邻近消息。"
         "--content-type 与现有过滤条件正交组合；--around 时仅过滤邻近消息，显式锚点不因类型不符被滤除。"
         "--around 支持 --before-count/--after-count（0..50），未传一侧沿用 --context 且与显式 --context 互斥；--quote-chain 在锚点行附加沿 (quote_cid, quote_mid) 向上展开的引用链，内置已访问集合防环与默认深度 10，缺失目标自然终止。"
+        "图片与附件候选按读取时本地文件可用性重新选择，不依赖同步时的选择。"
     ]
     errors = {
         InvalidQuery = "around 缺少 cid、参数互斥或 --from 晚于 --to 时返回。"
@@ -89,6 +90,7 @@ ael.Operation(ref.component("reader"), "search") {
         "多个参数按 AND 过滤，引号包裹的参数作为精确短语。"
         "结果可按会话、类型、时间、发送者与提及继续过滤。"
         "--content-type 按 content_kind 枚举过滤；--fallback or 仅在严格 AND 零命中时重试 OR 并在结果标注 fallback；N>0 时每条命中内联同会话前后 N 条邻近消息。"
+        "命中消息的图片与附件候选同样按读取时本地文件可用性重新选择。"
     ]
     errors = {
         InvalidQuery = "过滤条件互斥或时间无法解析时返回。"
@@ -103,6 +105,7 @@ ael.Operation(ref.component("reader"), "unread") {
     post = [
         "排序为 @我、单聊、群聊、机器人，同级按最后活跃时间倒序。"
         "每个会话最多返回请求的正文条数，不修改未读计数。"
+        "未读正文的图片与附件候选同样按读取时本地文件可用性重新选择。"
     ]
     errors = {
         QueryError = "SQLite 查询失败时返回。"
@@ -114,7 +117,7 @@ ael.Operation(ref.component("reader"), "contacts") {
     statement = "按姓名、昵称、拼音、别名或 UID 过滤联系人，返回 limit/offset 截断前的真实匹配总数与当前页列表。"
     post = [
         "total 在应用 limit/offset 前统计，受关键词与机器人过滤影响。"
-        "结果包含共同群、别名与别名列表。"
+        "结果包含共同群、别名与别名列表；共同群与群数量只统计当前群成员关系，历史发言者不计入。"
     ]
     errors = {
         QueryError = "SQLite 查询失败时返回。"
@@ -127,7 +130,7 @@ ael.Operation(ref.component("reader"), "members") {
     pre = ["仅群聊会话支持成员查询。"]
     post = [
         "total 在应用 limit/offset 前统计，受关键词过滤影响。"
-        "发言次数忽略已撤回与系统消息。"
+        "发言次数忽略已撤回与系统消息；已退群的历史发言者仍列出，其发言次数由 messages 表推导保留。"
     ]
     errors = {
         InvalidQuery = "传入非群聊会话时返回参数错误。"
@@ -142,6 +145,7 @@ ael.Operation(ref.component("reader"), "message") {
         "命中时返回完整结构化消息与元数据。"
         "指定 (cid, mid) 不存在时返回 ErrNotFound。"
         "--quote-chain 沿 (quote_cid, quote_mid) 递归向上展开引用链，内置已访问集合防环与默认深度 10，不发明向下分支。"
+        "图片与附件候选同样按读取时本地文件可用性重新选择。"
     ]
     errors = {
         NotFound = "指定会话与消息不存在时返回 ErrNotFound。"

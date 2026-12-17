@@ -38,6 +38,12 @@ var contentTypeNames = map[int64]string{
 	CTSchedule: "日程", CTInteractiveCard: "互动卡片", CTMiniAppCard: "小程序卡片", CTContact: "名片", CTQuote: "引用消息",
 }
 
+type storedCandidate struct {
+	URL        string `json:"url,omitempty"`
+	LocalPath  string `json:"local_path,omitempty"`
+	IsOriginal bool   `json:"is_original,omitempty"`
+}
+
 type attachment struct {
 	Type           int64  `json:"type"`
 	URL            string `json:"url"`
@@ -49,22 +55,24 @@ type attachment struct {
 	LocalPath      string `json:"local_path,omitempty"`
 	Markdown       string `json:"markdown,omitempty"`
 	Description    string `json:"description,omitempty"`
+	candidates     []string
 }
 
 type storedAttachment struct {
-	Kind           string `json:"kind,omitempty"`
-	Type           int64  `json:"type,omitempty"`
-	URL            string `json:"url,omitempty"`
-	Size           int64  `json:"size,omitempty"`
-	Filename       string `json:"filename,omitempty"`
-	FileSize       int64  `json:"file_size,omitempty"`
-	FileType       string `json:"file_type,omitempty"`
-	LocalAvailable *bool  `json:"local_available,omitempty"`
-	LocalPath      string `json:"local_path,omitempty"`
-	Markdown       string `json:"markdown,omitempty"`
-	Description    string `json:"description,omitempty"`
-	Cached         bool   `json:"cached,omitempty"`
-	IsOriginal     bool   `json:"is_original,omitempty"`
+	Kind           string            `json:"kind,omitempty"`
+	Type           int64             `json:"type,omitempty"`
+	URL            string            `json:"url,omitempty"`
+	Size           int64             `json:"size,omitempty"`
+	Filename       string            `json:"filename,omitempty"`
+	FileSize       int64             `json:"file_size,omitempty"`
+	FileType       string            `json:"file_type,omitempty"`
+	LocalAvailable *bool             `json:"local_available,omitempty"`
+	LocalPath      string            `json:"local_path,omitempty"`
+	Markdown       string            `json:"markdown,omitempty"`
+	Description    string            `json:"description,omitempty"`
+	Cached         bool              `json:"cached,omitempty"`
+	IsOriginal     bool              `json:"is_original,omitempty"`
+	Candidates     []storedCandidate `json:"candidates,omitempty"`
 }
 
 type image struct {
@@ -73,6 +81,7 @@ type image struct {
 	Cached     bool   `json:"cached"`
 	LocalPath  string `json:"local_path"`
 	IsOriginal bool   `json:"is_original"`
+	candidates []storedCandidate
 }
 
 type imageInfo struct {
@@ -758,13 +767,12 @@ func fileExists(p string) bool {
 }
 
 func resolveLocal(a *attachment, candidates ...string) {
-	for _, p := range candidates {
-		if p == "" || strings.HasPrefix(p, `\\`) {
-			continue
-		}
-		if a.LocalPath == "" {
-			a.LocalPath = p
-		}
+	list := collectCandidates(candidates...)
+	a.candidates = list
+	if len(list) > 0 {
+		a.LocalPath = list[0]
+	}
+	for _, p := range list {
 		if fileExists(p) {
 			a.LocalPath = p
 			a.LocalAvailable = new(true)
@@ -774,7 +782,20 @@ func resolveLocal(a *attachment, candidates ...string) {
 	a.LocalAvailable = new(false)
 }
 
-func decodeAttachment(att, ext, rowExt map[string]any, fromColumn bool, byName map[string]string) attachment {
+func collectCandidates(candidates ...string) []string {
+	var list []string
+	seen := map[string]bool{}
+	for _, p := range candidates {
+		if p == "" || strings.HasPrefix(p, `\\`) || seen[p] {
+			continue
+		}
+		seen[p] = true
+		list = append(list, p)
+	}
+	return list
+}
+
+func decodeAttachment(att, ext, rowExt map[string]any, fromColumn bool, byName map[string]string, matchedContent map[string]any) attachment {
 	a := attachment{Type: sqlitex.Int(att["type"]), URL: sqlitex.Str(att["url"]), Size: sqlitex.Int(att["size"])}
 	a.Filename = firstNonEmpty(sqlitex.Str(ext["f_name"]), sqlitex.Str(rowExt["sp_fName"]))
 	if a.Filename != "" || (fromColumn && (a.Type == CTFile || a.Type == CTFileCard || a.Type == CTCloudFile)) {
@@ -783,7 +804,13 @@ func decodeAttachment(att, ext, rowExt map[string]any, fromColumn bool, byName m
 			a.FileSize = sqlitex.Int(rowExt["sp_fSize"])
 		}
 		a.FileType = firstNonEmpty(sqlitex.Str(ext["f_type"]), sqlitex.Str(ext["content_type"]), sqlitex.Str(ext["type"]))
-		resolveLocal(&a, sqlitex.Str(ext["path"]), sqlitex.Str(att["filepath"]), byName[a.Filename])
+		candidates := []string{sqlitex.Str(ext["path"]), sqlitex.Str(att["filepath"])}
+		if matchedContent != nil {
+			cext := asMap(matchedContent["extension"])
+			candidates = append(candidates, sqlitex.Str(cext["path"]), sqlitex.Str(matchedContent["filepath"]))
+		}
+		candidates = append(candidates, byName[a.Filename])
+		resolveLocal(&a, candidates...)
 	}
 	if md := sqlitex.Str(ext["markdown"]); md != "" {
 		a.Markdown = md
@@ -794,24 +821,56 @@ func decodeAttachment(att, ext, rowExt map[string]any, fromColumn bool, byName m
 	return a
 }
 
+func contentAttachmentName(cam map[string]any) string {
+	cext := asMap(cam["extension"])
+	return firstNonEmpty(sqlitex.Str(cext["f_name"]), sqlitex.Str(cam["filename"]))
+}
+
+func attachmentURLConflict(rawURL, camURL string) bool {
+	return rawURL != "" && camURL != "" && rawURL != camURL
+}
+
+func attachmentNameConflict(rawName, camName string) bool {
+	return rawName != "" && camName != "" && rawName != camName
+}
+
 func matchContentAttachment(att, ext map[string]any, index int, contentAtts []any) map[string]any {
 	if len(contentAtts) == 0 {
 		return nil
 	}
 	url := sqlitex.Str(att["url"])
 	name := firstNonEmpty(sqlitex.Str(ext["f_name"]), sqlitex.Str(att["filename"]))
-	for _, item := range contentAtts {
-		cam := asMap(item)
-		cext := asMap(cam["extension"])
-		if url != "" && sqlitex.Str(cam["url"]) == url {
-			return cext
+	if url != "" {
+		for _, item := range contentAtts {
+			cam := asMap(item)
+			if sqlitex.Str(cam["url"]) == url {
+				return cam
+			}
 		}
-		if name != "" && firstNonEmpty(sqlitex.Str(cext["f_name"]), sqlitex.Str(cam["filename"])) == name {
-			return cext
+	}
+	if name != "" {
+		var matches []map[string]any
+		for _, item := range contentAtts {
+			cam := asMap(item)
+			if contentAttachmentName(cam) != name || attachmentURLConflict(url, sqlitex.Str(cam["url"])) {
+				continue
+			}
+			matches = append(matches, cam)
+		}
+		if len(matches) == 1 {
+			return matches[0]
+		}
+		if len(matches) > 1 {
+			return nil
 		}
 	}
 	if index >= 0 && index < len(contentAtts) {
-		return asMap(asMap(contentAtts[index])["extension"])
+		cam := asMap(contentAtts[index])
+		if attachmentURLConflict(url, sqlitex.Str(cam["url"])) ||
+			attachmentNameConflict(name, contentAttachmentName(cam)) {
+			return nil
+		}
+		return cam
 	}
 	return nil
 }
@@ -820,6 +879,7 @@ func parseAttachments(raw string, content, rowExt map[string]any) []attachment {
 	out := []attachment{}
 	contentAtts, _ := content["attachments"].([]any)
 	byName := map[string]string{}
+	ambiguousNames := map[string]bool{}
 	for _, ca := range contentAtts {
 		cam := asMap(ca)
 		ext := asMap(cam["extension"])
@@ -828,8 +888,15 @@ func parseAttachments(raw string, content, rowExt map[string]any) []attachment {
 			name = sqlitex.Str(cam["filename"])
 		}
 		if fp := sqlitex.Str(cam["filepath"]); name != "" && fp != "" {
-			byName[name] = fp
+			if old, ok := byName[name]; ok && old != fp {
+				ambiguousNames[name] = true
+			} else {
+				byName[name] = fp
+			}
 		}
+	}
+	for name := range ambiguousNames {
+		delete(byName, name)
 	}
 
 	if raw != "" {
@@ -838,7 +905,9 @@ func parseAttachments(raw string, content, rowExt map[string]any) []attachment {
 			for i, item := range list {
 				att := asMap(item)
 				ext := asMap(att["extension"])
-				if cext := matchContentAttachment(att, ext, i, contentAtts); cext != nil {
+				matched := matchContentAttachment(att, ext, i, contentAtts)
+				if matched != nil {
+					cext := asMap(matched["extension"])
 					if sqlitex.Str(ext["markdown"]) == "" {
 						ext["markdown"] = sqlitex.Str(cext["markdown"])
 					}
@@ -846,7 +915,7 @@ func parseAttachments(raw string, content, rowExt map[string]any) []attachment {
 						ext["desc"] = sqlitex.Str(cext["desc"])
 					}
 				}
-				out = append(out, decodeAttachment(att, ext, rowExt, true, byName))
+				out = append(out, decodeAttachment(att, ext, rowExt, true, byName, matched))
 			}
 		}
 	}
@@ -855,7 +924,7 @@ func parseAttachments(raw string, content, rowExt map[string]any) []attachment {
 		for _, item := range contentAtts {
 			att := asMap(item)
 			ext := asMap(att["extension"])
-			out = append(out, decodeAttachment(att, ext, rowExt, false, nil))
+			out = append(out, decodeAttachment(att, ext, rowExt, false, nil, nil))
 		}
 	}
 	return out

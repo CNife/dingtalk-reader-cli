@@ -577,8 +577,12 @@ func (p *projector) richTextText(cid string, content map[string]any, fallback st
 }
 
 func (p *projector) imageInfo(cid string, mid int64, blurredPath string) *imageInfo {
+	type imageCandidateEntry struct {
+		img        *image
+		isOriginal bool
+	}
+	type pair struct{ entries []imageCandidateEntry }
 	info := &imageInfo{Images: []image{}}
-	type pair struct{ orig, thumb *image }
 	var order []string
 	byBase := map[string]*pair{}
 	rows, err := p.raw.Query(`SELECT url, local_path, image_type FROM im_image_info WHERE cid = ? AND mid = ?
@@ -609,29 +613,56 @@ func (p *projector) imageInfo(cid string, mid int64, blurredPath string) *imageI
 				order = append(order, base)
 			}
 			img := &image{FileSize: size, URL: u, Cached: cached, LocalPath: lpStr}
-			if isThumb {
-				pr.thumb = img
-			} else {
-				pr.orig = img
-			}
+			pr.entries = append(pr.entries, imageCandidateEntry{img: img, isOriginal: !isThumb})
 		}
 		rows.Close()
 	}
 	for _, b := range order {
 		pr := byBase[b]
-		img := pr.orig
-		if img == nil || (!img.Cached && pr.thumb != nil && pr.thumb.Cached) {
-			img = pr.thumb
+		var candidates []storedCandidate
+		var cachedOrig, cachedThumb, firstOrig *image
+		for _, e := range pr.entries {
+			candidates = append(candidates, storedCandidate{
+				URL: e.img.URL, LocalPath: e.img.LocalPath, IsOriginal: e.isOriginal,
+			})
+			if e.isOriginal {
+				if firstOrig == nil {
+					firstOrig = e.img
+				}
+				if e.img.Cached && cachedOrig == nil {
+					cachedOrig = e.img
+				}
+			} else if e.img.Cached && cachedThumb == nil {
+				cachedThumb = e.img
+			}
 		}
-		if img == pr.orig {
-			img.IsOriginal = true
+		var selected *image
+		selectedOrig := false
+		switch {
+		case cachedOrig != nil:
+			selected, selectedOrig = cachedOrig, true
+		case cachedThumb != nil:
+			selected = cachedThumb
+		case firstOrig != nil:
+			selected, selectedOrig = firstOrig, true
+		case len(pr.entries) > 0:
+			selected = pr.entries[0].img
 		}
-		info.Images = append(info.Images, *img)
+		if selected == nil {
+			continue
+		}
+		img := *selected
+		img.IsOriginal = selectedOrig
+		img.candidates = candidates
+		info.Images = append(info.Images, img)
 	}
 	if len(info.Images) == 0 {
 		if blurredPath != "" {
 			if st, err := os.Stat(blurredPath); err == nil && st.Size() > 500 {
-				info.Images = append(info.Images, image{FileSize: st.Size(), Cached: true, LocalPath: blurredPath})
+				info.Images = append(info.Images, image{
+					FileSize: st.Size(), Cached: true, LocalPath: blurredPath,
+					candidates: []storedCandidate{{LocalPath: blurredPath}},
+				})
 			}
 		}
 	}
@@ -799,21 +830,27 @@ func nullableText(s string) any {
 func storedAttachments(m *projectedMessage) any {
 	var list []storedAttachment
 	for _, a := range m.Attachments {
-		list = append(list, storedAttachment{
+		sa := storedAttachment{
 			Type: a.Type, URL: a.URL, Size: a.Size, Filename: a.Filename,
 			FileSize: a.FileSize, FileType: a.FileType, LocalAvailable: a.LocalAvailable,
 			LocalPath: a.LocalPath, Markdown: a.Markdown, Description: a.Description,
-		})
+		}
+		for _, p := range a.candidates {
+			sa.Candidates = append(sa.Candidates, storedCandidate{LocalPath: p})
+		}
+		list = append(list, sa)
 	}
 	if m.ImageInfo != nil {
 		if len(m.ImageInfo.Images) == 0 {
 			list = append(list, storedAttachment{Kind: "image_info"})
 		}
 		for _, img := range m.ImageInfo.Images {
-			list = append(list, storedAttachment{
+			sa := storedAttachment{
 				Kind: "image", URL: img.URL, FileSize: img.FileSize,
 				Cached: img.Cached, LocalPath: img.LocalPath, IsOriginal: img.IsOriginal,
-			})
+			}
+			sa.Candidates = append(sa.Candidates, img.candidates...)
+			list = append(list, sa)
 		}
 	}
 	if len(list) == 0 {
@@ -985,7 +1022,7 @@ func Build(rawPath, outPath, uid, sourceDir, fingerprint string) (*BuildResult, 
 				row[strings.ToLower(c)] = vals[i]
 			}
 			m := p.projectRow(row)
-			if m.CreatedAt > latestAll {
+			if !m.IsRecalled && m.CreatedAt > latestAll {
 				latestAll = m.CreatedAt
 			}
 			if _, err := stmtMsg.Exec(
@@ -1024,8 +1061,8 @@ func Build(rawPath, outPath, uid, sourceDir, fingerprint string) (*BuildResult, 
 			}
 			if !m.IsRecalled && !m.IsSystem {
 				if c := p.convByID[m.CID]; c != nil && c.Type == "group" && m.SenderID != 0 {
-					gm := addMember(m.CID, m.SenderID, "", "", false)
-					if gm != nil {
+					key := m.CID + "\x00" + strconv.FormatInt(m.SenderID, 10)
+					if gm := groupMembers[key]; gm != nil {
 						gm.MessageCount++
 						if m.CreatedAt > gm.LastMessageAt {
 							gm.LastMessageAt = m.CreatedAt
@@ -1067,6 +1104,7 @@ func Build(rawPath, outPath, uid, sourceDir, fingerprint string) (*BuildResult, 
 	syncedAt := time.Now().UnixMilli()
 	meta := map[string]string{
 		MetaSchemaVersion:     SchemaVersion,
+		MetaProjectionVersion: ProjectionVersion,
 		MetaUID:               uid,
 		MetaSourceFingerprint: fingerprint,
 		MetaSourceDir:         sourceDir,

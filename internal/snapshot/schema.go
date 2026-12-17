@@ -10,9 +10,11 @@ import (
 )
 
 const SchemaVersion = "1"
+const ProjectionVersion = "1"
 
 const (
 	MetaSchemaVersion     = "schema_version"
+	MetaProjectionVersion = "projection_version"
 	MetaUID               = "uid"
 	MetaSourceFingerprint = "source_fingerprint"
 	MetaSourceDir         = "source_dir"

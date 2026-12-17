@@ -58,6 +58,7 @@ ael.Operation(ref.component("cli"), "sync") {
     effects = { has = ["io", "blocking"] }
     post = [
         "成功时输出 skipped、耗时、WAL 帧数与库内统计；无变化时输出 status: unchanged、skipped: true 并返回 0。"
+        "latest_message_at 与 status/首页一致，按排除已撤回消息后的最新可见消息时间输出。"
         "无账号、数据目录重叠或解密失败时返回对应错误与退出码 1。"
     ]
     errors = {
