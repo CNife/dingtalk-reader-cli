@@ -17,6 +17,8 @@
 - 会话与消息查询：`conversations` 支持关键词、类型、项目群、机器人、未读、待回复、置顶、活跃时间与归档过滤；`unread` 提供未读正文速览；`messages` 支持省略 cid 的跨会话消息流、`--group-by-conv` 分组与 `--around` 上下文跳转；`message <cid> <mid>` 读取单条详情（含撤回标注与完整结构化元数据）。
 - 联系人检索：`contacts` 按姓名、昵称、拼音、别名或 UID 查询联系人及共同群；`members` 列出群成员、群昵称与历史发言次数；两者返回截断前真实匹配总数；`messages` / `search` 的 `--sender` 支持同样的匹配。
 - 全库搜索：多个词按 AND 匹配，引号包裹为精确短语；结果可再按会话、类型、时间、发送者与提及过滤。
+- 只读自省与逃生舱：`schema [table]` 列出 7 张公开表的用途、行数与单表结构/索引/示例；`sql "<SELECT/WITH>"` 在四层只读护栏下执行单条查询，纯 TOON 输出 `count/columns[]/rows[]/truncated/stale/help[]`。
+- 查询接口补全：`search` 支持 `--context 0..6` 内联邻近消息、`--fallback or` 零命中放宽与 `--content-type` 类型过滤；`messages` 支持 `--content-type`、非对称 `--before-count`/`--after-count` 与 `--quote-chain` 引用链；`message` 支持 `--quote-chain`。
 - `status` 只读查看快照路径、账号 UID、同步时间、最新消息时间、未读聚合与会话/用户/消息计数，并只读检查源目录数据库/WAL 文件元数据以判断快照是否过期。
 - 保留已验证的富文本、图片缓存状态、文件、卡片与交互卡片链接渲染；已撤回状态在 `flags` 标注。`--format` 已移除，显式误传会返回退出码 2 并提示改用纯 TOON。
 - 不联网，不解密 `calendar_v2.db`；刻意不实现 `update` 自更新命令。
@@ -77,6 +79,8 @@ dingtalk-reader [全局参数] <命令> [参数]
 | `messages` | 读取消息：单会话或跨会话消息流，可跳转上下文与分组 |
 | `search` | 全库搜索（多词 AND、引号短语） |
 | `message` | 读取指定 `<cid>` `<mid>` 的单条消息详情 |
+| `schema` | 查看公开表清单、字段、约束、索引与示例 |
+| `sql` | 执行单条只读 `SELECT`/`WITH` 查询 |
 | `version` | 输出版本号（`--verbose` 输出详细构建单行） |
 | `help [命令]` | 查看帮助 |
 
@@ -226,6 +230,9 @@ dingtalk-reader messages [<cid>] [参数]
 | `--mentions-all` | 只看 @所有人 的消息 |
 | `--around MID` | 以指定消息为中心取前后上下文，必须同时给出 `<cid>`；默认 1000 字截断 |
 | `--context N` | `--around` 的前后条数，默认 5；`0` 表示只取该条 |
+| `--before-count N` / `--after-count N` | `--around` 的非对称窗口条数（0–50）；未传的一侧沿用 `--context`，与显式 `--context` 互斥 |
+| `--content-type LIST` | 按 `messages.content_kind` 枚举过滤，逗号分隔；`--around` 模式下仅过滤邻近消息，不滤除显式锚点 |
+| `--quote-chain` | 仅用于 `--around`：在锚点消息行上附加 `quote_chain[]`，沿 `(quote_cid, quote_mid)` 向上展开引用链 |
 | `--no-bots` | 排除机器人会话与机器人发送的消息；用于 `--around` 时只过滤前后邻近消息，锚点始终保留 |
 | `--include-recalled` | 包含已撤回消息（默认过滤）；用 `--around` 时同样生效 |
 | `--group-by-conv` | 按会话分组：单聊 > 有 @我 的群 > 我参与发言的群 > 项目群 > 普通群，同级按组内最新消息时间倒序 |
@@ -234,7 +241,7 @@ dingtalk-reader messages [<cid>] [参数]
 | `--full` | 不截断正文 |
 | `--sync` | 先同步再读 |
 
-`--date` 与 `--from` / `--to` 互斥；`--from` 晚于 `--to` 时返回 `VALIDATION_ERROR`（退出码 2），不再静默互换。`--around` 与 `--date` / `--from` / `--to` / `--sender` / `--mentions-me` / `--mentions-all` / `--group-by-conv` 互斥，且不应用 `--limit` / `--offset`；显式锚点只要存在且可见（受 `--include-recalled` 控制）就始终保留，`--no-bots` 等过滤仅作用于前后邻近消息。`--group-by-conv` 分组输出 `groups[]`（含 `cid, kind, title, count, messages[]`）。
+`--date` 与 `--from` / `--to` 互斥；`--from` 晚于 `--to` 时返回 `VALIDATION_ERROR`（退出码 2），不再静默互换。`--around` 与 `--date` / `--from` / `--to` / `--sender` / `--mentions-me` / `--mentions-all` / `--group-by-conv` 互斥，且不应用 `--limit` / `--offset`；显式锚点只要存在且可见（受 `--include-recalled` 控制）就始终保留，`--no-bots` / `--content-type` 等过滤仅作用于前后邻近消息。`--before-count` / `--after-count` 仅用于 `--around`，与 `--context` 显式互斥，拒绝负数与超过 50 的值。`--group-by-conv` 分组输出 `groups[]`（含 `cid, kind, title, count, messages[]`）。
 
 ### search
 
@@ -248,6 +255,7 @@ dingtalk-reader search <词...> [参数]
 |---|---|
 | `--cid CID` | 只搜指定会话 |
 | `--type single\|group` | 只搜单聊或群聊 |
+| `--content-type LIST` | 按 `messages.content_kind` 枚举过滤：`text,rich,image,file,card,quote,forward,media,contact,schedule,system,other`；非法值退出码 2 并列出全部合法值 |
 | `--no-bots` | 排除机器人会话与机器人发送的消息 |
 | `--from T` / `--to T` | 起始时间（含）/ 结束时间（不含） |
 | `--sender S` | 发送者姓名、别名、昵称、拼音或 UID |
@@ -256,18 +264,38 @@ dingtalk-reader search <词...> [参数]
 | `--limit N` / `--offset N` | 默认 50 / 0；`--limit 0` 表示不限制 |
 | `--fields LIST` | 追加字段：`sender_id, content_type, created_at, quote, card, attachments, images, reactions, at_ids, flags, all` |
 | `--snippet-chars N` | 未传 `--full` 时的居中片段长度，默认 300，合法范围 1–2000 |
+| `--context N` | 每条命中内联返回同会话前后 N 条邻近消息 `context[]`；整数 0–6，默认 0 |
+| `--fallback or` | 多个词且严格 AND 命中为 0 时放宽为 OR 重试；触发时顶层输出 `fallback: or` |
 | `--full` | 不截断正文 |
 | `--sync` | 先同步再读 |
 
 ### message
 
 ```sh
-dingtalk-reader message <cid> <mid> [--full] [--sync]
+dingtalk-reader message <cid> <mid> [--full] [--quote-chain] [--sync]
 ```
 
 按 `(cid, mid)` 直接读取单条消息详情，不过滤机器人与已撤回消息；撤回标注在 `flags`。
 
-默认字段：`mid, cid, conv, at, sender, text`。正文默认 1000 字截断，`--full` 输出全文并省略 `help[]`（新鲜快照下自包含）。按需展示完整结构化元数据：`flags`、`quote`、`card`、`attachments`、`images`、`reactions`、`media`、`contact`、`ding`、`at_ids`。消息不存在时返回 `NOT_FOUND` 与退出码 1，并在 `help[]` 给出 `messages <cid> --around <mid>` / `message <cid> <mid> --sync` 模板。
+默认字段：`mid, cid, conv, at, sender, text`。正文默认 1000 字截断，`--full` 输出全文并省略 `help[]`（新鲜快照下自包含）。按需展示完整结构化元数据：`flags`、`quote`、`card`、`attachments`、`images`、`reactions`、`media`、`contact`、`ding`、`at_ids`。`--quote-chain` 沿 `(quote_cid, quote_mid)` 递归向上展开引用链并输出 `quote_chain[]`（从最早祖先到直接引用，内置已访问集合防环、默认最多 10 层，缺失引用自然终止）。消息不存在时返回 `NOT_FOUND` 与退出码 1，并在 `help[]` 给出 `messages <cid> --around <mid>` / `message <cid> <mid> --sync` 模板。
+
+### schema
+
+```sh
+dingtalk-reader schema [table]
+```
+
+不带参数时输出 `tables[]`，按 `meta、conversations、users、group_members、messages、message_mentions、message_links` 列出每张公开表的 `name`、`purpose` 与 `rows`（行数）。带表名时输出该表的 `table`、`purpose`、`rows`、`columns[]`（`name, type, not_null, default, primary_key`）、`indexes[]`（`name, unique, columns[]`）与 2 条 `examples[]`（常用只读 SQL）。未知表名在触碰 vault/SQLite 前返回 `VALIDATION_ERROR`（退出码 2）并列出可用表；尚无快照返回 `NO_SNAPSHOT`（退出码 3）。
+
+### sql
+
+```sh
+dingtalk-reader sql "<SELECT/WITH>" [--param V]... [--limit N] [--full] [--sync]
+```
+
+执行单条只读 `SELECT` / `WITH` 查询并输出 `count`、`columns[]`、`rows[]`、`truncated`、`stale`（仅快照过期时）、`help[]`。`--param V` 可重复，按 `?` 位置安全绑定；`--limit N` 默认 200、合法范围 1–1000；`--full` 关闭单元格 300 rune 截断；`--sync` 先同步再读。
+
+四层只读护栏：① 词法前缀必须为 `SELECT` 或 `WITH`（拒绝语句级 `PRAGMA`，允许 `pragma_table_info(...)` 表值函数）；② Prepare 期 SQLite Authorizer Denylist 拒绝写、DDL、`ATTACH`/`DETACH`、`SAVEPOINT`、`REINDEX`、`ANALYZE` 等动作（不靠关键字正则，`SELECT 'update delete'` 等字面量可正常通过）；③ 强校验单语句，仅允许分号后的尾部空白与注释；④ 固定 `mode=ro&immutable=1` 不可变只读连接并带 15 秒查询超时。越权、多语句、参数数量不匹配、结果列名重复（需为每列设置唯一别名）与 SQL 语法错误均在触碰快照前或 Prepare/执行阶段以 `VALIDATION_ERROR`（退出码 2）返回，不修改快照。
 
 ### version 与 help
 
@@ -344,7 +372,7 @@ dingtalk-reader message g123 12345 --full
 
 ## 同步策略
 
-读取命令（`conversations` / `unread` / `contacts` / `members` / `messages` / `search` / `message`）默认只读打开已有快照与数据目录，不创建数据目录，也不触发解密；需要实时数据时显式加 `--sync`。尚无快照且未加 `--sync` 时，命令向 stdout 输出 `NO_SNAPSHOT` 并以退出码 3 结束，`help[]` 提示先执行 `dingtalk-reader sync`。
+读取命令（`conversations` / `unread` / `contacts` / `members` / `messages` / `search` / `message` / `sql`）默认只读打开已有快照与数据目录，不创建数据目录，也不触发解密；需要实时数据时显式加 `--sync`。`schema` 同样只读打开已有快照且不创建数据目录，但不支持 `--sync`。尚无快照且未加 `--sync` 时，命令向 stdout 输出 `NO_SNAPSHOT` 并以退出码 3 结束，`help[]` 提示先执行 `dingtalk-reader sync`。
 
 不加 `--sync` 的读取命令（含 `status`）会只读检查已记录源目录中数据库与 WAL 的文件元数据（大小与修改时间），不读取数据库内容也不修改文件；若源库在快照同步后发生变化，在 stdout 顶层输出 `stale: true` 并在 `help[]` 附刷新命令，stderr 保持空。
 
@@ -391,7 +419,7 @@ go test ./...
 ael check --strict
 ```
 
-端到端测试会在临时目录构造加密 V3（`user_config` 盐 + 数据库 + WAL）与 V2 夹具，运行编译产物走通首页（有/无快照、0 未读、过期）、`sync`、`status`、`conversations`、`unread`、`contacts`、`members`、`messages`、`search`、`message`、`version`、`--help`、`--fields`、截断与 `--full`、未知 flag 与错误输出、`-v`/`--format` 定向迁移提示、隐私脱敏，并覆盖规范化快照 7 张表与索引、并发 Writer Lease（等待超时 `SYNC_BUSY` 与释放恢复）、时间倒置拒绝、`--around --no-bots` 锚点保留、`search` 居中截断命中词与 `--snippet-chars`、旧格式快照提示，以及用 `toon.DecodeString` 做严格结构断言。
+端到端测试会在临时目录构造加密 V3（`user_config` 盐 + 数据库 + WAL）与 V2 夹具，运行编译产物走通首页（有/无快照、0 未读、过期）、`sync`、`status`、`conversations`、`unread`、`contacts`、`members`、`messages`、`search`、`message`、`version`、`--help`、`--fields`、截断与 `--full`、未知 flag 与错误输出、`-v`/`--format` 定向迁移提示、隐私脱敏，并覆盖规范化快照 7 张表与索引、并发 Writer Lease（等待超时 `SYNC_BUSY` 与释放恢复）、时间倒置拒绝、`--around --no-bots` 锚点保留、`search` 居中截断命中词与 `--snippet-chars`、旧格式快照提示，以及 `schema`/`sql` 只读护栏、`search` context/fallback/类型过滤、`messages` 内容类型/非对称窗口/引用链（含环路与深度截断），并用 `toon.DecodeString` 做严格结构断言。
 
 ## 许可
 

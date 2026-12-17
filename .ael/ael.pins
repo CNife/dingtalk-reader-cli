@@ -87,6 +87,15 @@
         }
       }
     },
+    "invariant.sql_readonly_sandbox": {
+      "verifier_symbols": {
+        "e2e::phase2_test::TestCLIPhase2SQLGuards": {
+          "file": "e2e/phase2_test.go",
+          "signature_hash": "537039205830c6dece4351850fb131fdac23bfeb02fad52f800fda75d9f6ed71",
+          "body_hash": "e0fe001f6de852416b2e5f979d4b2bfa9c9244d4e4e2e9fcaefad32053acfcd7"
+        }
+      }
+    },
     "invariant.wal_checksum_verified": {
       "verifier_symbols": {
         "e2e::cli_test::TestCLIWALChecksum": {
@@ -159,6 +168,22 @@
         }
       }
     },
+    "operation.cli::schema": {
+      "signatures": {
+        "cmd::dingtalk-reader::escape::commandSchema": {
+          "file": "cmd/dingtalk-reader/escape.go",
+          "signature_hash": "c52b9e3db2bf31e814a894e6c5a45686fe8ef86c72b90744c9efcdf4ec69ba2a"
+        }
+      }
+    },
+    "operation.cli::sql": {
+      "signatures": {
+        "cmd::dingtalk-reader::escape::commandSQL": {
+          "file": "cmd/dingtalk-reader/escape.go",
+          "signature_hash": "fedfa2792935f319296f60e7601999e93cb9db7b5577b87a7c887c30f9417714"
+        }
+      }
+    },
     "operation.cli::status": {
       "signatures": {
         "cmd::dingtalk-reader::commands::commandStatus": {
@@ -204,6 +229,10 @@
         "internal::reader::query::Reader::Message": {
           "file": "internal/reader/query.go",
           "signature_hash": "43478a5feacc704ed902a08837a22f49ef5fa46bcad3906083d22874c33bead6"
+        },
+        "internal::reader::query::Reader::QuoteChain": {
+          "file": "internal/reader/query.go",
+          "signature_hash": "7c3c626ac71613c177c629a6ef3bbf01b0965e7a940662d87af79a90ce41010f"
         }
       }
     },
@@ -213,9 +242,17 @@
           "file": "internal/reader/query.go",
           "signature_hash": "fbde6693e0f14e92a5a6e7f57148debcf7bb2243ecc98ad8d7e3ccf05bbe904b"
         },
+        "internal::reader::query::Reader::AroundWindow": {
+          "file": "internal/reader/query.go",
+          "signature_hash": "8fd2b346a28627e48d648f5f54468d7d7735002745e6e64769dbec57480a0e04"
+        },
         "internal::reader::query::Reader::Messages": {
           "file": "internal/reader/query.go",
           "signature_hash": "b7be306f7091f67710e0bc2feda2d8084ddc2bac37df45e7eb5aa897a16ff29a"
+        },
+        "internal::reader::query::Reader::Neighbors": {
+          "file": "internal/reader/query.go",
+          "signature_hash": "9fbea1b24a6400ce576c4cdb9a4e2dd3eede86bbb5bcc585d5251535452a4fcf"
         }
       }
     },
@@ -224,6 +261,18 @@
         "internal::reader::reader::Open": {
           "file": "internal/reader/reader.go",
           "signature_hash": "ef3e6cb91d29cd1421c2f83f32d3da0ba8ed298a64e2e940a8b888815e964069"
+        }
+      }
+    },
+    "operation.reader::schema": {
+      "signatures": {
+        "internal::reader::escape::Reader::SchemaTable": {
+          "file": "internal/reader/escape.go",
+          "signature_hash": "9a57fb8da2be7ef9e29933081b29b0b790320ec21c258f01018ecd3b3655c933"
+        },
+        "internal::reader::escape::Reader::SchemaTables": {
+          "file": "internal/reader/escape.go",
+          "signature_hash": "b640fec706c6195738b5fbfefa3abd0150abb6d12b8348d96d7565b3af69b285"
         }
       }
     },
@@ -236,6 +285,18 @@
         "internal::reader::query::Reader::SearchTerms": {
           "file": "internal/reader/query.go",
           "signature_hash": "2f83a0ea0ced3662df3d9c69aadcdcdfcb6d683407a123dd0449a53c977b427e"
+        }
+      }
+    },
+    "operation.reader::sql": {
+      "signatures": {
+        "internal::reader::escape::Reader::QuerySQL": {
+          "file": "internal/reader/escape.go",
+          "signature_hash": "888b2ad556d4191f9ba38f936eea809c3b796a997b7c63edf93481b560681a9c"
+        },
+        "internal::reader::escape::ValidateSQL": {
+          "file": "internal/reader/escape.go",
+          "signature_hash": "0bef93b65fdcd92bb14e291e14a7062359931f278f488e4581dfd3ae21d2d659"
         }
       }
     },
@@ -264,6 +325,14 @@
         "internal::snapshot::schema::ValidateMeta": {
           "file": "internal/snapshot/schema.go",
           "signature_hash": "a278644692a45816f0873b2cad6dbfaa5d6f880175191b75164ca0eadd144bab"
+        }
+      }
+    },
+    "operation.sqlitex::authorize_readonly": {
+      "signatures": {
+        "internal::sqlitex::sqlitex::InstallReadOnlyAuthorizer": {
+          "file": "internal/sqlitex/sqlitex.go",
+          "signature_hash": "3bb5b687def488bf59d8d55efc056bc10a9508ef5d9503115b182924ebc168de"
         }
       }
     },

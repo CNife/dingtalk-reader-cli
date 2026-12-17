@@ -5,7 +5,7 @@ import ael.ref
 ael.Component("cli") {
     runtime = "subprocess_cli"
     title = "命令行入口"
-    statement = "按子命令建立独立 pflag FlagSet，在触碰 vault/SQLite 前校验参数，输出纯 TOON（版本与 --help 为纯文本），并把失败以 TOON 写 stdout 与退出码映射。"
+    statement = "按子命令建立独立 pflag FlagSet，在触碰 vault/SQLite 前校验参数，输出纯 TOON（版本与 --help 为纯文本），并把失败以 TOON 写 stdout 与退出码映射；包含 schema 自省与 sql 只读逃生舱。"
     uses = [
         ael.Use(ref.component("vault")) {
             purpose = "打开数据目录、读取当前快照并执行同步。"
@@ -68,7 +68,7 @@ ael.Operation(ref.component("cli"), "sync") {
 
 ael.Operation(ref.component("cli"), "query") {
     title = "查询命令"
-    statement = "打开当前快照并执行会话、消息（含 around 与分组）、搜索、未读、联系人、群成员与单条 message 查询，输出 TOON 结果、全量 count 与上下文 help[]。"
+    statement = "打开当前快照并执行会话、消息（含 around、非对称窗口、类型过滤、引用链与分组）、搜索（含 context、fallback or、类型过滤）、未读、联系人、群成员与单条 message 查询，输出 TOON 结果、全量 count 与上下文 help[]。"
     calls = [
         ref.component("reader").operation("conversations")
         ref.component("reader").operation("messages")
@@ -87,11 +87,52 @@ ael.Operation(ref.component("cli"), "query") {
         "输出包含全量 count（受 limit/offset 截断时为 N of M total）、当前页数据与上下文 help[]。"
         "列表默认 300 rune、单条与上下文默认 1000 rune 截断；search 未传 --full 时围绕首个命中位置居中截取 --snippet-chars 窗口（默认 300，范围 1–2000，前后按需补 ... 并保留总字数提示）；--full 输出完整原文与完整结构化元数据并保留原始空白与 @ 原文；仅实际截断时附保留原查询具体条件的 --full 提示。"
         "--from 晚于 --to 返回 VALIDATION_ERROR（退出码 2）；--around 显式锚点存在且可见时始终保留，--no-bots 仅过滤前后邻近消息。"
+        "search --context 0..6 在命中行内联 context[]；--fallback or 仅 AND 零命中时放宽重试并在顶层标注 fallback: or；messages/search --content-type 按 content_kind 过滤，--around 时仅过滤邻近消息；messages --before-count/--after-count 与显式 --context 互斥且限定 0..50；message/messages --around --quote-chain 沿 (quote_cid, quote_mid) 向上展开引用链。"
         "0 命中输出带生效过滤条件的中文零结果说明；快照过期输出顶层 stale: true。"
     ]
     errors = {
         NoSnapshot = "当前指针缺失时输出 stdout TOON NO_SNAPSHOT 与退出码 3，并提示先运行 sync。"
         QueryError = "查询参数非法（含时间倒置与 --snippet-chars 越界）时返回 2；旧格式快照、NOT_FOUND 与 SQLite 等运行错误返回 1。"
+    }
+    preserves = [ref.invariant("exit_code_contract")]
+}
+
+ael.Operation(ref.component("cli"), "schema") {
+    title = "自省命令"
+    statement = "输出 7 张公开表的清单、用途与行数，或指定表的字段、约束、索引与 2 条常用只读 SQL 示例。"
+    calls = [ref.component("reader").operation("schema")]
+    effects = { has = ["io"] }
+    pre = [
+        "表名与参数在触碰 vault/SQLite 前校验，仅允许 meta、conversations、users、group_members、messages、message_mentions、message_links。"
+    ]
+    post = [
+        "无表名输出 tables[]（name、purpose、rows）与 help[]。"
+        "指定表输出 table、purpose、rows、columns[]、indexes[]、examples[] 与 help[]。"
+    ]
+    errors = {
+        ValidationError = "非法表名、多余位置参数或未知 flag 以 stdout TOON VALIDATION_ERROR 与退出码 2 返回，并列出可用表或合法参数。"
+        NoSnapshot = "尚无快照时返回 NO_SNAPSHOT 与退出码 3。"
+    }
+    preserves = [ref.invariant("exit_code_contract")]
+}
+
+ael.Operation(ref.component("cli"), "sql") {
+    title = "只读 SQL 逃生舱"
+    statement = "接受单条 SELECT/WITH 查询与 --param/--limit/--full/--sync，输出 count、columns[]、rows[]、truncated、stale 与 help[]。"
+    calls = [ref.component("reader").operation("sql")]
+    effects = { has = ["io"] }
+    pre = [
+        "SQL 前缀与单语句、--limit 范围（1..1000）与 --param 数量在触碰 vault/SQLite 前校验。"
+    ]
+    post = [
+        "成功输出 count、columns[]、rows[]、truncated 与 help[]；快照过期时附加 stale: true。"
+        "单元格默认 300 rune 截断，--full 关闭；--limit 默认 200 且硬上限 1000。"
+        "越权写/DDL/多语句/PRAGMA 语句/语法错误返回 VALIDATION_ERROR（退出码 2）且不修改快照。"
+    ]
+    errors = {
+        ValidationError = "非 SELECT/WITH 前缀、多语句、Authorizer 越权、语法错误、参数不匹配或参数非法时返回 2。"
+        NoSnapshot = "尚无快照时返回 NO_SNAPSHOT 与退出码 3。"
+        RuntimeError = "查询超时或运行期打开失败返回运行时错误与退出码 1。"
     }
     preserves = [ref.invariant("exit_code_contract")]
 }
@@ -137,6 +178,14 @@ impl.Bind(ref.component("cli").operation("query")) {
         impl.symbol("commandMembers")
         impl.symbol("commandMessage")
     ]
+}
+
+impl.Bind(ref.component("cli").operation("schema")) {
+    code = [impl.symbol("commandSchema")]
+}
+
+impl.Bind(ref.component("cli").operation("sql")) {
+    code = [impl.symbol("commandSQL")]
 }
 
 impl.Bind(ref.component("cli").operation("status")) {

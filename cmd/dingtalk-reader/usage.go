@@ -36,6 +36,8 @@ const rootUsage = `dingtalk-reader — 只读钉钉消息读取 CLI
   messages      读取消息：单会话或跨会话消息流，可跳转上下文
   search        全库搜索（多词 AND、引号短语）
   message       读取单条消息详情
+  schema        查看公开表清单与表结构
+  sql           执行只读 SELECT/WITH 查询
   version       输出版本
   help [命令]   查看帮助
 
@@ -60,6 +62,8 @@ const rootUsage = `dingtalk-reader — 只读钉钉消息读取 CLI
   dingtalk-reader messages g1 --around 12345 --context 3
   dingtalk-reader search "部署 失败" --from -7
   dingtalk-reader message g1 12345 --full
+  dingtalk-reader schema messages
+  dingtalk-reader sql "SELECT cid, count(*) AS n FROM messages GROUP BY cid ORDER BY n DESC LIMIT 10"
 `
 
 const syncUsage = `用法:
@@ -219,6 +223,10 @@ const messagesUsage = `用法:
   --mentions-all      只看 @所有人 的消息
   --around MID        以指定消息为中心取前后上下文，必须同时给出 <cid>
   --context N         --around 的前后条数，默认 5，0 表示只取该条
+  --before-count N    --around 前侧条数（0-50），与 --context 显式互斥
+  --after-count N     --around 后侧条数（0-50），与 --context 显式互斥
+  --content-type LIST 按 content_kind 过滤，逗号分隔（--around 时仅过滤邻近消息）
+  --quote-chain       --around 时沿引用关系展开锚点的向上引用链（默认最多 10 层）
   --no-bots           排除机器人会话与机器人发送的消息
   --group-by-conv     按会话分组
   --include-recalled  包含已撤回消息（默认过滤）
@@ -231,6 +239,7 @@ const messagesUsage = `用法:
 
 --date 与 --from/--to 互斥；--around 与 --date/--from/--to/--sender/
 --mentions-me/--mentions-all/--group-by-conv 互斥，且不应用 --limit/--offset。
+--before-count/--after-count 仅用于 --around，未传的一侧沿用 --context（默认 5）。
 
 ` + timeHelp + `
 
@@ -242,6 +251,8 @@ const messagesUsage = `用法:
   dingtalk-reader messages --from today --mentions-me
   dingtalk-reader messages --group-by-conv --limit 100
   dingtalk-reader messages g1 --around 12345 --context 3
+  dingtalk-reader messages g1 --around 12345 --before-count 8 --after-count 2
+  dingtalk-reader messages g1 --around 12345 --quote-chain --content-type file,card
 `
 
 const searchUsage = `用法:
@@ -254,6 +265,7 @@ const searchUsage = `用法:
 参数:
   --cid CID           只搜指定会话
   --type single|group 只搜单聊或群聊
+  --content-type LIST 按 content_kind 过滤，逗号分隔
   --no-bots           排除机器人会话与机器人发送的消息
   --from T            起始时间（含）
   --to T              结束时间（不含）
@@ -265,6 +277,8 @@ const searchUsage = `用法:
   --fields LIST       追加字段：sender_id, content_type, created_at, quote, card,
                        attachments, images, reactions, at_ids, flags, all
   --snippet-chars N   未传 --full 时围绕首个命中位置截取 N 字（1-2000，默认 300）
+  --context N         每条命中内联返回同会话前后 N 条邻近消息（0-6，默认 0）
+  --fallback or       仅 AND 零命中时放宽为 OR 重试，触发时输出 fallback: or
   --full              不截断正文
   --sync              先同步再读
 
@@ -276,6 +290,8 @@ const searchUsage = `用法:
   dingtalk-reader search 部署 失败
   dingtalk-reader search "部署 失败" --from -7
   dingtalk-reader search 周报 --cid g1 --sender 张三
+  dingtalk-reader search 部署 失败 --fallback or --context 2
+  dingtalk-reader search 周报 --content-type card,file
 `
 
 const messageUsage = `用法:
@@ -286,12 +302,50 @@ const messageUsage = `用法:
 reactions/media/contact/ding/at_ids）按需展示。默认正文截断 1000 字。
 
 参数:
-  --full     输出完整正文，不截断
-  --sync     先同步再读
+  --full         输出完整正文，不截断
+  --quote-chain  沿 (quote_cid, quote_mid) 向上展开引用链（默认最多 10 层）
+  --sync         先同步再读
 
 示例:
   dingtalk-reader message g1 12345
   dingtalk-reader message g1 12345 --full
+  dingtalk-reader message g1 12345 --quote-chain
+
+` + globalHelp + `
+`
+
+const schemaUsage = `用法:
+  dingtalk-reader schema [table]
+
+不带参数时列出全部公开表（meta、conversations、users、group_members、
+messages、message_mentions、message_links）的用途与行数；带表名时输出
+字段名、类型、约束、索引与 2 条常用只读 SQL 示例。
+
+示例:
+  dingtalk-reader schema
+  dingtalk-reader schema messages
+  dingtalk-reader schema message_links
+
+` + globalHelp + `
+`
+
+const sqlUsage = `用法:
+  dingtalk-reader sql "<SELECT/WITH>" [选项]
+
+执行单条只读 SQL 查询（SELECT/WITH）。禁止写/DDL/ATTACH/DETACH/
+SAVEPOINT/REINDEX/ANALYZE 与多语句；仅允许一条语句，尾部可带空白与注释。
+输出 TOON：count、columns[]、rows[]、truncated、stale（仅过期时）、help[]。
+
+参数:
+  --param V           绑定一个 ? 位置参数，可重复
+  --limit N           返回行数上限（1-1000，默认 200）
+  --full              关闭单元格 300 字截断
+  --sync              先同步再读
+
+示例:
+  dingtalk-reader sql "SELECT count(*) AS n FROM messages"
+  dingtalk-reader sql "SELECT mid, text FROM messages WHERE cid = ? AND content_kind = ? LIMIT 5" --param g1 --param file
+  dingtalk-reader sql "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<5) SELECT x FROM n"
 
 ` + globalHelp + `
 `

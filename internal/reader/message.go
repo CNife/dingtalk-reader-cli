@@ -26,6 +26,11 @@ const (
 	CTQuote           = 3100
 )
 
+var ValidContentKinds = []string{
+	"text", "rich", "image", "file", "card", "quote",
+	"forward", "media", "contact", "schedule", "system", "other",
+}
+
 type Attachment struct {
 	Type           int64  `json:"type"`
 	URL            string `json:"url"`
