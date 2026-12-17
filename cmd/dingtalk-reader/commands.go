@@ -1457,8 +1457,8 @@ func commandMessages(args []string) int {
 	if limit < 0 || offset < 0 {
 		return emitError(codeValidation, "--limit 和 --offset 不能为负数", subErrorHelp("messages", fs))
 	}
-	if context < 0 || context > aroundCountMax {
-		return emitError(codeValidation, fmt.Sprintf("--context 必须在 0 到 %d 之间", aroundCountMax), subErrorHelp("messages", fs))
+	if context < 0 {
+		return emitError(codeValidation, "--context 不能为负数", subErrorHelp("messages", fs))
 	}
 	if fs.Changed("before-count") && (beforeCount < 0 || beforeCount > aroundCountMax) {
 		return emitError(codeValidation, fmt.Sprintf("--before-count 必须在 0 到 %d 之间", aroundCountMax), subErrorHelp("messages", fs))

@@ -413,6 +413,10 @@ func TestCLIPhase2MessagesAroundAndQuoteChain(t *testing.T) {
 	if got := phase2MIDList(t, asObjects(t, fieldOf(t, asym, "messages"))); got != "1,2,3,4" {
 		t.Fatalf("after-count 0 default before = %s", got)
 	}
+	wide := runCLIObject(t, home, "messages", "garound", "--around", "4", "--context", "100", "--data", dataDir)
+	if got := phase2MIDList(t, asObjects(t, fieldOf(t, wide, "messages"))); got != "1,2,3,4,5,6,7,8,9,10" {
+		t.Fatalf("context above 50 = %s", got)
+	}
 	for _, args := range [][]string{
 		{"messages", "garound", "--around", "4", "--context", "1", "--before-count", "1"},
 		{"messages", "garound", "--around", "4", "--before-count", "-1"},
