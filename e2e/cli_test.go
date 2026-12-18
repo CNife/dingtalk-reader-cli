@@ -728,6 +728,10 @@ func assertPrivateData(t *testing.T, root string) {
 	}
 }
 
+func fixtureMS(offsetMillis int64) int64 {
+	return time.Date(time.Now().Year(), time.Now().Month(), time.Now().Day(), 10, 0, 0, 0, time.Local).UnixMilli() + offsetMillis
+}
+
 func buildFeature(t *testing.T, path, myUID string) []byte {
 	t.Helper()
 	peer := "77777777"
@@ -757,8 +761,7 @@ func buildFeature(t *testing.T, path, myUID string) []byte {
 	} {
 		execSQL(t, db, q)
 	}
-	base := time.Date(time.Now().Year(), time.Now().Month(), time.Now().Day(), 10, 0, 0, 0, time.Local)
-	ms := func(seconds int64) int64 { return base.UnixMilli() + seconds*1000 }
+	ms := func(seconds int64) int64 { return fixtureMS(seconds * 1000) }
 
 	for _, u := range []struct {
 		uid, nick, real, pinyin, alias, mobile, email string
