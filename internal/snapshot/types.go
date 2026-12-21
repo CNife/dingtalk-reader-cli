@@ -1243,7 +1243,11 @@ func collectMessageImageSources(b *imageGroupBuilder, refs *[]imageRef, cid stri
 		}
 	}
 	if u, ok := rowExt["imageUrl"].(string); ok && strings.HasPrefix(u, "http") {
-		b.addCandidate(imageCandidate{URL: u, IsOriginal: !urlIsThumb(u)})
+		keys := []string{}
+		if ct == CTImage && rowKey != "" {
+			keys = append(keys, rowKey)
+		}
+		b.addCandidate(imageCandidate{URL: u, IsOriginal: !urlIsThumb(u)}, keys...)
 	}
 	if mid := sqlitex.Int(rowExt["topicSourceMsgId"]); mid != 0 {
 		refCID := firstNonEmpty(sqlitex.Str(rowExt["topicSourceCid"]), cid)
@@ -1252,7 +1256,7 @@ func collectMessageImageSources(b *imageGroupBuilder, refs *[]imageRef, cid stri
 }
 
 func addImageContentImages(b *imageGroupBuilder, content map[string]any, extraKeys ...string) {
-	keys := append([]string{}, extraKeys...)
+	var keys []string
 	if am := asMap(content["authMedia"]); len(am) > 0 {
 		keys = append(keys, mediaKeys(sqlitex.Str(am["authMediaId"]))...)
 	}
@@ -1266,7 +1270,12 @@ func addImageContentImages(b *imageGroupBuilder, content map[string]any, extraKe
 	if bp := sqlitex.Str(content["blurredPath"]); bp != "" {
 		candidates = append(candidates, imageCandidate{LocalPath: bp, Fallback: true})
 	}
-	b.addBundle(candidates, keys...)
+	if len(candidates) == 0 && len(keys) == 0 {
+		return
+	}
+	allKeys := append([]string{}, extraKeys...)
+	allKeys = append(allKeys, keys...)
+	b.addBundle(candidates, allKeys...)
 }
 
 func scanAttachmentImages(b *imageGroupBuilder, refs *[]imageRef, cid string, att map[string]any, depth int, seenModels map[string]bool) {

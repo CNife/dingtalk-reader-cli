@@ -42,6 +42,8 @@ func TestCLIImageExtractionCoverage(t *testing.T) {
 	queryBase := "https://example.com/query-base.png"
 	queryThumb := queryBase + "_720x720q90.jpg?token=abc"
 	sameImgURL := "https://down.dingtalk.com/ddmedia/attachment-image.png"
+	sharedCardURL := "https://example.com/shared-card-action.png"
+	rowExtImgURL := "https://down.dingtalk.com/ddmedia/row-ext-image.png"
 	now := time.Now().UnixMilli() + 1300000
 
 	mutateSource(t, home, dataDir, func(db *sql.DB) {
@@ -132,6 +134,12 @@ func TestCLIImageExtractionCoverage(t *testing.T) {
 		attImage := `[{"type":1,"url":` + quoteJSON(sameImgURL) + `,"extension":{"imageUrl":` + quoteJSON(sameImgURL) + `}}]`
 		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', ?, 0, '')`,
 			450, "g1", "77777777", now+450000, `{"text":"附件图片"}`, attImage)
+
+		cardContent := `{"attachments":[{"type":1201,"extension":{"title":"卡片标题","single_url":` + quoteJSON(sharedCardURL) + `,"imageUrl":` + quoteJSON(sharedCardURL) + `}}]}`
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1201, ?, 0, '', '', 0, '')`,
+			451, "g1", "77777777", now+451000, cardContent)
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 2, ?, 0, '', '', 0, ?)`,
+			452, "g1", "77777777", now+452000, `{"text":""}`, `{"imageUrl":`+quoteJSON(rowExtImgURL)+`}`)
 	})
 
 	messageImages := func(mid int64) (map[string]any, []map[string]any) {
@@ -216,6 +224,8 @@ func TestCLIImageExtractionCoverage(t *testing.T) {
 	assertSingleImage(448, queryBase, "", false, true)
 	assertSingleImage(449, queryThumb, "", false, false)
 	assertSingleImage(450, sameImgURL, "", false, true)
+	assertSingleImage(451, sharedCardURL, "", false, true)
+	assertSingleImage(452, rowExtImgURL, "", false, true)
 
 	if err := os.Remove(rowOrigImg); err != nil {
 		t.Fatal(err)
@@ -227,7 +237,7 @@ func TestCLIImageExtractionCoverage(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	for _, u := range []string{markdownImg, dupImg, linkImg, linkImg2, sysImg, mdPromptImg, sameImgURL, queryBase, queryThumb} {
+	for _, u := range []string{markdownImg, dupImg, linkImg, linkImg2, sysImg, mdPromptImg, sameImgURL, queryBase, queryThumb, rowExtImgURL} {
 		var n int
 		if err := db.QueryRow(`SELECT count(*) FROM message_links WHERE url = ?`, u).Scan(&n); err != nil {
 			t.Fatal(err)
@@ -235,5 +245,12 @@ func TestCLIImageExtractionCoverage(t *testing.T) {
 		if n != 0 {
 			t.Fatalf("image url %q leaked into message_links: %d", u, n)
 		}
+	}
+	var actionCount int
+	if err := db.QueryRow(`SELECT count(*) FROM message_links WHERE mid = 451 AND kind = 'action' AND url = ?`, sharedCardURL).Scan(&actionCount); err != nil {
+		t.Fatal(err)
+	}
+	if actionCount != 1 {
+		t.Fatalf("shared card action link count = %d, want 1", actionCount)
 	}
 }

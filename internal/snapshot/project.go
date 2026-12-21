@@ -873,28 +873,23 @@ func (p *projector) projectRow(row map[string]any) *projectedMessage {
 			}
 		}
 	}
-	addLink := func(l linkRow) {
-		if l.URL != "" && !imageURLs[l.URL] {
-			m.Links = append(m.Links, l)
-		}
-	}
 	if card != nil && card.URL != "" {
-		addLink(linkRow{Kind: "card", Title: card.Title, URL: card.URL})
+		m.Links = append(m.Links, linkRow{Kind: "card", Title: card.Title, URL: card.URL})
 	}
 	if actionURL != "" {
 		title := ""
 		if card != nil {
 			title = card.Title
 		}
-		addLink(linkRow{Kind: "action", Title: title, URL: actionURL})
+		m.Links = append(m.Links, linkRow{Kind: "action", Title: title, URL: actionURL})
 	}
 	for _, a := range m.Attachments {
-		if a.URL != "" {
-			addLink(linkRow{Kind: "attachment", Title: a.Description, URL: a.URL, Filename: a.Filename})
+		if a.URL != "" && !imageURLs[a.URL] {
+			m.Links = append(m.Links, linkRow{Kind: "attachment", Title: a.Description, URL: a.URL, Filename: a.Filename})
 		}
 	}
 	if m.Media != nil && m.Media.URL != "" {
-		addLink(linkRow{Kind: "media", URL: m.Media.URL})
+		m.Links = append(m.Links, linkRow{Kind: "media", URL: m.Media.URL})
 	}
 	return m
 }
