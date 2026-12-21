@@ -446,8 +446,8 @@ func TestCLISyncRebuildsSnapshotMissingProjectionVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	db.Close()
-	if projection != "1" {
-		t.Fatalf("meta.projection_version = %q, want 1", projection)
+	if projection != "2" {
+		t.Fatalf("meta.projection_version = %q, want 2", projection)
 	}
 	if latest != maxVisible || latest == "1" {
 		t.Fatalf("meta.latest_message_ms = %q, want %s", latest, maxVisible)
