@@ -246,7 +246,18 @@ func mediaKeys(values ...string) []string {
 }
 
 func urlBase(u string) string {
-	return thumbSuffix.ReplaceAllString(u, "")
+	return thumbSuffix.ReplaceAllString(stripURLQuery(u), "")
+}
+
+func stripURLQuery(u string) string {
+	if i := strings.IndexAny(u, "?#"); i >= 0 {
+		return u[:i]
+	}
+	return u
+}
+
+func urlIsThumb(u string) bool {
+	return thumbSuffix.MatchString(stripURLQuery(u))
 }
 
 func urlMediaKeys(u string) []string {
@@ -254,9 +265,6 @@ func urlMediaKeys(u string) []string {
 		return nil
 	}
 	base := urlBase(u)
-	if i := strings.IndexByte(base, '?'); i >= 0 {
-		base = base[:i]
-	}
 	tail := base
 	if i := strings.LastIndexByte(base, '/'); i >= 0 {
 		tail = base[i+1:]
@@ -391,13 +399,16 @@ func (b *imageGroupBuilder) merge(other *imageGroupBuilder) {
 		return
 	}
 	for _, og := range other.groups {
-		if og.removed || len(og.candidates) == 0 {
+		if og.removed {
 			continue
 		}
 		var keys []string
 		keys = append(keys, og.keys...)
 		for _, c := range og.candidates {
 			keys = append(keys, candidateKeys(c)...)
+		}
+		if len(uniqueStrings(keys)) == 0 {
+			continue
 		}
 		g := b.ensureGroup(keys...)
 		for _, c := range og.candidates {
@@ -420,7 +431,7 @@ func candidateRank(c imageCandidate) int {
 func (b *imageGroupBuilder) result() [][]imageCandidate {
 	var out [][]imageCandidate
 	for _, g := range b.groups {
-		if g.removed || len(g.candidates) == 0 {
+		if g.removed {
 			continue
 		}
 		list := append([]imageCandidate(nil), g.candidates...)
@@ -1208,9 +1219,9 @@ func markdownImageURLs(md string) []string {
 	return urls
 }
 
-func collectMessageImageSources(b *imageGroupBuilder, refs *[]imageRef, cid string, ct int64, content, rowExt map[string]any, attRaw string) {
+func collectMessageImageSources(b *imageGroupBuilder, refs *[]imageRef, cid string, ct int64, content, rowExt map[string]any, attRaw, rowKey string) {
 	if ct == CTImage {
-		addImageContentImages(b, content)
+		addImageContentImages(b, content, rowKey)
 	}
 	seenModels := map[string]bool{}
 	if atts, ok := content["attachments"].([]any); ok {
@@ -1232,7 +1243,7 @@ func collectMessageImageSources(b *imageGroupBuilder, refs *[]imageRef, cid stri
 		}
 	}
 	if u, ok := rowExt["imageUrl"].(string); ok && strings.HasPrefix(u, "http") {
-		b.addCandidate(imageCandidate{URL: u, IsOriginal: !thumbSuffix.MatchString(u)})
+		b.addCandidate(imageCandidate{URL: u, IsOriginal: !urlIsThumb(u)})
 	}
 	if mid := sqlitex.Int(rowExt["topicSourceMsgId"]); mid != 0 {
 		refCID := firstNonEmpty(sqlitex.Str(rowExt["topicSourceCid"]), cid)
@@ -1240,8 +1251,8 @@ func collectMessageImageSources(b *imageGroupBuilder, refs *[]imageRef, cid stri
 	}
 }
 
-func addImageContentImages(b *imageGroupBuilder, content map[string]any) {
-	var keys []string
+func addImageContentImages(b *imageGroupBuilder, content map[string]any, extraKeys ...string) {
+	keys := append([]string{}, extraKeys...)
 	if am := asMap(content["authMedia"]); len(am) > 0 {
 		keys = append(keys, mediaKeys(sqlitex.Str(am["authMediaId"]))...)
 	}
@@ -1250,7 +1261,7 @@ func addImageContentImages(b *imageGroupBuilder, content map[string]any) {
 		candidates = append(candidates, imageCandidate{LocalPath: fp, IsOriginal: true})
 	}
 	if u := sqlitex.Str(content["url"]); u != "" {
-		candidates = append(candidates, imageCandidate{URL: u, IsOriginal: !thumbSuffix.MatchString(u)})
+		candidates = append(candidates, imageCandidate{URL: u, IsOriginal: !urlIsThumb(u)})
 	}
 	if bp := sqlitex.Str(content["blurredPath"]); bp != "" {
 		candidates = append(candidates, imageCandidate{LocalPath: bp, Fallback: true})
@@ -1268,7 +1279,7 @@ func scanAttachmentImages(b *imageGroupBuilder, refs *[]imageRef, cid string, at
 	}
 	if md := sqlitex.Str(ext["markdown"]); md != "" {
 		for _, u := range markdownImageURLs(md) {
-			b.addCandidate(imageCandidate{URL: u, IsOriginal: !thumbSuffix.MatchString(u)})
+			b.addCandidate(imageCandidate{URL: u, IsOriginal: !urlIsThumb(u)})
 		}
 	}
 	if mid := sqlitex.Int(ext["md_original_mid"]); mid != 0 {
@@ -1289,7 +1300,7 @@ func scanAttachmentImages(b *imageGroupBuilder, refs *[]imageRef, cid string, at
 		}
 	}
 	if u, ok := ext["imageUrl"].(string); ok && strings.HasPrefix(u, "http") {
-		b.addCandidate(imageCandidate{URL: u, IsOriginal: !thumbSuffix.MatchString(u)})
+		b.addCandidate(imageCandidate{URL: u, IsOriginal: !urlIsThumb(u)})
 	}
 }
 
@@ -1301,10 +1312,10 @@ func scanSourceModelImages(b *imageGroupBuilder, refs *[]imageRef, cid string, r
 	if len(model) == 0 {
 		return
 	}
+	modelCID := firstNonEmpty(sqlitex.Str(model["conversationId"]), cid)
 	if mid := sqlitex.Int(model["messageId"]); mid != 0 {
-		refCID := firstNonEmpty(sqlitex.Str(model["conversationId"]), cid)
-		*refs = append(*refs, imageRef{CID: refCID, MID: mid})
-		key := refCID + "/" + strconv.FormatInt(mid, 10)
+		*refs = append(*refs, imageRef{CID: modelCID, MID: mid})
+		key := modelCID + "/" + strconv.FormatInt(mid, 10)
 		if seenModels[key] {
 			return
 		}
@@ -1322,7 +1333,7 @@ func scanSourceModelImages(b *imageGroupBuilder, refs *[]imageRef, cid string, r
 	}
 	if atts, ok := content["attachments"].([]any); ok {
 		for _, item := range atts {
-			scanAttachmentImages(b, refs, cid, asMap(item), depth, seenModels)
+			scanAttachmentImages(b, refs, modelCID, asMap(item), depth, seenModels)
 		}
 	}
 }
@@ -1338,7 +1349,7 @@ func scanPhotoContentImages(b *imageGroupBuilder, pc map[string]any) {
 		candidates = append(candidates, imageCandidate{LocalPath: p, IsOriginal: true})
 	}
 	if u, ok := pc["url"].(string); ok && strings.HasPrefix(u, "http") {
-		candidates = append(candidates, imageCandidate{URL: u, IsOriginal: !thumbSuffix.MatchString(u)})
+		candidates = append(candidates, imageCandidate{URL: u, IsOriginal: !urlIsThumb(u)})
 	}
 	if len(candidates) > 0 {
 		b.addBundle(candidates, keys...)
@@ -1397,7 +1408,7 @@ func addPayloadImage(b *imageGroupBuilder, item map[string]any) {
 	}
 	for _, k := range []string{"url", "src"} {
 		if u, ok := data[k].(string); ok && strings.HasPrefix(u, "http") && !strings.HasPrefix(u, "http://loc.dingtalk.com") {
-			candidates = append(candidates, imageCandidate{URL: u, IsOriginal: !thumbSuffix.MatchString(u)})
+			candidates = append(candidates, imageCandidate{URL: u, IsOriginal: !urlIsThumb(u)})
 			break
 		}
 	}
@@ -1420,7 +1431,7 @@ func scanLinkCardImages(b *imageGroupBuilder, raw any) {
 			continue
 		}
 		if u, ok := m["img"].(string); ok && strings.HasPrefix(u, "http") {
-			b.addCandidate(imageCandidate{URL: u, IsOriginal: !thumbSuffix.MatchString(u)})
+			b.addCandidate(imageCandidate{URL: u, IsOriginal: !urlIsThumb(u)})
 		}
 	}
 }

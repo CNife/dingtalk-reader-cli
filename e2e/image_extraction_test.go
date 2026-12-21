@@ -19,7 +19,15 @@ func TestCLIImageExtractionCoverage(t *testing.T) {
 	blurImg := filepath.Join(mediaDir, "fallback-blur.webp")
 	payloadImg := filepath.Join(mediaDir, "payload-local.png")
 	quoteOrigImg := filepath.Join(mediaDir, "quote-orig.png")
-	for p, size := range map[string]int{origImg: 2048, blurImg: 1024, payloadImg: 1500, quoteOrigImg: 2048} {
+	rowOrigImg := filepath.Join(mediaDir, "row-orig.png")
+	rowThumbImg := filepath.Join(mediaDir, "row-thumb.jpg")
+	payloadImg2 := filepath.Join(mediaDir, "payload-second.png")
+	crossOrigImg := filepath.Join(mediaDir, "cross-orig.png")
+	decoyImg := filepath.Join(mediaDir, "decoy.png")
+	for p, size := range map[string]int{
+		origImg: 2048, blurImg: 1024, payloadImg: 1500, quoteOrigImg: 2048,
+		rowOrigImg: 2048, rowThumbImg: 1024, payloadImg2: 1500, crossOrigImg: 2048, decoyImg: 1024,
+	} {
 		if err := os.WriteFile(p, []byte(strings.Repeat("x", size)), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -30,6 +38,10 @@ func TestCLIImageExtractionCoverage(t *testing.T) {
 	linkImg2 := "https://down.dingtalk.com/ddmedia/link-card-preview.jpg"
 	sysImg := "https://down.dingtalk.com/ddmedia/system-notice.png"
 	mdPromptImg := "https://img.alicdn.com/prompt-icon.png"
+	rowThumbURL := "https://down.dingtalk.com/ddmedia/row-thumb.png_720x720q90.jpg"
+	queryBase := "https://example.com/query-base.png"
+	queryThumb := queryBase + "_720x720q90.jpg?token=abc"
+	sameImgURL := "https://down.dingtalk.com/ddmedia/attachment-image.png"
 	now := time.Now().UnixMilli() + 1300000
 
 	mutateSource(t, home, dataDir, func(db *sql.DB) {
@@ -88,6 +100,38 @@ func TestCLIImageExtractionCoverage(t *testing.T) {
 		dupRich := `{"attachments":[{"type":1200,"extension":{"markdown":` + quoteJSON("![FromImage]("+dupImg+")") + `}},{"type":1200,"extension":{"sourceMessageModel":` + quoteJSON(dupModel) + `}}]}`
 		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1200, ?, 0, '', '', 0, '')`,
 			444, "g1", "77777777", now+444000, dupRich)
+
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 2, ?, 0, '', '', 0, '')`,
+			445, "g1", "77777777", now+445000, `{"text":"","filepath":`+quoteJSON(rowOrigImg)+`}`)
+		execSQL(t, db, `INSERT INTO im_image_info VALUES (?, 'g1', 445, ?, ?, 1)`,
+			701, rowThumbURL, rowThumbImg)
+
+		orderedPayload := `{"attachments":[{"type":3100,"extension":{"payloadV2":{"contents":[{"type":"markdown","text":{"items":[` +
+			`{"type":"text","data":{"text":"前 "}},` +
+			`{"type":"image","data":{"authMediaId":"$iwEmissing"}},` +
+			`{"type":"text","data":{"text":" 后 "}},` +
+			`{"type":"image","data":{"path":` + quoteJSON(payloadImg2) + `}}]}}]}}}]}`
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 3100, ?, 0, '', '', 0, '')`,
+			446, "g1", "77777777", now+446000, orderedPayload)
+
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 2, ?, 0, '', '', 0, '')`,
+			900, "g2", "77777777", now+900000, `{"text":"","filepath":`+quoteJSON(crossOrigImg)+`}`)
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 2, ?, 0, '', '', 0, '')`,
+			900, "g1", "77777777", now+900000, `{"text":"","filepath":`+quoteJSON(decoyImg)+`}`)
+		crossModel := `{"conversationId":"g2","content":{"attachments":[{"extension":{"md_original_mid":"900"}}]}}`
+		crossQuote := `{"text":"嵌套引用","attachments":[{"type":1200,"extension":{"sourceMessageModel":` + quoteJSON(crossModel) + `}}]}`
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 3100, ?, 0, '', '', 0, '')`,
+			447, "g1", "77777777", now+447000, crossQuote)
+
+		queryMD := `{"attachments":[{"type":1200,"extension":{"markdown":` + quoteJSON("![orig]("+queryBase+") ![thumb]("+queryThumb+")") + `}}]}`
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1200, ?, 0, '', '', 0, '')`,
+			448, "g1", "77777777", now+448000, queryMD)
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 2, ?, 0, '', '', 0, '')`,
+			449, "g1", "77777777", now+449000, `{"text":"","url":`+quoteJSON(queryThumb)+`}`)
+
+		attImage := `[{"type":1,"url":` + quoteJSON(sameImgURL) + `,"extension":{"imageUrl":` + quoteJSON(sameImgURL) + `}}]`
+		execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', ?, 0, '')`,
+			450, "g1", "77777777", now+450000, `{"text":"附件图片"}`, attImage)
 	})
 
 	messageImages := func(mid int64) (map[string]any, []map[string]any) {
@@ -153,13 +197,37 @@ func TestCLIImageExtractionCoverage(t *testing.T) {
 	assertSingleImage(442, sysImg, "", false, true)
 	assertSingleImage(443, mdPromptImg, "", false, true)
 	assertSingleImage(444, dupImg, "", false, false)
+	assertSingleImage(445, "", rowOrigImg, true, true)
+
+	m, images = messageImages(446)
+	if len(images) != 2 || strField(t, images[0], "url") != "" || strField(t, images[0], "local_path") != "" ||
+		boolField(t, images[0], "cached") || boolField(t, images[0], "is_original") {
+		t.Fatalf("placeholder first image = %v", images)
+	}
+	if strField(t, images[1], "local_path") != payloadImg2 || !boolField(t, images[1], "cached") ||
+		!boolField(t, images[1], "is_original") {
+		t.Fatalf("placeholder second image = %v", images)
+	}
+	if got := strField(t, m, "text"); got != "前 [图片(未缓存)] 后 [图片(原图): "+payloadImg2+"]" {
+		t.Fatalf("placeholder order text = %q", got)
+	}
+
+	assertSingleImage(447, "", crossOrigImg, true, true)
+	assertSingleImage(448, queryBase, "", false, true)
+	assertSingleImage(449, queryThumb, "", false, false)
+	assertSingleImage(450, sameImgURL, "", false, true)
+
+	if err := os.Remove(rowOrigImg); err != nil {
+		t.Fatal(err)
+	}
+	assertSingleImage(445, rowThumbURL, rowThumbImg, true, false)
 
 	db, err := sqlitex.Open(snapshotPath(t, dataDir), "mode=ro&immutable=1")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	for _, u := range []string{markdownImg, dupImg, linkImg, linkImg2, sysImg, mdPromptImg} {
+	for _, u := range []string{markdownImg, dupImg, linkImg, linkImg2, sysImg, mdPromptImg, sameImgURL, queryBase, queryThumb} {
 		var n int
 		if err := db.QueryRow(`SELECT count(*) FROM message_links WHERE url = ?`, u).Scan(&n); err != nil {
 			t.Fatal(err)

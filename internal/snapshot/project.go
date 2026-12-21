@@ -601,7 +601,7 @@ func (p *projector) loadImageInfo() {
 			continue
 		}
 		t := sqlitex.Int(typ)
-		isThumb := t == 1 || (t != 2 && thumbSuffix.MatchString(u))
+		isThumb := t == 1 || (t != 2 && urlIsThumb(u))
 		key := messageKey{CID: cidStr, MID: midInt}
 		p.imageInfos[key] = append(p.imageInfos[key], rawImageInfo{URL: u, LocalPath: lp, IsThumb: isThumb})
 	}
@@ -610,9 +610,17 @@ func (p *projector) loadImageInfo() {
 func (p *projector) collectRowImages(cid string, mid int64, ct int64, content, rowExt map[string]any, attRaw string) (*imageGroupBuilder, []imageRef) {
 	b := newImageGroupBuilder()
 	var refs []imageRef
-	collectMessageImageSources(b, &refs, cid, ct, content, rowExt, attRaw)
+	rowKey := ""
+	if ct == CTImage {
+		rowKey = "row:" + cid + "/" + strconv.FormatInt(mid, 10)
+	}
+	collectMessageImageSources(b, &refs, cid, ct, content, rowExt, attRaw, rowKey)
 	for _, row := range p.imageInfos[messageKey{CID: cid, MID: mid}] {
-		b.addCandidate(imageCandidate{URL: row.URL, LocalPath: row.LocalPath, IsOriginal: !row.IsThumb})
+		keys := []string{}
+		if rowKey != "" {
+			keys = append(keys, rowKey)
+		}
+		b.addCandidate(imageCandidate{URL: row.URL, LocalPath: row.LocalPath, IsOriginal: !row.IsThumb}, keys...)
 	}
 	return b, dedupeImageRefs(refs)
 }
@@ -681,6 +689,9 @@ func imageLocalSize(path string) (int64, bool) {
 }
 
 func selectImageCandidate(cands []storedCandidate) image {
+	if len(cands) == 0 {
+		return image{}
+	}
 	type candidateState struct {
 		candidate storedCandidate
 		cached    bool
@@ -735,6 +746,10 @@ func (p *projector) imageInfoForRow(cid string, mid int64, ct int64, content, ro
 	}
 	info := &imageInfo{Images: make([]image, 0, len(groups))}
 	for _, group := range groups {
+		if len(group) == 0 {
+			info.Images = append(info.Images, image{})
+			continue
+		}
 		cands := make([]storedCandidate, 0, len(group))
 		for _, c := range group {
 			cands = append(cands, storedCandidate{URL: c.URL, LocalPath: c.LocalPath, IsOriginal: c.IsOriginal})
@@ -845,23 +860,41 @@ func (p *projector) projectRow(row map[string]any) *projectedMessage {
 	}
 	m.ContentKind = contentKind(ct, m.IsSystem)
 	m.ImageInfo = p.imageInfoForRow(cid, mid, ct, content, rowExt, attRaw, m.OwnText)
+	imageURLs := map[string]bool{}
+	if m.ImageInfo != nil {
+		for _, img := range m.ImageInfo.Images {
+			if img.URL != "" {
+				imageURLs[img.URL] = true
+			}
+			for _, candidate := range img.candidates {
+				if candidate.URL != "" {
+					imageURLs[candidate.URL] = true
+				}
+			}
+		}
+	}
+	addLink := func(l linkRow) {
+		if l.URL != "" && !imageURLs[l.URL] {
+			m.Links = append(m.Links, l)
+		}
+	}
 	if card != nil && card.URL != "" {
-		m.Links = append(m.Links, linkRow{Kind: "card", Title: card.Title, URL: card.URL})
+		addLink(linkRow{Kind: "card", Title: card.Title, URL: card.URL})
 	}
 	if actionURL != "" {
 		title := ""
 		if card != nil {
 			title = card.Title
 		}
-		m.Links = append(m.Links, linkRow{Kind: "action", Title: title, URL: actionURL})
+		addLink(linkRow{Kind: "action", Title: title, URL: actionURL})
 	}
 	for _, a := range m.Attachments {
 		if a.URL != "" {
-			m.Links = append(m.Links, linkRow{Kind: "attachment", Title: a.Description, URL: a.URL, Filename: a.Filename})
+			addLink(linkRow{Kind: "attachment", Title: a.Description, URL: a.URL, Filename: a.Filename})
 		}
 	}
 	if m.Media != nil && m.Media.URL != "" {
-		m.Links = append(m.Links, linkRow{Kind: "media", URL: m.Media.URL})
+		addLink(linkRow{Kind: "media", URL: m.Media.URL})
 	}
 	return m
 }
