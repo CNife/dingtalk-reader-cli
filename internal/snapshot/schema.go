@@ -10,7 +10,7 @@ import (
 )
 
 const SchemaVersion = "1"
-const ProjectionVersion = "1"
+const ProjectionVersion = "2"
 
 const (
 	MetaSchemaVersion     = "schema_version"

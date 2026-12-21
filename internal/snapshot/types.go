@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -166,8 +167,280 @@ type ding struct {
 }
 
 type qHit struct {
-	quote *quote
-	full  string
+	quote  *quote
+	full   string
+	images *imageGroupBuilder
+	refs   []imageRef
+	cid    string
+	mid    int64
+}
+
+type rawImageInfo struct {
+	URL       string
+	LocalPath string
+	IsThumb   bool
+}
+
+type messageKey struct {
+	CID string
+	MID int64
+}
+
+type imageRef struct {
+	CID string
+	MID int64
+}
+
+type imageCandidate struct {
+	URL        string
+	LocalPath  string
+	IsOriginal bool
+	Fallback   bool
+}
+
+type imageGroup struct {
+	keys       []string
+	candidates []imageCandidate
+	seen       map[string]int
+	position   int
+	removed    bool
+}
+
+type imageGroupBuilder struct {
+	groups []*imageGroup
+	byKey  map[string]*imageGroup
+}
+
+func newImageGroupBuilder() *imageGroupBuilder {
+	return &imageGroupBuilder{byKey: map[string]*imageGroup{}}
+}
+
+func uniqueStrings(values []string) []string {
+	out := make([]string, 0, len(values))
+	seen := map[string]bool{}
+	for _, v := range values {
+		if v == "" || seen[v] {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	return out
+}
+
+func normalizeMediaID(id string) string {
+	id = strings.TrimPrefix(id, "mediaId://")
+	id = strings.TrimPrefix(id, "$")
+	id = strings.TrimPrefix(id, "@")
+	return id
+}
+
+func mediaKeys(values ...string) []string {
+	var keys []string
+	for _, v := range values {
+		if id := normalizeMediaID(v); id != "" {
+			keys = append(keys, "media:"+id)
+		}
+	}
+	return keys
+}
+
+func urlBase(u string) string {
+	return thumbSuffix.ReplaceAllString(stripURLQuery(u), "")
+}
+
+func stripURLQuery(u string) string {
+	if i := strings.IndexAny(u, "?#"); i >= 0 {
+		return u[:i]
+	}
+	return u
+}
+
+func urlIsThumb(u string) bool {
+	return thumbSuffix.MatchString(stripURLQuery(u))
+}
+
+func urlMediaKeys(u string) []string {
+	if u == "" {
+		return nil
+	}
+	base := urlBase(u)
+	tail := base
+	if i := strings.LastIndexByte(base, '/'); i >= 0 {
+		tail = base[i+1:]
+	}
+	if !strings.HasPrefix(tail, "iwE") {
+		return nil
+	}
+	if i := strings.IndexByte(tail, '.'); i > 0 {
+		tail = tail[:i]
+	}
+	if tail == "" {
+		return nil
+	}
+	return []string{"media:" + tail}
+}
+
+func candidateKeys(c imageCandidate) []string {
+	var keys []string
+	if c.URL != "" {
+		keys = append(keys, "url:"+urlBase(c.URL))
+		keys = append(keys, urlMediaKeys(c.URL)...)
+	}
+	if c.LocalPath != "" {
+		keys = append(keys, "path:"+c.LocalPath)
+	}
+	return uniqueStrings(keys)
+}
+
+func (b *imageGroupBuilder) ensureGroup(keys ...string) *imageGroup {
+	keys = uniqueStrings(keys)
+	if len(keys) == 0 {
+		return nil
+	}
+	var matches []*imageGroup
+	seen := map[*imageGroup]bool{}
+	for _, k := range keys {
+		if g := b.byKey[k]; g != nil && !g.removed && !seen[g] {
+			seen[g] = true
+			matches = append(matches, g)
+		}
+	}
+	var target *imageGroup
+	if len(matches) == 0 {
+		target = &imageGroup{seen: map[string]int{}, position: len(b.groups)}
+		b.groups = append(b.groups, target)
+	} else {
+		target = matches[0]
+		for _, g := range matches[1:] {
+			if g.position < target.position {
+				target, g = g, target
+			}
+			b.mergeGroup(target, g)
+		}
+	}
+	b.registerKeys(target, keys)
+	return target
+}
+
+func (b *imageGroupBuilder) registerKeys(g *imageGroup, keys []string) {
+	if g == nil {
+		return
+	}
+	for _, k := range uniqueStrings(keys) {
+		found := false
+		for _, existing := range g.keys {
+			if existing == k {
+				found = true
+				break
+			}
+		}
+		if !found {
+			g.keys = append(g.keys, k)
+		}
+		b.byKey[k] = g
+	}
+}
+
+func (b *imageGroupBuilder) addToGroup(g *imageGroup, c imageCandidate) {
+	if g == nil || (c.URL == "" && c.LocalPath == "") {
+		return
+	}
+	key := c.URL + "\x00" + c.LocalPath
+	if idx, ok := g.seen[key]; ok {
+		existing := &g.candidates[idx]
+		if c.IsOriginal && !existing.IsOriginal {
+			existing.IsOriginal = true
+			existing.Fallback = false
+		}
+		return
+	}
+	g.seen[key] = len(g.candidates)
+	g.candidates = append(g.candidates, c)
+}
+
+func (b *imageGroupBuilder) mergeGroup(dst, src *imageGroup) {
+	if dst == nil || src == nil || dst == src {
+		return
+	}
+	for _, c := range src.candidates {
+		b.addToGroup(dst, c)
+	}
+	b.registerKeys(dst, src.keys)
+	src.removed = true
+	src.candidates = nil
+}
+
+func (b *imageGroupBuilder) placeholder(keys ...string) {
+	b.ensureGroup(keys...)
+}
+
+func (b *imageGroupBuilder) addCandidate(c imageCandidate, keys ...string) {
+	all := append([]string{}, keys...)
+	all = append(all, candidateKeys(c)...)
+	g := b.ensureGroup(all...)
+	b.addToGroup(g, c)
+}
+
+func (b *imageGroupBuilder) addBundle(candidates []imageCandidate, keys ...string) {
+	all := append([]string{}, keys...)
+	for _, c := range candidates {
+		all = append(all, candidateKeys(c)...)
+	}
+	g := b.ensureGroup(all...)
+	for _, c := range candidates {
+		b.registerKeys(g, candidateKeys(c))
+		b.addToGroup(g, c)
+	}
+}
+
+func (b *imageGroupBuilder) merge(other *imageGroupBuilder) {
+	if other == nil {
+		return
+	}
+	for _, og := range other.groups {
+		if og.removed {
+			continue
+		}
+		var keys []string
+		keys = append(keys, og.keys...)
+		for _, c := range og.candidates {
+			keys = append(keys, candidateKeys(c)...)
+		}
+		if len(uniqueStrings(keys)) == 0 {
+			continue
+		}
+		g := b.ensureGroup(keys...)
+		for _, c := range og.candidates {
+			b.registerKeys(g, candidateKeys(c))
+			b.addToGroup(g, c)
+		}
+	}
+}
+
+func candidateRank(c imageCandidate) int {
+	if c.IsOriginal {
+		return 0
+	}
+	if c.Fallback {
+		return 2
+	}
+	return 1
+}
+
+func (b *imageGroupBuilder) result() [][]imageCandidate {
+	var out [][]imageCandidate
+	for _, g := range b.groups {
+		if g.removed {
+			continue
+		}
+		list := append([]imageCandidate(nil), g.candidates...)
+		sort.SliceStable(list, func(i, j int) bool {
+			return candidateRank(list[i]) < candidateRank(list[j])
+		})
+		out = append(out, list)
+	}
+	return out
 }
 
 type projectedMessage struct {
@@ -930,7 +1203,264 @@ func parseAttachments(raw string, content, rowExt map[string]any) []attachment {
 	return out
 }
 
-var thumbSuffix = regexp.MustCompile(`_\d+x\d+q\d+\.[a-z]+_(\.[a-z]+)?$`)
+var thumbSuffix = regexp.MustCompile(`_\d+x\d+q\d+(?:\.[a-z0-9]+)*(?:_\.[a-z0-9]+)?$`)
+
+var markdownImage = regexp.MustCompile(`!\[[^\]]*\]\(([^)]+)\)`)
+
+func markdownImageURLs(md string) []string {
+	var urls []string
+	for _, m := range markdownImage.FindAllStringSubmatch(md, -1) {
+		if len(m) > 1 {
+			if u := strings.TrimSpace(m[1]); u != "" {
+				urls = append(urls, u)
+			}
+		}
+	}
+	return urls
+}
+
+func collectMessageImageSources(b *imageGroupBuilder, refs *[]imageRef, cid string, ct int64, content, rowExt map[string]any, attRaw, rowKey string) {
+	if ct == CTImage {
+		addImageContentImages(b, content, rowKey)
+	}
+	seenModels := map[string]bool{}
+	if atts, ok := content["attachments"].([]any); ok {
+		for _, item := range atts {
+			scanAttachmentImages(b, refs, cid, asMap(item), 0, seenModels)
+		}
+	}
+	if attRaw != "" {
+		var list []any
+		if json.Unmarshal([]byte(attRaw), &list) == nil {
+			for _, item := range list {
+				scanAttachmentImages(b, refs, cid, asMap(item), 0, seenModels)
+			}
+		}
+	}
+	for _, k := range []string{"linkCardInfos", "linkCardInfosV2", "linkCardInfo"} {
+		if v, ok := rowExt[k]; ok {
+			scanLinkCardImages(b, v)
+		}
+	}
+	if u, ok := rowExt["imageUrl"].(string); ok && strings.HasPrefix(u, "http") {
+		keys := []string{}
+		if ct == CTImage && rowKey != "" {
+			keys = append(keys, rowKey)
+		}
+		b.addCandidate(imageCandidate{URL: u, IsOriginal: !urlIsThumb(u)}, keys...)
+	}
+	if mid := sqlitex.Int(rowExt["topicSourceMsgId"]); mid != 0 {
+		refCID := firstNonEmpty(sqlitex.Str(rowExt["topicSourceCid"]), cid)
+		*refs = append(*refs, imageRef{CID: refCID, MID: mid})
+	}
+}
+
+func addImageContentImages(b *imageGroupBuilder, content map[string]any, extraKeys ...string) {
+	var keys []string
+	if am := asMap(content["authMedia"]); len(am) > 0 {
+		keys = append(keys, mediaKeys(sqlitex.Str(am["authMediaId"]))...)
+	}
+	var candidates []imageCandidate
+	if fp := sqlitex.Str(content["filepath"]); fp != "" {
+		candidates = append(candidates, imageCandidate{LocalPath: fp, IsOriginal: true})
+	}
+	if u := sqlitex.Str(content["url"]); u != "" {
+		candidates = append(candidates, imageCandidate{URL: u, IsOriginal: !urlIsThumb(u)})
+	}
+	if bp := sqlitex.Str(content["blurredPath"]); bp != "" {
+		candidates = append(candidates, imageCandidate{LocalPath: bp, Fallback: true})
+	}
+	if len(candidates) == 0 && len(keys) == 0 {
+		return
+	}
+	allKeys := append([]string{}, extraKeys...)
+	allKeys = append(allKeys, keys...)
+	b.addBundle(candidates, allKeys...)
+}
+
+func scanAttachmentImages(b *imageGroupBuilder, refs *[]imageRef, cid string, att map[string]any, depth int, seenModels map[string]bool) {
+	if len(att) == 0 {
+		return
+	}
+	ext := asMap(att["extension"])
+	if len(ext) == 0 {
+		return
+	}
+	if md := sqlitex.Str(ext["markdown"]); md != "" {
+		for _, u := range markdownImageURLs(md) {
+			b.addCandidate(imageCandidate{URL: u, IsOriginal: !urlIsThumb(u)})
+		}
+	}
+	if mid := sqlitex.Int(ext["md_original_mid"]); mid != 0 {
+		refCID := firstNonEmpty(sqlitex.Str(ext["md_original_cid"]), cid)
+		*refs = append(*refs, imageRef{CID: refCID, MID: mid})
+	}
+	if v, ok := ext["sourceMessageModel"]; ok {
+		scanSourceModelImages(b, refs, cid, v, depth+1, seenModels)
+	}
+	for _, k := range []string{"payload", "payloadV2"} {
+		if v, ok := ext[k]; ok {
+			scanPayloadImages(b, v, 0)
+		}
+	}
+	for _, k := range []string{"linkCardInfos", "linkCardInfosV2", "linkCardInfo"} {
+		if v, ok := ext[k]; ok {
+			scanLinkCardImages(b, v)
+		}
+	}
+	if u, ok := ext["imageUrl"].(string); ok && strings.HasPrefix(u, "http") {
+		b.addCandidate(imageCandidate{URL: u, IsOriginal: !urlIsThumb(u)})
+	}
+}
+
+func scanSourceModelImages(b *imageGroupBuilder, refs *[]imageRef, cid string, raw any, depth int, seenModels map[string]bool) {
+	if depth > 10 {
+		return
+	}
+	model := asMap(raw)
+	if len(model) == 0 {
+		return
+	}
+	modelCID := firstNonEmpty(sqlitex.Str(model["conversationId"]), cid)
+	if mid := sqlitex.Int(model["messageId"]); mid != 0 {
+		*refs = append(*refs, imageRef{CID: modelCID, MID: mid})
+		key := modelCID + "/" + strconv.FormatInt(mid, 10)
+		if seenModels[key] {
+			return
+		}
+		seenModels[key] = true
+	}
+	content := asMap(model["content"])
+	if len(content) == 0 {
+		return
+	}
+	if pc := asMap(content["photoContent"]); len(pc) > 0 {
+		scanPhotoContentImages(b, pc)
+	}
+	if sqlitex.Int(content["contentType"]) == CTImage {
+		addImageContentImages(b, content)
+	}
+	if atts, ok := content["attachments"].([]any); ok {
+		for _, item := range atts {
+			scanAttachmentImages(b, refs, modelCID, asMap(item), depth, seenModels)
+		}
+	}
+}
+
+func scanPhotoContentImages(b *imageGroupBuilder, pc map[string]any) {
+	var keys []string
+	keys = append(keys, mediaKeys(sqlitex.Str(pc["mediaId"]), sqlitex.Str(pc["authMediaId"]))...)
+	if am := asMap(pc["authMedia"]); len(am) > 0 {
+		keys = append(keys, mediaKeys(sqlitex.Str(am["authMediaId"]))...)
+	}
+	var candidates []imageCandidate
+	if p := firstNonEmpty(sqlitex.Str(pc["path"]), sqlitex.Str(pc["filepath"])); p != "" {
+		candidates = append(candidates, imageCandidate{LocalPath: p, IsOriginal: true})
+	}
+	if u, ok := pc["url"].(string); ok && strings.HasPrefix(u, "http") {
+		candidates = append(candidates, imageCandidate{URL: u, IsOriginal: !urlIsThumb(u)})
+	}
+	if len(candidates) > 0 {
+		b.addBundle(candidates, keys...)
+	} else if len(keys) > 0 {
+		b.placeholder(keys...)
+	}
+}
+
+func scanPayloadImages(b *imageGroupBuilder, raw any, depth int) {
+	if depth > 12 {
+		return
+	}
+	switch x := raw.(type) {
+	case string:
+		s := strings.TrimSpace(x)
+		if strings.HasPrefix(s, "{") || strings.HasPrefix(s, "[") {
+			var parsed any
+			if json.Unmarshal([]byte(s), &parsed) == nil {
+				scanPayloadImages(b, parsed, depth+1)
+			}
+		}
+	case []any:
+		for _, item := range x {
+			scanPayloadImages(b, item, depth+1)
+		}
+	case map[string]any:
+		if typ := sqlitex.Str(x["type"]); typ == "img" || typ == "image" {
+			addPayloadImage(b, x)
+		}
+		for _, child := range x {
+			scanPayloadImages(b, child, depth+1)
+		}
+	}
+}
+
+func addPayloadImage(b *imageGroupBuilder, item map[string]any) {
+	data := asMap(item["data"])
+	if len(data) == 0 {
+		data = asMap(item["value"])
+	}
+	if len(data) == 0 {
+		data = item
+	}
+	var keys []string
+	keys = append(keys, mediaKeys(sqlitex.Str(data["mediaId"]), sqlitex.Str(data["authMediaId"]))...)
+	urlValue := sqlitex.Str(data["url"])
+	if strings.HasPrefix(urlValue, "@") || strings.HasPrefix(urlValue, "$") || strings.HasPrefix(urlValue, "mediaId://") {
+		keys = append(keys, mediaKeys(urlValue)...)
+	}
+	if src, ok := data["src"].(string); ok && strings.HasPrefix(src, "mediaId://") {
+		keys = append(keys, mediaKeys(src)...)
+	}
+	var candidates []imageCandidate
+	if p := sqlitex.Str(data["path"]); p != "" {
+		candidates = append(candidates, imageCandidate{LocalPath: p, IsOriginal: true})
+	}
+	for _, k := range []string{"url", "src"} {
+		if u, ok := data[k].(string); ok && strings.HasPrefix(u, "http") && !strings.HasPrefix(u, "http://loc.dingtalk.com") {
+			candidates = append(candidates, imageCandidate{URL: u, IsOriginal: !urlIsThumb(u)})
+			break
+		}
+	}
+	if len(candidates) > 0 {
+		b.addBundle(candidates, keys...)
+	} else if len(keys) > 0 {
+		b.placeholder(keys...)
+	}
+}
+
+func scanLinkCardImages(b *imageGroupBuilder, raw any) {
+	node := parseJSONNode(raw)
+	items := []any{node}
+	if list, ok := node.([]any); ok {
+		items = list
+	}
+	for _, item := range items {
+		m := asMap(item)
+		if len(m) == 0 {
+			continue
+		}
+		if u, ok := m["img"].(string); ok && strings.HasPrefix(u, "http") {
+			b.addCandidate(imageCandidate{URL: u, IsOriginal: !urlIsThumb(u)})
+		}
+	}
+}
+
+func parseJSONNode(raw any) any {
+	switch x := raw.(type) {
+	case string:
+		s := strings.TrimSpace(x)
+		if strings.HasPrefix(s, "{") || strings.HasPrefix(s, "[") {
+			var parsed any
+			if json.Unmarshal([]byte(s), &parsed) == nil {
+				return parseJSONNode(parsed)
+			}
+		}
+		return x
+	case map[string]any, []any:
+		return x
+	}
+	return raw
+}
 
 var searchTextKeys = []string{
 	"markdown", "title", "desc", "searchDesc", "interactiveCardLastMessage", "f_name", "filename",

@@ -92,6 +92,7 @@ type projector struct {
 	botCIDs      map[string]bool
 	quoteCache   map[string]*qHit
 	quoteLookups int
+	imageInfos   map[messageKey][]rawImageInfo
 	singleByUID  map[int64]string
 	rawMsgTables []string
 }
@@ -492,21 +493,21 @@ func (p *projector) quoteHit(table, sourceCID string, sourceMid int64, visiting 
 		return &qHit{}
 	}
 	visiting[key] = true
-	q, full := p.lookupQuote(table, sourceMid, sourceCID, visiting)
+	q, full, images, refs, resultCID := p.lookupQuote(table, sourceMid, sourceCID, visiting)
 	delete(visiting, key)
-	hit := &qHit{quote: q, full: full}
+	hit := &qHit{quote: q, full: full, images: images, refs: refs, cid: resultCID, mid: sourceMid}
 	p.quoteCache[key] = hit
 	return hit
 }
 
-func (p *projector) lookupQuote(table string, mid int64, sourceCID string, visiting map[string]bool) (*quote, string) {
+func (p *projector) lookupQuote(table string, mid int64, sourceCID string, visiting map[string]bool) (*quote, string, *imageGroupBuilder, []imageRef, string) {
 	p.quoteLookups++
 	row, ok := queryRowMap(p.raw, `SELECT * FROM "`+table+`" WHERE mid = ? AND cid = ? LIMIT 1`, mid, sourceCID)
 	if !ok {
-		return nil, ""
+		return nil, "", nil, nil, ""
 	}
 	if rowInt(row, "recallStatus") != 0 {
-		return nil, ""
+		return nil, "", nil, nil, ""
 	}
 	resultCID := rowRaw(row, "cid")
 	if resultCID == "" {
@@ -518,6 +519,7 @@ func (p *projector) lookupQuote(table string, mid int64, sourceCID string, visit
 	attRaw := rowRaw(row, "attachments")
 	contentMap := jsonObject(rowRaw(row, "content"))
 	rowExt := jsonObject(rowRaw(row, "extension"))
+	images, refs := p.collectRowImages(resultCID, mid, ctInt, contentMap, rowExt, attRaw)
 	text, _ := contentText(ctInt, contentMap, rowExt, attRaw)
 	full := text
 	if ctInt == CTRichText {
@@ -545,7 +547,7 @@ func (p *projector) lookupQuote(table string, mid int64, sourceCID string, visit
 		SenderName:   cleanText(p.userName(resultCID, sender)),
 		CreatedAtStr: formatMS(created),
 		Text:         text,
-	}, full
+	}, full, images, refs, resultCID
 }
 
 func (p *projector) richTextText(cid string, content map[string]any, fallback string, visiting map[string]bool) string {
@@ -576,100 +578,188 @@ func (p *projector) richTextText(cid string, content map[string]any, fallback st
 	return fallback
 }
 
-func (p *projector) imageInfo(cid string, mid int64, blurredPath string) *imageInfo {
-	type imageCandidateEntry struct {
-		img        *image
-		isOriginal bool
+func (p *projector) loadImageInfo() {
+	p.imageInfos = map[messageKey][]rawImageInfo{}
+	rows, err := p.raw.Query(`SELECT cid, mid, url, local_path, image_type FROM im_image_info ORDER BY primary_key`)
+	if err != nil {
+		return
 	}
-	type pair struct{ entries []imageCandidateEntry }
-	info := &imageInfo{Images: []image{}}
-	var order []string
-	byBase := map[string]*pair{}
-	rows, err := p.raw.Query(`SELECT url, local_path, image_type FROM im_image_info WHERE cid = ? AND mid = ?
-		ORDER BY primary_key`, cid, mid)
-	if err == nil {
-		for rows.Next() {
-			var url, lp, typ any
-			rows.Scan(&url, &lp, &typ)
-			u := sqlitex.Str(url)
-			lpStr := sqlitex.Str(lp)
-			if u == "" && lpStr == "" {
-				continue
-			}
-			cached := false
-			var size int64
-			if st, err := os.Stat(lpStr); err == nil && st.Size() > 500 {
-				cached, size = true, st.Size()
-			}
-			isThumb := sqlitex.Int(typ) == 1 || thumbSuffix.MatchString(u)
-			base := thumbSuffix.ReplaceAllString(u, "")
-			if base == "" {
-				base = lpStr
-			}
-			pr := byBase[base]
-			if pr == nil {
-				pr = &pair{}
-				byBase[base] = pr
-				order = append(order, base)
-			}
-			img := &image{FileSize: size, URL: u, Cached: cached, LocalPath: lpStr}
-			pr.entries = append(pr.entries, imageCandidateEntry{img: img, isOriginal: !isThumb})
-		}
-		rows.Close()
-	}
-	for _, b := range order {
-		pr := byBase[b]
-		var candidates []storedCandidate
-		var cachedOrig, cachedThumb, firstOrig *image
-		for _, e := range pr.entries {
-			candidates = append(candidates, storedCandidate{
-				URL: e.img.URL, LocalPath: e.img.LocalPath, IsOriginal: e.isOriginal,
-			})
-			if e.isOriginal {
-				if firstOrig == nil {
-					firstOrig = e.img
-				}
-				if e.img.Cached && cachedOrig == nil {
-					cachedOrig = e.img
-				}
-			} else if e.img.Cached && cachedThumb == nil {
-				cachedThumb = e.img
-			}
-		}
-		var selected *image
-		selectedOrig := false
-		switch {
-		case cachedOrig != nil:
-			selected, selectedOrig = cachedOrig, true
-		case cachedThumb != nil:
-			selected = cachedThumb
-		case firstOrig != nil:
-			selected, selectedOrig = firstOrig, true
-		case len(pr.entries) > 0:
-			selected = pr.entries[0].img
-		}
-		if selected == nil {
+	defer rows.Close()
+	for rows.Next() {
+		var cid, mid, url, localPath, typ any
+		if rows.Scan(&cid, &mid, &url, &localPath, &typ) != nil {
 			continue
 		}
-		img := *selected
-		img.IsOriginal = selectedOrig
-		img.candidates = candidates
-		info.Images = append(info.Images, img)
+		cidStr := sqlitex.Str(cid)
+		midInt := sqlitex.Int(mid)
+		if cidStr == "" || midInt == 0 {
+			continue
+		}
+		u := sqlitex.Str(url)
+		lp := sqlitex.Str(localPath)
+		if u == "" && lp == "" {
+			continue
+		}
+		t := sqlitex.Int(typ)
+		isThumb := t == 1 || (t != 2 && urlIsThumb(u))
+		key := messageKey{CID: cidStr, MID: midInt}
+		p.imageInfos[key] = append(p.imageInfos[key], rawImageInfo{URL: u, LocalPath: lp, IsThumb: isThumb})
 	}
-	if len(info.Images) == 0 {
-		if blurredPath != "" {
-			if st, err := os.Stat(blurredPath); err == nil && st.Size() > 500 {
-				info.Images = append(info.Images, image{
-					FileSize: st.Size(), Cached: true, LocalPath: blurredPath,
-					candidates: []storedCandidate{{LocalPath: blurredPath}},
-				})
+}
+
+func (p *projector) collectRowImages(cid string, mid int64, ct int64, content, rowExt map[string]any, attRaw string) (*imageGroupBuilder, []imageRef) {
+	b := newImageGroupBuilder()
+	var refs []imageRef
+	rowKey := ""
+	if ct == CTImage {
+		rowKey = "row:" + cid + "/" + strconv.FormatInt(mid, 10)
+	}
+	collectMessageImageSources(b, &refs, cid, ct, content, rowExt, attRaw, rowKey)
+	for _, row := range p.imageInfos[messageKey{CID: cid, MID: mid}] {
+		keys := []string{}
+		if rowKey != "" {
+			keys = append(keys, rowKey)
+		}
+		b.addCandidate(imageCandidate{URL: row.URL, LocalPath: row.LocalPath, IsOriginal: !row.IsThumb}, keys...)
+	}
+	return b, dedupeImageRefs(refs)
+}
+
+func dedupeImageRefs(refs []imageRef) []imageRef {
+	out := make([]imageRef, 0, len(refs))
+	seen := map[imageRef]bool{}
+	for _, ref := range refs {
+		if ref.MID == 0 || ref.CID == "" || seen[ref] {
+			continue
+		}
+		seen[ref] = true
+		out = append(out, ref)
+	}
+	return out
+}
+
+func (p *projector) traceImageRefs(b *imageGroupBuilder, refs []imageRef, fallbackCID string, depth int, visited map[string]bool) {
+	if depth >= 10 {
+		return
+	}
+	for _, ref := range refs {
+		rcid := ref.CID
+		if rcid == "" {
+			rcid = fallbackCID
+		}
+		if rcid == "" || ref.MID == 0 {
+			continue
+		}
+		key := rcid + "/" + strconv.FormatInt(ref.MID, 10)
+		if visited[key] {
+			continue
+		}
+		visited[key] = true
+		table := p.cidTable[rcid]
+		if table == "" {
+			table = p.cidTable[fallbackCID]
+		}
+		if table == "" {
+			continue
+		}
+		hit := p.quoteHit(table, rcid, ref.MID, nil)
+		if hit == nil {
+			continue
+		}
+		if hit.images != nil {
+			b.merge(hit.images)
+		}
+		childCID := hit.cid
+		if childCID == "" {
+			childCID = rcid
+		}
+		p.traceImageRefs(b, hit.refs, childCID, depth+1, visited)
+	}
+}
+
+func imageLocalSize(path string) (int64, bool) {
+	if path == "" || strings.HasPrefix(path, `\\`) {
+		return 0, false
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		return 0, false
+	}
+	return st.Size(), true
+}
+
+func selectImageCandidate(cands []storedCandidate) image {
+	if len(cands) == 0 {
+		return image{}
+	}
+	type candidateState struct {
+		candidate storedCandidate
+		cached    bool
+		size      int64
+	}
+	states := make([]candidateState, 0, len(cands))
+	for _, c := range cands {
+		size, ok := imageLocalSize(c.LocalPath)
+		cached := ok && size > 500
+		states = append(states, candidateState{candidate: c, cached: cached, size: size})
+	}
+	chosen := 0
+	firstOrig, cachedOrig, cachedThumb := -1, -1, -1
+	for idx, st := range states {
+		if st.candidate.IsOriginal {
+			if firstOrig < 0 {
+				firstOrig = idx
 			}
+			if st.cached && cachedOrig < 0 {
+				cachedOrig = idx
+			}
+		} else if st.cached && cachedThumb < 0 {
+			cachedThumb = idx
 		}
 	}
-	if len(info.Images) > 0 {
-		p := info.Images[0]
-		info.FileSize, info.URL, info.Cached, info.LocalPath, info.IsOriginal = p.FileSize, p.URL, p.Cached, p.LocalPath, p.IsOriginal
+	switch {
+	case cachedOrig >= 0:
+		chosen = cachedOrig
+	case cachedThumb >= 0:
+		chosen = cachedThumb
+	case firstOrig >= 0:
+		chosen = firstOrig
 	}
+	picked := states[chosen]
+	img := image{URL: picked.candidate.URL, LocalPath: picked.candidate.LocalPath, IsOriginal: picked.candidate.IsOriginal, Cached: picked.cached}
+	if picked.cached {
+		img.FileSize = picked.size
+	}
+	return img
+}
+
+func (p *projector) imageInfoForRow(cid string, mid int64, ct int64, content, rowExt map[string]any, attRaw, ownText string) *imageInfo {
+	b, refs := p.collectRowImages(cid, mid, ct, content, rowExt, attRaw)
+	visited := map[string]bool{cid + "/" + strconv.FormatInt(mid, 10): true}
+	p.traceImageRefs(b, refs, cid, 0, visited)
+	groups := b.result()
+	if len(groups) == 0 {
+		if ct == CTImage || strings.Contains(ownText, "[图片]") {
+			return &imageInfo{Images: []image{}}
+		}
+		return nil
+	}
+	info := &imageInfo{Images: make([]image, 0, len(groups))}
+	for _, group := range groups {
+		if len(group) == 0 {
+			info.Images = append(info.Images, image{})
+			continue
+		}
+		cands := make([]storedCandidate, 0, len(group))
+		for _, c := range group {
+			cands = append(cands, storedCandidate{URL: c.URL, LocalPath: c.LocalPath, IsOriginal: c.IsOriginal})
+		}
+		img := selectImageCandidate(cands)
+		img.candidates = cands
+		info.Images = append(info.Images, img)
+	}
+	first := info.Images[0]
+	info.FileSize, info.URL, info.Cached, info.LocalPath, info.IsOriginal = first.FileSize, first.URL, first.Cached, first.LocalPath, first.IsOriginal
 	return info
 }
 
@@ -769,8 +859,19 @@ func (p *projector) projectRow(row map[string]any) *projectedMessage {
 		m.MentionsMe = false
 	}
 	m.ContentKind = contentKind(ct, m.IsSystem)
-	if ct == CTImage || strings.Contains(m.OwnText, "[图片]") {
-		m.ImageInfo = p.imageInfo(cid, mid, m.BlurredPath)
+	m.ImageInfo = p.imageInfoForRow(cid, mid, ct, content, rowExt, attRaw, m.OwnText)
+	imageURLs := map[string]bool{}
+	if m.ImageInfo != nil {
+		for _, img := range m.ImageInfo.Images {
+			if img.URL != "" {
+				imageURLs[img.URL] = true
+			}
+			for _, candidate := range img.candidates {
+				if candidate.URL != "" {
+					imageURLs[candidate.URL] = true
+				}
+			}
+		}
 	}
 	if card != nil && card.URL != "" {
 		m.Links = append(m.Links, linkRow{Kind: "card", Title: card.Title, URL: card.URL})
@@ -783,7 +884,7 @@ func (p *projector) projectRow(row map[string]any) *projectedMessage {
 		m.Links = append(m.Links, linkRow{Kind: "action", Title: title, URL: actionURL})
 	}
 	for _, a := range m.Attachments {
-		if a.URL != "" {
+		if a.URL != "" && !imageURLs[a.URL] {
 			m.Links = append(m.Links, linkRow{Kind: "attachment", Title: a.Description, URL: a.URL, Filename: a.Filename})
 		}
 	}
@@ -891,6 +992,7 @@ func Build(rawPath, outPath, uid, sourceDir, fingerprint string) (*BuildResult, 
 	}
 	p.rawMsgTables = tables
 	p.buildCIDTable(tables)
+	p.loadImageInfo()
 
 	cleanup := true
 	defer func() {

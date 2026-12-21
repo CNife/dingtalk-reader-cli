@@ -193,6 +193,20 @@ dingtalk-reader sql "SELECT cid, count(*) AS n FROM messages WHERE created_at >=
 - **提示 `NO_SNAPSHOT`（退出码 3）**：尚未生成本地快照，先运行 `dingtalk-reader sync`，或在当前查询命令上加 `--sync`。
 - **查不到最新消息**：运行 `dingtalk-reader sync` 刷新快照；若怀疑本地快照损坏，可运行 `dingtalk-reader sync --force` 重建。
 
+### 图片读取范围
+
+`messages --fields images` 与 `message` 输出中的 `images[]` 汇总消息可离线解析的图片信息，来源包括：
+
+- 单独图片消息：合并 `im_image_info` 与原始消息 `content` 中的 `filepath`、`url`、`blurredPath` 候选；
+- 富文本与引用消息：`attachments[].extension.markdown` 图片链接、`payload` / `payloadV2` 图片项，以及 `sourceMessageModel` 递归内容（深度上限 10，带访问集合防环）；
+- 引用原消息回溯：按 `md_original_mid` / `md_original_cid`、`sourceMessageModel.messageId` / `conversationId`、`topicSourceMsgId` / `topicSourceCid` 回溯原消息补充候选，优先本地缓存路径；
+- 链接预览图：`linkCardInfos[].img` 与 `linkCardInfo.img`；
+- 系统消息：附件扩展中的 `imageUrl` 与 `markdown` 图片。
+
+同一图片的多来源候选按去除缩略后缀的 URL 基名、本地路径与媒体标识合并去重，读取时按本地原图、缩略图、兜底候选的顺序选择可用文件；`cached`、`local_path`、`file_size` 在读取时按当前本地文件状态重新计算。有 URL 但本地未缓存的图片在正文保持 `[图片(未缓存)]`，URL 仅出现在 `images[]`，不写入 `message_links`。
+
+`dingtalk-reader` 不下载图片 URL、不做 OCR 或图像内容识别；不解析服务端 Wave 卡片，不把 `biz_custom_media_id` 当作图片路径，也不展开合并转发中的嵌套消息。
+
 ## 隐私与安全
 
 - 严格只读钉钉账号目录，不修改源数据库与 WAL 文件。
