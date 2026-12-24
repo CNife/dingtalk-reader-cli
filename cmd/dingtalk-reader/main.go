@@ -44,6 +44,7 @@ type globals struct {
 	dingtalkDir string
 	uid         string
 	verbose     bool
+	noSync      bool
 }
 
 type app struct {
@@ -55,7 +56,7 @@ type app struct {
 var currentApp *app
 
 var globalFlagNames = map[string]bool{
-	"data": true, "dingtalk-dir": true, "uid": true, "verbose": true, "help": true,
+	"data": true, "dingtalk-dir": true, "uid": true, "verbose": true, "no-sync": true, "help": true,
 }
 
 func main() {
@@ -133,6 +134,7 @@ func addGlobals(fs *pflag.FlagSet, g *globals, help *bool) {
 	fs.StringVar(&g.dingtalkDir, "dingtalk-dir", g.dingtalkDir, "")
 	fs.StringVar(&g.uid, "uid", g.uid, "")
 	fs.BoolVar(&g.verbose, "verbose", g.verbose, "")
+	fs.BoolVar(&g.noSync, "no-sync", g.noSync, "")
 	if help != nil {
 		fs.BoolVarP(help, "help", "h", false, "")
 	} else {
@@ -178,6 +180,9 @@ func (a *app) trailing() string {
 	}
 	if a.isSet("uid") {
 		parts = append(parts, "--uid", shellQuote(a.g.uid))
+	}
+	if a.isSet("no-sync") {
+		parts = append(parts, "--no-sync")
 	}
 	if len(parts) == 0 {
 		return ""
@@ -229,11 +234,22 @@ func classifyParseError(msg string) string {
 	case strings.Contains(msg, "--format"):
 		return "`--format` 已移除，现统一输出 TOON"
 	case strings.HasPrefix(msg, "unknown flag: "):
-		return "未知参数: --<flag>"
+		return "未知参数: " + strings.TrimPrefix(msg, "unknown flag: ")
 	case strings.HasPrefix(msg, "unknown shorthand flag: "):
-		return "未知参数: -<flag>"
+		rest := strings.TrimPrefix(msg, "unknown shorthand flag: ")
+		if i := strings.LastIndex(rest, " in -"); i >= 0 {
+			if token := strings.TrimSpace(rest[i+len(" in -"):]); token != "" {
+				return "未知参数: -" + token
+			}
+		}
+		if i := strings.Index(rest, "'"); i >= 0 {
+			if j := strings.Index(rest[i+1:], "'"); j >= 0 {
+				return "未知参数: -" + rest[i+1:i+1+j]
+			}
+		}
+		return "未知参数: " + rest
 	case strings.HasPrefix(msg, "flag needs an argument: "):
-		return "参数缺少值: --<flag>"
+		return "参数缺少值: " + strings.TrimPrefix(msg, "flag needs an argument: ")
 	case strings.HasPrefix(msg, "invalid argument "):
 		if name := invalidArgumentFlag(msg); name != "" {
 			return "参数值无效: " + name
@@ -254,7 +270,7 @@ func invalidArgumentFlag(msg string) string {
 	if j < 0 {
 		return ""
 	}
-	return prefix[j+len(` for "`):]
+	return strings.Trim(prefix[j+len(` for "`):], `"`)
 }
 
 func rootErrorHelp() []string {
@@ -459,48 +475,36 @@ func binPath() string {
 
 func commandHome() int {
 	a := currentApp
-	v, err := openVaultMode(a.g, true)
-	if err != nil {
-		return a.runtimeError(err, []string{a.cmd("--help")})
-	}
 	bin := binPath()
 	helpNoSnapshot := []string{
 		a.cmd("sync"),
 		a.cmd("--help"),
 	}
-	snap, r, err := acquireSnapshotReader(v)
-	if err != nil {
-		if errors.Is(err, errSnapshotUIDMismatch) {
-			return emitError(codeUIDMismatch, "指定的 UID 与现有快照不一致，请先运行 sync", []string{a.cmd("sync")})
-		}
-		if os.IsNotExist(err) {
-			o := obj(
-				field("bin", bin),
-				field("description", defaultDescription),
-				field("snapshot", "none"),
-				field("help", helpNoSnapshot),
-			)
-			return emitTOON(o)
-		}
-		return a.runtimeError(err, []string{a.cmd("status"), a.cmd("sync")})
+	s, code, done, missing := a.prepareSession()
+	if done {
+		return code
 	}
+	if missing {
+		o := obj(
+			field("bin", bin),
+			field("description", defaultDescription),
+			field("snapshot", "none"),
+			field("help", helpNoSnapshot),
+		)
+		return emitTOON(o)
+	}
+	r := s.r
 	defer r.Close()
 
 	st := r.Stats()
 	unreadConvs, unreadMsgs := r.UnreadSummary()
-	stale := v.SnapshotSourceChanged(snap)
 	snapFields := []toon.Field{
-		field("synced_at", formatMS(v.SnapshotSyncedAt(snap))),
+		field("synced_at", formatMS(s.v.SnapshotSyncedAt(s.snap))),
 		field("latest_message_at", st.LatestMessageAt),
-	}
-	if stale {
-		snapFields = append(snapFields, field("stale", true))
-	}
-	snapFields = append(snapFields,
 		field("conversations", st.Conversations),
 		field("unread_conversations", unreadConvs),
 		field("unread_messages", unreadMsgs),
-	)
+	}
 
 	o := obj(
 		field("bin", bin),

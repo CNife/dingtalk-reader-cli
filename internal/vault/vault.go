@@ -235,20 +235,12 @@ func (v *Vault) ExplicitUID() string {
 	return v.uid
 }
 
-func (v *Vault) SnapshotUID() string {
+func (v *Vault) snapshotUID() string {
 	p, err := v.readPointer()
 	if err != nil {
 		return ""
 	}
 	return p.UID
-}
-
-func (v *Vault) SyncedAt() int64 {
-	p, err := v.readPointer()
-	if err != nil {
-		return v.state.SyncedAt
-	}
-	return v.SnapshotSyncedAt(v.snapshotFromPointer(p))
 }
 
 func (v *Vault) SnapshotSyncedAt(s *Snapshot) int64 {
@@ -263,15 +255,7 @@ func (v *Vault) SnapshotSyncedAt(s *Snapshot) int64 {
 	return v.state.SyncedAt
 }
 
-func (v *Vault) SourceChanged() bool {
-	p, err := v.readPointer()
-	if err != nil {
-		return false
-	}
-	return v.SnapshotSourceChanged(v.snapshotFromPointer(p))
-}
-
-func (v *Vault) SnapshotSourceChanged(s *Snapshot) bool {
+func (v *Vault) SyncNeeded(s *Snapshot) (bool, bool) {
 	fingerprintValue := v.state.Fingerprint
 	sourceDir := v.state.SourceDir
 	uid := ""
@@ -284,35 +268,34 @@ func (v *Vault) SnapshotSourceChanged(s *Snapshot) bool {
 			sourceDir = sd
 		}
 	}
-	if fingerprintValue == "" {
-		return false
+	if v.dingtalkDir != "" {
+		sourceDir = v.dingtalkDir
 	}
 	var dirs []string
-	switch {
-	case sourceDir != "":
+	if sourceDir != "" {
 		dirs = append(dirs, sourceDir)
-	case v.dingtalkDir != "":
-		dirs = append(dirs, v.dingtalkDir)
-	default:
+	} else {
 		for _, a := range discoverAccounts() {
 			dirs = append(dirs, a.dir)
 		}
 	}
-	if len(dirs) == 0 {
-		return false
-	}
 	observed := false
 	for _, dir := range dirs {
-		fp := fingerprint(dir, uid)
-		if fp == "" {
+		live := fingerprint(dir, uid)
+		if live == "" {
 			continue
 		}
 		observed = true
-		if fp == fingerprintValue {
-			return false
+		if fingerprintValue != "" && live == fingerprintValue {
+			return false, true
 		}
 	}
-	return observed
+	return observed, observed
+}
+
+func (v *Vault) SourceReady() bool {
+	_, _, err := v.resolve()
+	return err == nil
 }
 
 func (v *Vault) Current() (string, string, error) {

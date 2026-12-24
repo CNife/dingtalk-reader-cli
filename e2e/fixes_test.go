@@ -143,7 +143,7 @@ func TestCLICandidateSelectionRefreshesAtRead(t *testing.T) {
 
 	messageImages := func() map[string]any {
 		t.Helper()
-		m := runCLIObject(t, home, "message", "g1", "420", "--data", dataDir)
+		m := runCLIObject(t, home, "message", "g1", "420", "--data", dataDir, "--fields", "images")
 		images := asObjects(t, fieldOf(t, m, "images"))
 		if len(images) != 1 {
 			t.Fatalf("message 420 images = %v", images)
@@ -214,7 +214,7 @@ func TestCLICandidateSelectionRefreshesAtRead(t *testing.T) {
 	if err := os.WriteFile(fallback, []byte(strings.Repeat("f", 100)), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	m = runCLIObject(t, home, "message", "g1", "421", "--data", dataDir)
+	m = runCLIObject(t, home, "message", "g1", "421", "--data", dataDir, "--fields", "attachments")
 	atts := asObjects(t, fieldOf(t, m, "attachments"))
 	if strField(t, m, "text") != "[文件: 候选附件.pdf (4KB) "+fallback+"]" ||
 		strField(t, atts[0], "local_path") != fallback || !boolField(t, atts[0], "local_available") {
@@ -257,7 +257,7 @@ func TestCLICandidateSelectionRefreshesAtRead(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	m = runCLIObject(t, home, "message", "g1", "421", "--data", dataDir)
+	m = runCLIObject(t, home, "message", "g1", "421", "--data", dataDir, "--fields", "attachments")
 	atts = asObjects(t, fieldOf(t, m, "attachments"))
 	if !strings.Contains(strField(t, m, "text"), "(未下载)") || boolField(t, atts[0], "local_available") {
 		t.Fatalf("cleared attachment candidates = text:%q att:%v", strField(t, m, "text"), atts[0])

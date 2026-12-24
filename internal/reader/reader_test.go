@@ -875,7 +875,7 @@ func TestMessagesAround(t *testing.T) {
 	f := buildFixture(t)
 	r := openFixture(t, f)
 
-	total, msgs, err := r.Around(f.cids["group"], 10, 2, false)
+	total, msgs, err := r.AroundWindow(f.cids["group"], 10, 2, 2, false, false, nil)
 	if err != nil || total != 5 || len(msgs) != 5 {
 		t.Fatalf("around total=%d len=%d err=%v", total, len(msgs), err)
 	}
@@ -884,14 +884,14 @@ func TestMessagesAround(t *testing.T) {
 			t.Fatalf("around[%d] = %d, want %d", i, msgs[i].ID, want)
 		}
 	}
-	total, msgs, err = r.Around(f.cids["group"], 10, 0, false)
+	total, msgs, err = r.AroundWindow(f.cids["group"], 10, 0, 0, false, false, nil)
 	if err != nil || total != 1 || msgs[0].ID != 10 {
 		t.Fatalf("around zero total=%d msgs=%+v err=%v", total, msgs, err)
 	}
-	if _, _, err := r.Around(f.cids["group"], 3, 2, false); err == nil {
+	if _, _, err := r.AroundWindow(f.cids["group"], 3, 2, 2, false, false, nil); err == nil {
 		t.Fatal("recalled mid accepted")
 	}
-	if _, _, err := r.Around("missing", 10, 2, false); err == nil {
+	if _, _, err := r.AroundWindow("missing", 10, 2, 2, false, false, nil); err == nil {
 		t.Fatal("unknown cid accepted")
 	}
 	r.Close()
@@ -906,11 +906,11 @@ func TestMessagesAround(t *testing.T) {
 		t.Fatal(err)
 	}
 	r = openFixture(t, f)
-	total, msgs, err = r.Around(f.cids["group"], 43, 1, true)
+	total, msgs, err = r.AroundWindow(f.cids["group"], 43, 1, 1, true, false, nil)
 	if err != nil || total != 2 || msgs[0].ID != 37 || msgs[1].ID != 43 {
 		t.Fatalf("around bot anchor total=%d msgs=%+v err=%v", total, msgs, err)
 	}
-	total, msgs, err = r.Around(f.cids["group"], 43, 1, false)
+	total, msgs, err = r.AroundWindow(f.cids["group"], 43, 1, 1, false, false, nil)
 	if err != nil || total != 2 || msgs[1].ID != 43 {
 		t.Fatalf("around bot included total=%d msgs=%+v err=%v", total, msgs, err)
 	}
@@ -1057,7 +1057,7 @@ func TestAwaitingIncludesArchivedAndBots(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := openFixture(t, f)
-	list, err := r.AwaitingReplies()
+	list, err := r.awaitingRepliesSince(defaultAwaitingSince(), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1088,7 +1088,7 @@ func TestAwaitingIncludesArchivedAndBots(t *testing.T) {
 func TestAwaitingReplies(t *testing.T) {
 	f := buildFixture(t)
 	r := openFixture(t, f)
-	list, err := r.AwaitingReplies()
+	list, err := r.awaitingRepliesSince(defaultAwaitingSince(), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1135,7 +1135,7 @@ func TestAwaitingReplies(t *testing.T) {
 		t.Fatal(err)
 	}
 	r = openFixture(t, f)
-	list, err = r.AwaitingReplies()
+	list, err = r.awaitingRepliesSince(defaultAwaitingSince(), true)
 	if err != nil || len(list) != 2 {
 		t.Fatalf("group awaiting = %+v err=%v", list, err)
 	}
@@ -1161,7 +1161,7 @@ func TestAwaitingReplies(t *testing.T) {
 	}
 	r = openFixture(t, f)
 	defer r.Close()
-	list, err = r.AwaitingReplies()
+	list, err = r.awaitingRepliesSince(defaultAwaitingSince(), true)
 	if err != nil || len(list) != 1 {
 		t.Fatalf("after reply awaiting = %+v err=%v", list, err)
 	}
@@ -1213,7 +1213,7 @@ func TestGroupAwaitingIgnoresMentionsAll(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := openFixture(t, f)
-	list, err := r.AwaitingReplies()
+	list, err := r.awaitingRepliesSince(defaultAwaitingSince(), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1582,7 +1582,7 @@ func TestAwaitingIgnoresSystemMessageAsReply(t *testing.T) {
 	if r.HasSpoken("g9") {
 		t.Fatal("system record counted as speech")
 	}
-	list, err := r.AwaitingReplies()
+	list, err := r.awaitingRepliesSince(defaultAwaitingSince(), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1612,7 +1612,7 @@ func TestAwaitingOrdersSameTimestampByMID(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := openFixture(t, f)
-	list, err := r.AwaitingReplies()
+	list, err := r.awaitingRepliesSince(defaultAwaitingSince(), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1654,7 +1654,7 @@ func TestSearchAndAwaitingRetainQuoteCache(t *testing.T) {
 	}
 
 	awaiting := openFixture(t, f)
-	list, err := awaiting.AwaitingReplies()
+	list, err := awaiting.awaitingRepliesSince(defaultAwaitingSince(), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1812,7 +1812,7 @@ func TestAwaitingReplyFiltersNoise(t *testing.T) {
 	}
 	r := openFixture(t, f)
 	defer r.Close()
-	list, err := r.AwaitingReplies()
+	list, err := r.awaitingRepliesSince(defaultAwaitingSince(), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1881,10 +1881,10 @@ func TestIncludeRecalledMessagesSearchAndAround(t *testing.T) {
 	if total, hits, err := r.Search("这条已撤回", Query{Limit: 50, IncludeRecalled: true}); err != nil || total != 1 || len(hits) != 1 || hits[0].ID != 3 {
 		t.Fatalf("include-recalled search total=%d hits=%+v err=%v", total, hits, err)
 	}
-	if _, _, err := r.Around(f.cids["single"], 3, 1, false); err == nil {
+	if _, _, err := r.AroundWindow(f.cids["single"], 3, 1, 1, false, false, nil); err == nil {
 		t.Fatal("default around exposed recalled message")
 	}
-	total, around, err := r.AroundRecalled(f.cids["single"], 3, 1, false, true)
+	total, around, err := r.AroundWindow(f.cids["single"], 3, 1, 1, false, true, nil)
 	if err != nil || len(around) != 3 {
 		t.Fatalf("include-recalled around total=%d msgs=%+v err=%v", total, around, err)
 	}
@@ -1981,7 +1981,7 @@ func TestAwaitingSkipsCardsAndKeepsVoice(t *testing.T) {
 	}
 	r := openFixture(t, f)
 	defer r.Close()
-	list, err := r.AwaitingReplies()
+	list, err := r.awaitingRepliesSince(defaultAwaitingSince(), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2084,7 +2084,7 @@ func TestRichTextQuoteDoesNotLeakMentions(t *testing.T) {
 	if err != nil || total != 1 || len(hits) != 1 || hits[0].ID != 146 {
 		t.Fatalf("search mentions-me own tail total=%d hits=%+v err=%v", total, hits, err)
 	}
-	list, err := r.AwaitingReplies()
+	list, err := r.awaitingRepliesSince(defaultAwaitingSince(), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2149,7 +2149,7 @@ func TestRichTextQuoteMentionDetectionExcludesQuotedSnippet(t *testing.T) {
 	if total, hits, err := r.Search("请确认", Query{MentionsMe: true, Limit: 50}); err != nil || total != 1 || len(hits) != 1 || hits[0].ID != 600 {
 		t.Fatalf("search mentions-me rich quote total=%d hits=%+v err=%v", total, hits, err)
 	}
-	list, err := r.AwaitingReplies()
+	list, err := r.awaitingRepliesSince(defaultAwaitingSince(), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2204,7 +2204,7 @@ func TestAwaitingSkipsNoiseAndKeepsOlderCandidate(t *testing.T) {
 	}
 	r := openFixture(t, f)
 	defer r.Close()
-	list, err := r.AwaitingReplies()
+	list, err := r.awaitingRepliesSince(defaultAwaitingSince(), true)
 	if err != nil {
 		t.Fatal(err)
 	}

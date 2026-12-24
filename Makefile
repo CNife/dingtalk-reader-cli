@@ -5,7 +5,7 @@ LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.dat
 BIN ?= dingtalk-reader
 GOPATH_DIR := $(firstword $(subst :, ,$(shell go env GOPATH)))
 
-.PHONY: build install test lint snapshot
+.PHONY: build install test lint snapshot skill skill-check
 
 build:
 	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN) ./cmd/dingtalk-reader
@@ -15,6 +15,12 @@ install:
 
 test:
 	go test ./...
+
+skill:
+	UPDATE_SKILL=1 go test ./cmd/dingtalk-reader -run TestSkillDoc
+
+skill-check:
+	go test ./cmd/dingtalk-reader -run TestSkillDoc
 
 lint:
 	go vet ./...

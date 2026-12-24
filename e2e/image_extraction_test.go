@@ -144,7 +144,7 @@ func TestCLIImageExtractionCoverage(t *testing.T) {
 
 	messageImages := func(mid int64) (map[string]any, []map[string]any) {
 		t.Helper()
-		m := runCLIObject(t, home, "message", "g1", strconv.FormatInt(mid, 10), "--data", dataDir)
+		m := runCLIObject(t, home, "message", "g1", strconv.FormatInt(mid, 10), "--data", dataDir, "--fields", "images")
 		return m, asObjects(t, fieldOf(t, m, "images"))
 	}
 	assertSingleImage := func(mid int64, url, local string, cached, original bool) map[string]any {

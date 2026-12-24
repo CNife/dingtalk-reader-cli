@@ -9,8 +9,8 @@ ael.Requirement("readonly_cli") {
 
 ael.Requirement("cli_output_contract") {
     title = "命令行输出契约"
-    statement = "所有命令默认且唯一输出 TOON 到 stdout（版本输出与 --help 为纯文本），错误也以 TOON error/code/help 写 stdout；stderr 仅保留 --verbose 调试日志，旧 JSON/text 与 --format 兼容面已移除。"
-    description = "TOON 结构字段名与错误码用英文，文案、错误说明与 help[] 用简明中文；退出码 0/1/2/3，显式 --format 返回 2。"
+    statement = "所有命令默认且唯一输出 TOON 到 stdout（版本输出、--help 与 message --body-only 的纯多行正文为纯文本），错误也以 TOON error/code/help 写 stdout；stderr 仅保留 --verbose 调试日志，旧 JSON/text 与 --format 兼容面已移除。"
+    description = "TOON 结构字段名与错误码用英文，文案、错误说明与 help[] 用简明中文；退出码 0/1/2/3，显式 --format 返回 2；message --body-only 仅输出未转义正文以适配长文本消费。"
 }
 
 ael.Constraint("pure_go_sqlite") {

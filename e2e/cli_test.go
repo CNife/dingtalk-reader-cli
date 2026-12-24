@@ -921,16 +921,19 @@ func TestHome(t *testing.T) {
 	}
 
 	source := filepath.Join(home3, ".config", "DingTalk", testUID+"_v2", "DBFiles", "dingtalk.db")
+	beforeSnap := snapshotPath(t, dataDir3)
 	future := time.Now().Add(time.Hour)
 	if err := os.Chtimes(source, future, future); err != nil {
 		t.Fatal(err)
 	}
 	m = runCLIObject(t, home3, "--data", dataDir3)
 	snap = mapField(t, m, "snapshot")
-	if !boolField(t, snap, "stale") {
-		t.Fatalf("stale home snapshot = %v", snap)
+	if hasKey(snap, "stale") {
+		t.Fatalf("home snapshot should not report stale: %v", snap)
 	}
-	assertHelpContains(t, m, "dingtalk-reader sync")
+	if afterSnap := snapshotPath(t, dataDir3); afterSnap == beforeSnap {
+		t.Fatalf("mtime change did not auto-sync snapshot: %s", afterSnap)
+	}
 }
 
 func TestCLIReadsV3(t *testing.T) {
@@ -1055,7 +1058,7 @@ func TestCLIReadsV3(t *testing.T) {
 	if empty := strField(t, m, "messages"); !strings.Contains(empty, "0 条匹配消息") || !strings.Contains(empty, "q=text") {
 		t.Fatalf("empty search message = %q", empty)
 	}
-	assertHelpContains(t, m, "sync")
+	assertHelpContains(t, m, `search "<关键词>" --any`)
 
 	m = runCLIObject(t, home, "search", "第一条", "--data", dataDir, "--to", "yesterday")
 	if numField(t, m, "count") != 0 {
@@ -1079,15 +1082,12 @@ func TestCLIReadsV3(t *testing.T) {
 	assertError(t, m, "VALIDATION_ERROR", "时间")
 
 	fresh := filepath.Join(t.TempDir(), "fresh")
-	m, _ = runCLIError(t, home, 3, "conversations", "--data", fresh)
-	assertError(t, m, "NO_SNAPSHOT", "尚未同步")
-	assertHelpContains(t, m, "dingtalk-reader sync --data "+fresh)
-	if _, err := os.Stat(fresh); !os.IsNotExist(err) {
-		t.Fatalf("no-snapshot read created data dir: %v", err)
-	}
-	m = runCLIObject(t, home, "conversations", "--data", fresh, "--sync")
+	m = runCLIObject(t, home, "conversations", "--data", fresh)
 	if numField(t, m, "count") != 2 {
-		t.Fatalf("read with sync = %v", m)
+		t.Fatalf("read with auto-sync = %v", m)
+	}
+	if _, err := os.Stat(filepath.Join(fresh, "decrypted", "current")); err != nil {
+		t.Fatalf("auto-sync snapshot pointer missing: %v", err)
 	}
 
 	badUIDData := filepath.Join(t.TempDir(), "bad-uid")
@@ -1520,7 +1520,7 @@ func TestCLIQueryOverview(t *testing.T) {
 	if empty := strField(t, m, "contacts"); !strings.Contains(empty, "0 个匹配联系人") || !strings.Contains(empty, "query=不存在的人") {
 		t.Fatalf("contacts empty = %q", empty)
 	}
-	assertHelpContains(t, m, "sync")
+	assertHelpContains(t, m, "contacts --limit 200")
 	m, _ = runCLIError(t, home, 2, "contacts", "--data", dataDir, "--fields", "bogus")
 	assertError(t, m, "VALIDATION_ERROR", "合法字段")
 	for _, legal := range []string{"groups", "alias", "aliases"} {
@@ -1784,7 +1784,7 @@ func TestCLIHelpAndValidation(t *testing.T) {
 	}{
 		{[]string{"--help"}, []string{"命令:", "contacts", "TOON", "--verbose", "--fields"}},
 		{[]string{"messages", "--help"}, []string{"--around", "--group-by-conv", "时间格式 T", "--context N", "--fields", "--full"}},
-		{[]string{"search", "--help"}, []string{"引号", "AND", "--sender", "--mentions-me", "--fields"}},
+		{[]string{"search", "--help"}, []string{"引号", "AND", "--any", "--sender", "--mentions-me", "--fields"}},
 		{[]string{"conversations", "--help"}, []string{"--awaiting-reply", "--include-archived", "--no-top", "--fields", "--full"}},
 		{[]string{"unread", "--help"}, []string{"--max-messages", "未读", "--full"}},
 		{[]string{"contacts", "--help"}, []string{"QUERY", "共同群", "--fields"}},
@@ -1794,7 +1794,7 @@ func TestCLIHelpAndValidation(t *testing.T) {
 		{[]string{"help", "version"}, []string{"用法:", "输出版本号"}},
 		{[]string{"sync", "--help"}, []string{"--force", "指纹"}},
 		{[]string{"help", "search"}, []string{"引号", "时间格式 T"}},
-		{[]string{"message", "--help"}, []string{"<cid>", "<mid>", "--full", "flags"}},
+		{[]string{"message", "--help"}, []string{"<cid>", "<mid>", "--fields", "--body-only", "--full", "flags"}},
 	} {
 		stdout, stderr, code := runCLI(t, home, tc.args...)
 		if code != 0 || stderr != "" {
@@ -1809,6 +1809,29 @@ func TestCLIHelpAndValidation(t *testing.T) {
 			t.Fatalf("%v help still mentions --format: %s", tc.args, stdout)
 		}
 	}
+	for _, tc := range []struct {
+		args    []string
+		removed []string
+	}{
+		{[]string{"search", "--help"}, []string{"--fallback", "--sync"}},
+		{[]string{"messages", "--help"}, []string{"--before-count", "--after-count", "--quote-chain", "--sync"}},
+		{[]string{"conversations", "--help"}, []string{"--sync"}},
+		{[]string{"contacts", "--help"}, []string{"--sync"}},
+		{[]string{"unread", "--help"}, []string{"--sync"}},
+		{[]string{"members", "--help"}, []string{"--sync"}},
+		{[]string{"message", "--help"}, []string{"--sync"}},
+		{[]string{"sql", "--help"}, []string{"--sync"}},
+	} {
+		stdout, stderr, code := runCLI(t, home, tc.args...)
+		if code != 0 || stderr != "" {
+			t.Fatalf("%v exit=%d stderr=%s", tc.args, code, stderr)
+		}
+		for _, removed := range tc.removed {
+			if strings.Contains(stdout, removed) {
+				t.Fatalf("%v help still mentions %s: %s", tc.args, removed, stdout)
+			}
+		}
+	}
 
 	bad := [][]string{
 		{"messages", "--data", dataDir, "--around", "12"},
@@ -1817,7 +1840,6 @@ func TestCLIHelpAndValidation(t *testing.T) {
 		{"messages", "--data", dataDir, "--context", "-1", single},
 		{"members", "--data", dataDir},
 		{"members", "--data", dataDir, single},
-		{"contacts", "--data", dataDir, "a", "b"},
 		{"unread", "--data", dataDir, "--max-messages", "-2"},
 		{"search", "--data", dataDir, "--type", "all", "x"},
 		{"search", "--data", dataDir, "--from", "nonsense", "x"},
@@ -1835,7 +1857,7 @@ func TestCLIHelpAndValidation(t *testing.T) {
 	}
 	m, _ := runCLIError(t, home, 1, "messages", "g1", "--data", dataDir, "--around", "999", "--context", "1")
 	assertError(t, m, "NOT_FOUND", "未找到")
-	assertHelpContains(t, m, "messages <cid> --sync")
+	assertHelpContains(t, m, "message g1 999")
 	m, _ = runCLIError(t, home, 2, "help", "nope")
 	assertError(t, m, "VALIDATION_ERROR", "未知命令")
 	m, _ = runCLIError(t, home, 2, "nope")
@@ -1847,6 +1869,9 @@ func TestCLIHelpAndValidation(t *testing.T) {
 	assertError(t, m, "VALIDATION_ERROR", "未知参数")
 	if !strings.Contains(out, "conversations 合法参数:") || !strings.Contains(out, "--keyword") || !strings.Contains(out, "全局参数:") || !strings.Contains(out, "--data") || !strings.Contains(out, "--verbose") {
 		t.Fatalf("unknown flag help missing legal params: %s", out)
+	}
+	if !strings.Contains(out, "--foo") {
+		t.Fatalf("unknown flag error does not echo --foo: %s", out)
 	}
 
 	for _, args := range [][]string{
@@ -1947,6 +1972,7 @@ func TestCLIOptionParsing(t *testing.T) {
 		{"version", "--version"},
 		{"conversations", "--data", dataDir, "--version"},
 		{"messages", "g1", "--data", dataDir, "--version"},
+		{"messages", "g1", "--data", dataDir, "--sync"},
 	} {
 		m, _ := runCLIError(t, home, 2, args...)
 		assertError(t, m, "VALIDATION_ERROR", "未知参数")
@@ -1956,7 +1982,7 @@ func TestCLIOptionParsing(t *testing.T) {
 		t.Fatalf("version global help exit=%d out=%s stderr=%s", code, stdout, stderr)
 	}
 	m, _ := runCLIError(t, home, 1, "messages", "g1", "--data", dataDir, "--uid", "11111111")
-	assertError(t, m, "UID_MISMATCH", "UID")
+	assertError(t, m, "RUNTIME_ERROR", "UID")
 	assertHelpContains(t, m, "sync")
 }
 
@@ -2177,12 +2203,16 @@ func TestCLIMessageDetail(t *testing.T) {
 	if !strings.Contains(strField(t, m, "text"), "回复正文") || !strings.Contains(strField(t, m, "text"), "引用 张三") {
 		t.Fatalf("quote message text = %v", m)
 	}
+	if hasKey(m, "quote") {
+		t.Fatalf("default detail should omit quote metadata: %v", m)
+	}
+	m = runCLIObject(t, home, "message", "g1", "8", "--data", dataDir, "--fields", "quote")
 	quote := mapField(t, m, "quote")
 	if strField(t, quote, "sender_name") != "张三" || !strings.Contains(strField(t, quote, "text"), "群消息正文") {
 		t.Fatalf("quote metadata = %v", quote)
 	}
 
-	m = runCLIObject(t, home, "message", "g1", "9", "--data", dataDir)
+	m = runCLIObject(t, home, "message", "g1", "9", "--data", dataDir, "--fields", "card")
 	if !strings.Contains(strField(t, m, "text"), "周报卡片") {
 		t.Fatalf("card text = %v", m)
 	}
@@ -2191,7 +2221,7 @@ func TestCLIMessageDetail(t *testing.T) {
 		t.Fatalf("card metadata = %v", card)
 	}
 
-	m = runCLIObject(t, home, "message", "g1", "16", "--data", dataDir)
+	m = runCLIObject(t, home, "message", "g1", "16", "--data", dataDir, "--fields", "attachments,reactions")
 	atts := asObjects(t, fieldOf(t, m, "attachments"))
 	if len(atts) != 1 || strField(t, atts[0], "filename") != "附件.txt" {
 		t.Fatalf("attachments metadata = %v", atts)
@@ -2201,7 +2231,7 @@ func TestCLIMessageDetail(t *testing.T) {
 		t.Fatalf("reactions metadata = %v", reactions)
 	}
 
-	m = runCLIObject(t, home, "message", "g1", "13", "--data", dataDir)
+	m = runCLIObject(t, home, "message", "g1", "13", "--data", dataDir, "--fields", "images")
 	images := asObjects(t, fieldOf(t, m, "images"))
 	if len(images) != 1 || strField(t, images[0], "local_path") == "" {
 		t.Fatalf("images metadata = %v", images)
@@ -2215,9 +2245,9 @@ func TestCLIMessageDetail(t *testing.T) {
 	assertHelpContains(t, m, "messages <cid> --around <mid>")
 
 	freshData := filepath.Join(t.TempDir(), "fresh")
-	m = runCLIObject(t, home, "message", testUID+":"+testPeer, "1", "--data", freshData, "--sync")
+	m = runCLIObject(t, home, "message", testUID+":"+testPeer, "1", "--data", freshData)
 	if numField(t, m, "mid") != 1 {
-		t.Fatalf("message --sync = %v", m)
+		t.Fatalf("message auto-sync = %v", m)
 	}
 }
 
@@ -2398,12 +2428,12 @@ func TestCLIReviewRegressions(t *testing.T) {
 	if !foundWhitespace {
 		t.Fatalf("whitespace list text lost: %v", m)
 	}
-	m = runCLIObject(t, home, "message", "g1", "305", "--data", dataDir, "--full")
+	m = runCLIObject(t, home, "message", "g1", "305", "--data", dataDir, "--fields", "attachments", "--full")
 	colAtts := asObjects(t, fieldOf(t, m, "attachments"))
 	if len(colAtts) != 1 || strField(t, colAtts[0], "markdown") != "列MD" || strField(t, colAtts[0], "description") != "列描述" {
 		t.Fatalf("column attachment metadata = %v", colAtts)
 	}
-	m = runCLIObject(t, home, "message", "g1", "309", "--data", dataDir, "--full")
+	m = runCLIObject(t, home, "message", "g1", "309", "--data", dataDir, "--fields", "attachments", "--full")
 	colAtts = asObjects(t, fieldOf(t, m, "attachments"))
 	if len(colAtts) != 1 || strField(t, colAtts[0], "markdown") != "内容MD" || strField(t, colAtts[0], "description") != "内容描述" {
 		t.Fatalf("column attachment content fallback metadata = %v", colAtts)
@@ -2459,29 +2489,39 @@ func TestCLIReviewRegressions(t *testing.T) {
 		t.Fatalf("messages --full lost whitespace around reaction: %v", m)
 	}
 
-	m = runCLIObject(t, home, "message", "g1", "302", "--data", dataDir, "--full")
+	m = runCLIObject(t, home, "message", "g1", "302", "--data", dataDir, "--fields", "quote", "--full")
 	quote := mapField(t, m, "quote")
-	if strField(t, quote, "text") != quoteText || hasKey(m, "help") {
+	if strField(t, quote, "text") != quoteText {
 		t.Fatalf("full quote metadata truncated: %v", m)
 	}
-	m = runCLIObject(t, home, "message", "g1", "302", "--data", dataDir)
+	if hasKey(m, "help") {
+		if h := strings.Join(helpList(t, m), " "); strings.Contains(h, "--full") {
+			t.Fatalf("full quote help still suggests --full: %v", h)
+		}
+	}
+	m = runCLIObject(t, home, "message", "g1", "302", "--data", dataDir, "--fields", "quote")
 	quote = mapField(t, m, "quote")
 	if !strings.HasSuffix(strField(t, quote, "text"), "... (已截断，共 1300 字)") {
 		t.Fatalf("quote truncation marker missing: %v", quote)
 	}
-	assertHelpContains(t, m, "message g1 302 --full")
+	assertHelpContains(t, m, "message g1 302 --fields quote --full")
 
-	m = runCLIObject(t, home, "message", "g1", "303", "--data", dataDir, "--full")
+	m = runCLIObject(t, home, "message", "g1", "303", "--data", dataDir, "--fields", "attachments", "--full")
 	atts := asObjects(t, fieldOf(t, m, "attachments"))
 	if len(atts) != 1 || strField(t, atts[0], "markdown") != attachText || strField(t, atts[0], "description") != descText {
 		t.Fatalf("full attachment metadata truncated: %v", atts)
 	}
-	m = runCLIObject(t, home, "message", "g1", "303", "--data", dataDir)
+	if hasKey(m, "help") {
+		if h := strings.Join(helpList(t, m), " "); strings.Contains(h, "--full") {
+			t.Fatalf("full attachment help still suggests --full: %v", h)
+		}
+	}
+	m = runCLIObject(t, home, "message", "g1", "303", "--data", dataDir, "--fields", "attachments")
 	atts = asObjects(t, fieldOf(t, m, "attachments"))
 	if !strings.HasSuffix(strField(t, atts[0], "markdown"), "... (已截断，共 1300 字)") || !strings.HasSuffix(strField(t, atts[0], "description"), "... (已截断，共 1300 字)") {
 		t.Fatalf("attachment truncation marker missing: %v", atts)
 	}
-	assertHelpContains(t, m, "message g1 303 --full")
+	assertHelpContains(t, m, "message g1 303 --fields attachments --full")
 
 	m = runCLIObject(t, home, "messages", "--sender", "张三", "--data", dataDir)
 	foundTruncated := false
@@ -2523,21 +2563,24 @@ func TestCLIReviewRegressions(t *testing.T) {
 		t.Fatalf("search help lost terms/fields/full: %v", h)
 	}
 	m, _ = runCLIError(t, home, 2, "messages", "g1", "--data", dataDir, "--limit", "张三")
-	if errText := strField(t, m, "error"); !strings.Contains(errText, "参数值无效") || strings.Contains(errText, "张三") {
+	if errText := strField(t, m, "error"); errText != "参数值无效: --limit" {
 		t.Fatalf("invalid numeric error leaked value: %v", m)
 	}
 	m, _ = runCLIError(t, home, 2, "search", "x", "--data", dataDir, "--from", "联系人张三")
 	if errText := strField(t, m, "error"); !strings.Contains(errText, "无效的时间") || strings.Contains(errText, "联系人张三") {
 		t.Fatalf("invalid time error leaked value: %v", m)
 	}
-	for _, args := range [][]string{
-		{"messages", "--张三"},
-		{"messages", "-张"},
-		{"messages", "--data"},
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"messages", "--张三"}, "未知参数: --张三"},
+		{[]string{"messages", "-张"}, "未知参数: -张"},
+		{[]string{"messages", "--data"}, "参数缺少值: --data"},
 	} {
-		m, _ = runCLIError(t, home, 2, args...)
-		if errText := strField(t, m, "error"); strings.Contains(errText, "张三") || strings.Contains(errText, "张") {
-			t.Fatalf("parse error leaked raw input for %v: %v", args, m)
+		m, _ = runCLIError(t, home, 2, tc.args...)
+		if errText := strField(t, m, "error"); errText != tc.want {
+			t.Fatalf("parse error for %v = %q want %q", tc.args, errText, tc.want)
 		}
 	}
 
@@ -2670,7 +2713,6 @@ func TestCLIAwaitingSinceValidationBeforeSnapshot(t *testing.T) {
 	for _, args := range [][]string{
 		{"conversations", "--data", dataDir, "--awaiting-since", "nonsense"},
 		{"conversations", "--data", dataDir, "--awaiting-since", ""},
-		{"conversations", "--data", dataDir, "--awaiting-since", "nonsense", "--sync"},
 		{"conversations", "--data", dataDir, "--active-since", "nonsense"},
 		{"messages", "g1", "--data", dataDir, "--date", "nonsense"},
 		{"messages", "g1", "--data", dataDir, "--from", "nonsense"},
@@ -2753,7 +2795,7 @@ func TestCLIRichTextQuoteFullOriginal(t *testing.T) {
 	}
 }
 
-func TestCLISnapshotStaleSignal(t *testing.T) {
+func TestCLIQueryAutoSync(t *testing.T) {
 	home := t.TempDir()
 	acct := filepath.Join(t.TempDir(), testUID+"_v2")
 	plain := filepath.Join(t.TempDir(), "plain.db")
@@ -2773,62 +2815,52 @@ func TestCLISnapshotStaleSignal(t *testing.T) {
 		t.Fatalf("fresh conversations has stale: %v", m)
 	}
 	source := filepath.Join(acct, "DBFiles", "dingtalk.db")
+	beforeSnap := snapshotPath(t, dataDir)
 	future := time.Now().Add(time.Hour)
 	if err := os.Chtimes(source, future, future); err != nil {
 		t.Fatal(err)
 	}
 	out, stderr, code = runCLI(t, home, "conversations", "--data", dataDir)
 	if code != 0 || stderr != "" {
-		t.Fatalf("stale conversations exit=%d stderr=%s out=%s", code, stderr, out)
+		t.Fatalf("auto-sync conversations exit=%d stderr=%s out=%s", code, stderr, out)
 	}
 	if strings.Contains(out, acct) {
-		t.Fatalf("stale conversations leaked recorded source path: %s", out)
+		t.Fatalf("auto-sync conversations leaked recorded source path: %s", out)
 	}
 	m = decodeTOON(t, out)
-	if !boolField(t, m, "stale") {
-		t.Fatalf("stale conversations = %v", m)
-	}
-	assertHelpContains(t, m, "dingtalk-reader sync --data "+dataDir)
-	out, stderr, code = runCLI(t, home, "status", "--data", dataDir)
-	if code != 0 || stderr != "" || strings.Contains(out, acct) {
-		t.Fatalf("stale status exit=%d stderr=%s out=%s", code, stderr, out)
-	}
-	m = decodeTOON(t, out)
-	if !boolField(t, m, "stale") {
-		t.Fatalf("stale status = %v", m)
-	}
-	assertHelpContains(t, m, "dingtalk-reader sync --data "+dataDir)
-	m = runCLIObject(t, home, "conversations", "--data", dataDir, "--sync", "--dingtalk-dir", acct)
 	if hasKey(m, "stale") {
-		t.Fatalf("refreshed conversations has stale: %v", m)
+		t.Fatalf("auto-synced conversations has stale: %v", m)
+	}
+	if afterSnap := snapshotPath(t, dataDir); afterSnap == beforeSnap {
+		t.Fatalf("source mtime change did not rebuild snapshot: %s", afterSnap)
+	}
+	if err := os.Remove(source); err != nil {
+		t.Fatal(err)
+	}
+	m = runCLIObject(t, home, "conversations", "--data", dataDir)
+	if hasKey(m, "stale") || numField(t, m, "count") == 0 {
+		t.Fatalf("offline fallback conversations = %v", m)
 	}
 	m = runCLIObject(t, home, "status", "--data", dataDir)
 	if hasKey(m, "stale") || hasKey(m, "help") {
-		t.Fatalf("refreshed status = %v", m)
+		t.Fatalf("status = %v", m)
 	}
 }
 
-func TestCLISnapshotStaleWithRecordedSource(t *testing.T) {
+func TestCLINoSyncSkipsAutoSync(t *testing.T) {
 	home, dataDir := setupFeature(t)
 	source := filepath.Join(home, ".config", "DingTalk", testUID+"_v2", "DBFiles", "dingtalk.db")
+	beforeSnap := snapshotPath(t, dataDir)
 	future := time.Now().Add(time.Hour)
 	if err := os.Chtimes(source, future, future); err != nil {
 		t.Fatal(err)
 	}
-	out, stderr, code := runCLI(t, home, "conversations", "--data", dataDir)
-	if code != 0 || stderr != "" {
-		t.Fatalf("stale conversations exit=%d stderr=%s out=%s", code, stderr, out)
-	}
-	if strings.Contains(out, filepath.Dir(source)) {
-		t.Fatalf("stale output leaked source dir: %s", out)
-	}
-	m := decodeTOON(t, out)
-	if !boolField(t, m, "stale") {
-		t.Fatalf("stale = %v", m)
-	}
-	m = runCLIObject(t, home, "conversations", "--data", dataDir, "--sync")
+	m := runCLIObject(t, home, "conversations", "--data", dataDir, "--no-sync")
 	if hasKey(m, "stale") {
-		t.Fatalf("sync refresh still stale: %v", m)
+		t.Fatalf("no-sync conversations has stale: %v", m)
+	}
+	if afterSnap := snapshotPath(t, dataDir); afterSnap != beforeSnap {
+		t.Fatalf("--no-sync rebuilt snapshot: %s -> %s", beforeSnap, afterSnap)
 	}
 }
 
@@ -2849,4 +2881,126 @@ func TestCLIHelpAndValidationExtra(t *testing.T) {
 
 func todayArg() string {
 	return time.Now().Format("2006-01-02")
+}
+
+func TestCLIBatchAndCompatibility(t *testing.T) {
+	home, dataDir := setupFeature(t)
+	now := time.Now().UnixMilli()
+	longBody := "第一行\n" + strings.Repeat("长", 420)
+	mutateSource(t, home, dataDir, func(db *sql.DB) {
+		insert := func(cid string, mid int64, text string) {
+			execSQL(t, db, `INSERT INTO tbmsg_001 VALUES (?, ?, ?, ?, 1, ?, 0, '', '', 0, '')`,
+				mid, cid, "77777777", now+mid*1000, `{"text":`+strconv.Quote(text)+`}`)
+		}
+		insert("g1", 601, longBody)
+		insert("g1", 602, "唯一mid正文")
+		insert("g2", 602, "重复mid正文")
+		insert("g1", 603, "批量g1消息")
+		insert("g2", 604, "批量g2消息")
+	})
+
+	m := runCLIObject(t, home, "conversations", "项目群", "--data", dataDir)
+	if numField(t, m, "count") != 1 || strField(t, asObjects(t, fieldOf(t, m, "conversations"))[0], "cid") != "g1" {
+		t.Fatalf("conversations query positional = %v", m)
+	}
+	byFlag := runCLIObject(t, home, "conversations", "--keyword", "项目群", "--data", dataDir)
+	if numField(t, byFlag, "count") != numField(t, m, "count") {
+		t.Fatalf("conversations --keyword = %v", byFlag)
+	}
+	if m, _ := runCLIError(t, home, 2, "conversations", "项目群", "--keyword", "老张", "--data", dataDir); strField(t, m, "code") != "VALIDATION_ERROR" {
+		t.Fatalf("conversations conflict = %v", m)
+	}
+	if m, _ := runCLIError(t, home, 2, "conversations", "a", "b", "--data", dataDir); strField(t, m, "code") != "VALIDATION_ERROR" {
+		t.Fatalf("conversations extra positional = %v", m)
+	}
+
+	batch := runCLIObject(t, home, "messages", "g1,g2", "--data", dataDir, "--limit", "100")
+	rows := asObjects(t, fieldOf(t, batch, "messages"))
+	if len(rows) == 0 {
+		t.Fatalf("batch messages empty = %v", batch)
+	}
+	seenBatch := map[int64]string{}
+	for _, row := range rows {
+		if !hasKey(row, "cid") || !hasKey(row, "conv") {
+			t.Fatalf("batch row missing cid/conv: %v", row)
+		}
+		cid := strField(t, row, "cid")
+		if cid != "g1" && cid != "g2" {
+			t.Fatalf("batch included cid %s: %v", cid, row)
+		}
+		seenBatch[numField(t, row, "mid")] = cid
+	}
+	if seenBatch[603] != "g1" || seenBatch[604] != "g2" {
+		t.Fatalf("batch missing inserted mids: %v", seenBatch)
+	}
+	batchFlag := runCLIObject(t, home, "messages", "--cid", "g1,g2", "--data", dataDir, "--limit", "100")
+	if numField(t, batchFlag, "count") != numField(t, batch, "count") {
+		t.Fatalf("batch --cid count = %v vs %v", batchFlag["count"], batch["count"])
+	}
+	m = runCLIObject(t, home, "messages", "g1", "--cid", "g1", "--data", dataDir, "--limit", "100")
+	if numField(t, m, "count") < 1 {
+		t.Fatalf("messages positional and --cid equal = %v", m)
+	}
+	if m, _ := runCLIError(t, home, 2, "messages", "g1", "--cid", "g2", "--data", dataDir); strField(t, m, "code") != "VALIDATION_ERROR" {
+		t.Fatalf("messages cid conflict = %v", m)
+	}
+	if m, _ := runCLIError(t, home, 2, "messages", "g1", "g2", "--data", dataDir); strField(t, m, "code") != "VALIDATION_ERROR" {
+		t.Fatalf("messages extra positional = %v", m)
+	}
+	if m, _ := runCLIError(t, home, 2, "messages", "g1,g2", "--around", "603", "--data", dataDir); strField(t, m, "code") != "VALIDATION_ERROR" {
+		t.Fatalf("messages multi cid around = %v", m)
+	}
+
+	m = runCLIObject(t, home, "message", "603", "--data", dataDir)
+	if numField(t, m, "mid") != 603 || strField(t, m, "cid") != "g1" || strField(t, m, "text") != "批量g1消息" {
+		t.Fatalf("single-arg unique message = %v", m)
+	}
+	m = runCLIObject(t, home, "message", "602", "--data", dataDir)
+	if numField(t, m, "count") != 2 || len(asObjects(t, fieldOf(t, m, "candidates"))) != 2 {
+		t.Fatalf("single-arg duplicate message = %v", m)
+	}
+	assertHelpContains(t, m, "message <cid> 602")
+	m = runCLIObject(t, home, "message", "g1", "601", "--data", dataDir)
+	if strField(t, m, "text") != longBody {
+		t.Fatalf("multiline detail text = %q", strField(t, m, "text"))
+	}
+	assertHelpContains(t, m, "message g1 601 --body-only")
+	out, stderr, code := runCLI(t, home, "message", "g1", "601", "--data", dataDir, "--body-only")
+	if code != 0 || stderr != "" || out != longBody+"\n" {
+		t.Fatalf("body-only exit=%d stderr=%s out=%q", code, stderr, out)
+	}
+	if m, _ := runCLIError(t, home, 2, "message", "g1", "601", "--body-only", "--full", "--data", dataDir); strField(t, m, "code") != "VALIDATION_ERROR" {
+		t.Fatalf("body-only with full = %v", m)
+	}
+	m = runCLIObject(t, home, "message", "603", "--data", dataDir, "--fields", "sender_id,content_type")
+	if !hasKey(m, "sender_id") || !hasKey(m, "content_type") {
+		t.Fatalf("single-arg message fields = %v", m)
+	}
+	if m, _ := runCLIError(t, home, 2, "message", "603", "--data", dataDir, "--fields", "bogus"); strField(t, m, "code") != "VALIDATION_ERROR" {
+		t.Fatalf("message invalid fields = %v", m)
+	}
+
+	m = runCLIObject(t, home, "contacts", "张三", "王五", "--data", dataDir, "--fields", "alias")
+	if numField(t, m, "count") != 2 {
+		t.Fatalf("contacts multi query = %v", m)
+	}
+	m = runCLIObject(t, home, "contacts", "老张", "不存在的人", "--data", dataDir)
+	if numField(t, m, "count") != 1 {
+		t.Fatalf("contacts multi query partial = %v", m)
+	}
+}
+
+func TestCLISQLGuidance(t *testing.T) {
+	home, dataDir := setupPhase2(t)
+	m, _ := runCLIError(t, home, 2, "sql", "PRAGMA table_info(messages)", "--data", dataDir)
+	assertError(t, m, "VALIDATION_ERROR", "")
+	assertHelpContains(t, m, "schema <table>")
+	for _, col := range []string{"at", "sender", "content"} {
+		m, _ = runCLIError(t, home, 2, "sql", "SELECT "+col+" FROM messages LIMIT 1", "--data", dataDir)
+		assertError(t, m, "VALIDATION_ERROR", "")
+		h := strings.Join(helpList(t, m), " ")
+		if !strings.Contains(h, "schema messages") || !strings.Contains(h, col+"→") {
+			t.Fatalf("sql %s guidance = %v", col, m)
+		}
+	}
 }

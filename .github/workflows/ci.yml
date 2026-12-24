@@ -31,6 +31,10 @@ jobs:
         run: |
           go test ./...
 
+      - name: Check SKILL.md drift
+        run: |
+          make skill-check
+
   architecture:
     runs-on: ubuntu-latest
     steps:

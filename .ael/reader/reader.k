@@ -65,14 +65,13 @@ ael.Operation(ref.component("reader"), "conversations") {
 
 ael.Operation(ref.component("reader"), "messages") {
     title = "读取消息"
-    statement = "读取单会话或跨会话消息流，支持时间窗、发送者、@ 过滤、content_kind 类型过滤与 around 上下文（含非对称窗口与引用链）。"
-    pre = ["around 模式下必须给出 cid。"]
+    statement = "读取单会话、多会话或跨会话消息流，支持时间窗、发送者、@ 过滤、content_kind 类型过滤与 around 上下文。"
+    pre = ["around 模式下必须给出单个 cid。"]
     post = [
-        "单会话按时间正序返回，跨会话按时间倒序返回。"
+        "单会话按时间正序返回，跨会话或多会话按时间倒序返回；Query.CIDs 非空时只返回这些会话的消息并按时间倒序。"
         "时间窗遵守半开区间，分页边界外的消息不进入结果。"
         "--around 锚点在存在且可见（受 include-recalled 控制）时始终保留在结果窗口内，--no-bots 等过滤仅作用于前后邻近消息。"
         "--content-type 与现有过滤条件正交组合；--around 时仅过滤邻近消息，显式锚点不因类型不符被滤除。"
-        "--around 支持 --before-count/--after-count（0..50），未传一侧沿用 --context 且与显式 --context 互斥；--quote-chain 在锚点行附加沿 (quote_cid, quote_mid) 向上展开的引用链，内置已访问集合防环与默认深度 10，缺失目标自然终止。"
         "图片与附件候选按读取时本地文件可用性重新选择，不依赖同步时的选择。"
     ]
     errors = {
@@ -84,12 +83,12 @@ ael.Operation(ref.component("reader"), "messages") {
 
 ael.Operation(ref.component("reader"), "search") {
     title = "全库搜索"
-    statement = "直接查询规范化 messages.search_text，按 AND 匹配多个词与引号短语（可选 OR 回退），检索正文、卡片、引用、转发、名片与附件描述，并支持 content_kind 过滤与邻近消息内联。"
+    statement = "直接查询规范化 messages.search_text，按默认 AND 或显式 --any OR 匹配多个词与引号短语，检索正文、卡片、引用、转发、名片与附件描述，并支持 content_kind 过滤与邻近消息内联。"
     pre = ["至少有一个非空搜索词。"]
     post = [
-        "多个参数按 AND 过滤，引号包裹的参数作为精确短语。"
+        "多个参数默认按 AND 过滤，MatchAny 为真时按 OR 过滤，引号包裹的参数作为精确短语。"
         "结果可按会话、类型、时间、发送者与提及继续过滤。"
-        "--content-type 按 content_kind 枚举过滤；--fallback or 仅在严格 AND 零命中时重试 OR 并在结果标注 fallback；N>0 时每条命中内联同会话前后 N 条邻近消息。"
+        "--content-type 按 content_kind 枚举过滤；N>0 时每条命中内联同会话前后 N 条邻近消息。"
         "命中消息的图片与附件候选同样按读取时本地文件可用性重新选择。"
     ]
     errors = {
@@ -114,9 +113,9 @@ ael.Operation(ref.component("reader"), "unread") {
 
 ael.Operation(ref.component("reader"), "contacts") {
     title = "搜索联系人"
-    statement = "按姓名、昵称、拼音、别名或 UID 过滤联系人，返回 limit/offset 截断前的真实匹配总数与当前页列表。"
+    statement = "按单个或多个查询词在人名、昵称、拼音、别名、UID 与共同群中过滤联系人，返回 limit/offset 截断前的真实匹配总数与当前页列表。"
     post = [
-        "total 在应用 limit/offset 前统计，受关键词与机器人过滤影响。"
+        "多查询词按 OR 命中任意一个即匹配并去重；total 在应用 limit/offset 前统计，受查询词与机器人过滤影响。"
         "结果包含共同群、别名与别名列表；共同群与群数量只统计当前群成员关系，历史发言者不计入。"
     ]
     errors = {
@@ -140,10 +139,11 @@ ael.Operation(ref.component("reader"), "members") {
 
 ael.Operation(ref.component("reader"), "message") {
     title = "读取单条消息"
-    statement = "按 (cid, mid) 直接查询单条消息，不过滤机器人与已撤回消息，撤回状态由 flags 标注，并可按需展开向上引用链。"
+    statement = "按 (cid, mid) 直接查询单条消息，或按 mid 跨会话查找候选；不过滤机器人与已撤回消息，撤回状态由 flags 标注，并可按需展开向上引用链。"
     post = [
         "命中时返回完整结构化消息与元数据。"
         "指定 (cid, mid) 不存在时返回 ErrNotFound。"
+        "MessagesByMID 按 mid 跨会话返回全部候选，未命中返回空列表，多会话同 mid 时由 CLI 返回 candidates 并提示补充 cid。"
         "--quote-chain 沿 (quote_cid, quote_mid) 递归向上展开引用链，内置已访问集合防环与默认深度 10，不发明向下分支。"
         "图片与附件候选同样按读取时本地文件可用性重新选择。"
     ]
@@ -210,7 +210,6 @@ impl.Bind(ref.component("reader").operation("conversations")) {
 impl.Bind(ref.component("reader").operation("messages")) {
     code = [
         impl.symbol("Reader::Messages")
-        impl.symbol("Reader::Around")
         impl.symbol("Reader::AroundWindow")
         impl.symbol("Reader::Neighbors")
     ]
@@ -238,6 +237,7 @@ impl.Bind(ref.component("reader").operation("members")) {
 impl.Bind(ref.component("reader").operation("message")) {
     code = [
         impl.symbol("Reader::Message")
+        impl.symbol("Reader::MessagesByMID")
         impl.symbol("Reader::QuoteChain")
     ]
 }

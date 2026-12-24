@@ -26,12 +26,18 @@ var messageAllFields = []string{
 	"attachments", "images", "reactions", "at_ids", "flags",
 }
 
+var messageDetailBaseFields = []string{"mid", "cid", "conv", "at", "sender", "text", "flags"}
+
+var messageDetailOptionalFields = []string{
+	"sender_id", "content_type", "created_at", "quote", "card",
+	"attachments", "images", "reactions", "media", "contact", "ding", "at_ids",
+}
+
 type querySession struct {
-	a     *app
-	v     *vault.Vault
-	r     *reader.Reader
-	snap  *vault.Snapshot
-	stale bool
+	a    *app
+	v    *vault.Vault
+	r    *reader.Reader
+	snap *vault.Snapshot
 }
 
 var errSnapshotUIDMismatch = errors.New("指定的 UID 与现有快照不一致")
@@ -65,28 +71,80 @@ func (a *app) openSnapshotReader(v *vault.Vault) (*vault.Snapshot, *reader.Reade
 		return nil, nil, emitError(codeUIDMismatch, "指定的 UID 与现有快照不一致，请先运行 sync", []string{a.cmd("sync")}), true
 	}
 	if os.IsNotExist(err) {
-		return nil, nil, emitError(codeNoSnapshot, "尚未同步：请先运行 dingtalk-reader sync，或为本次命令加 --sync", []string{a.cmd("sync")}), true
+		return nil, nil, a.noSnapshotError(), true
 	}
 	return nil, nil, a.runtimeError(err, []string{a.cmd("status"), a.cmd("sync")}), true
 }
 
-func (a *app) openSession(refresh, readOnly bool) (*querySession, int, bool) {
-	v, err := openVaultMode(a.g, readOnly || !refresh)
+func (a *app) noSnapshotError() int {
+	return emitError(codeNoSnapshot, "尚未同步：请先运行 dingtalk-reader sync", []string{a.cmd("sync")})
+}
+
+func (a *app) openSnapshotSession(v *vault.Vault) (*querySession, int, bool, bool) {
+	snap, r, code, done := a.openSnapshotReader(v)
+	if done {
+		return nil, code, true, false
+	}
+	return &querySession{a: a, v: v, r: r, snap: snap}, 0, false, false
+}
+
+func (a *app) syncAndOpenSession() (*querySession, int, bool, bool) {
+	w, err := openVaultMode(a.g, false)
+	if err != nil {
+		return nil, a.runtimeError(err, []string{a.cmd("--help")}), true, false
+	}
+	if _, err := w.Sync(false); err != nil {
+		return nil, a.syncError(err), true, false
+	}
+	return a.openSnapshotSession(w)
+}
+
+func (a *app) prepareSession() (*querySession, int, bool, bool) {
+	v, err := openVaultMode(a.g, true)
+	if err != nil {
+		return nil, a.runtimeError(err, []string{a.cmd("--help")}), true, false
+	}
+	if a.g.noSync {
+		return a.openSnapshotSession(v)
+	}
+	snap, err := v.CurrentSnapshot()
+	if err == nil {
+		need := v.ExplicitUID() != "" && v.ExplicitUID() != snap.UID
+		if !need {
+			if changed, observed := v.SyncNeeded(snap); observed && changed {
+				need = true
+			}
+		}
+		if need {
+			return a.syncAndOpenSession()
+		}
+		return a.openSnapshotSession(v)
+	}
+	if !os.IsNotExist(err) {
+		return nil, a.runtimeError(err, []string{a.cmd("status"), a.cmd("sync")}), true, false
+	}
+	if !v.SourceReady() {
+		return nil, 0, false, true
+	}
+	return a.syncAndOpenSession()
+}
+
+func (a *app) openSession() (*querySession, int, bool) {
+	s, code, done, missing := a.prepareSession()
+	if missing {
+		return nil, a.noSnapshotError(), true
+	}
+	return s, code, done
+}
+
+func (a *app) openSessionReadOnly() (*querySession, int, bool) {
+	v, err := openVaultMode(a.g, true)
 	if err != nil {
 		return nil, a.runtimeError(err, []string{a.cmd("--help")}), true
 	}
-	if refresh {
-		if _, err := v.Sync(false); err != nil {
-			return nil, a.syncError(err), true
-		}
-	}
-	snap, r, code, done := a.openSnapshotReader(v)
+	s, code, done, _ := a.openSnapshotSession(v)
 	if done {
 		return nil, code, true
-	}
-	s := &querySession{a: a, v: v, r: r, snap: snap}
-	if !refresh {
-		s.stale = v.SnapshotSourceChanged(snap)
 	}
 	return s, 0, false
 }
@@ -166,7 +224,7 @@ func commandStatus(args []string) int {
 		}
 	}
 
-	s, code, done := a.openSession(false, true)
+	s, code, done := a.openSessionReadOnly()
 	if done {
 		return code
 	}
@@ -191,10 +249,6 @@ func commandStatus(args []string) int {
 	fields := make([]toon.Field, 0, len(cols)+2)
 	for _, col := range cols {
 		fields = append(fields, field(col, values[col]))
-	}
-	if s.stale {
-		fields = append(fields, field("stale", true))
-		fields = append(fields, field("help", []string{a.cmd("sync")}))
 	}
 	return emitTOON(toon.Object{Fields: fields})
 }
@@ -310,10 +364,6 @@ type messageFilter struct {
 	contentTypes                                 string
 	around                                       int64
 	context                                      int
-	beforeCount                                  int
-	afterCount                                   int
-	asymmetric                                   bool
-	quoteChain                                   bool
 }
 
 func (a *app) messagesCommand(f messageFilter, limit, offset int, full bool) string {
@@ -323,11 +373,7 @@ func (a *app) messagesCommand(f messageFilter, limit, offset int, full bool) str
 	}
 	if f.around != 0 {
 		parts = append(parts, "--around", strconv.FormatInt(f.around, 10))
-		if f.asymmetric {
-			parts = append(parts, "--before-count", strconv.Itoa(f.beforeCount), "--after-count", strconv.Itoa(f.afterCount))
-		} else {
-			parts = append(parts, "--context", strconv.Itoa(f.context))
-		}
+		parts = append(parts, "--context", strconv.Itoa(f.context))
 	}
 	if f.date != "" {
 		parts = append(parts, "--date", shellQuote(f.date))
@@ -365,9 +411,6 @@ func (a *app) messagesCommand(f messageFilter, limit, offset int, full bool) str
 	if full {
 		parts = append(parts, "--full")
 	}
-	if f.quoteChain {
-		parts = append(parts, "--quote-chain")
-	}
 	if f.around == 0 {
 		parts = append(parts, "--limit", strconv.Itoa(limit), "--offset", strconv.Itoa(offset))
 	}
@@ -382,7 +425,7 @@ type searchFilter struct {
 	snippetChars                        int
 	contentTypes                        string
 	searchContext                       int
-	fallback                            string
+	any                                 bool
 }
 
 func (a *app) searchCommand(f searchFilter, limit, offset int, full bool) string {
@@ -433,8 +476,8 @@ func (a *app) searchCommand(f searchFilter, limit, offset int, full bool) string
 	if f.searchContext > 0 {
 		parts = append(parts, "--context", strconv.Itoa(f.searchContext))
 	}
-	if f.fallback != "" {
-		parts = append(parts, "--fallback", shellQuote(f.fallback))
+	if f.any {
+		parts = append(parts, "--any")
 	}
 	parts = append(parts, "--limit", strconv.Itoa(limit), "--offset", strconv.Itoa(offset))
 	return a.cmd(strings.Join(parts, " "))
@@ -493,7 +536,7 @@ func conversationEmptyMessage(keyword, typ string, projectOnly, noBots, unreadOn
 func commandConversations(args []string) int {
 	a := currentApp
 	var keyword, typ, awaitingSince, activeSince, fieldsRaw string
-	var projectOnly, noBots, unreadOnly, awaiting, noTop, includeArchived, full, refresh bool
+	var projectOnly, noBots, unreadOnly, awaiting, noTop, includeArchived, full bool
 	limit, offset := 50, 0
 	fs, positionals, code, done := parseCommand("conversations", conversationsUsage, args, func(fs *pflag.FlagSet) {
 		fs.StringVar(&keyword, "keyword", "", "")
@@ -510,13 +553,21 @@ func commandConversations(args []string) int {
 		fs.IntVar(&offset, "offset", 0, "")
 		fs.StringVar(&fieldsRaw, "fields", "", "")
 		fs.BoolVar(&full, "full", false, "")
-		fs.BoolVar(&refresh, "sync", false, "")
 	})
 	if done {
 		return code
 	}
-	if len(positionals) > 0 {
-		return emitError(codeValidation, "conversations 不接受位置参数", subErrorHelp("conversations", fs))
+	if len(positionals) > 1 {
+		return emitError(codeValidation, "conversations 最多接受一个查询词", subErrorHelp("conversations", fs))
+	}
+	if len(positionals) == 1 {
+		q := strings.TrimSpace(positionals[0])
+		if fs.Changed("keyword") && keyword != q {
+			return emitError(codeValidation, "--keyword 与位置参数 QUERY 冲突", subErrorHelp("conversations", fs))
+		}
+		if keyword == "" {
+			keyword = q
+		}
 	}
 	awaitingSinceSet := fs.Changed("awaiting-since")
 	if awaitingSinceSet {
@@ -554,7 +605,7 @@ func commandConversations(args []string) int {
 		}
 	}
 
-	s, code, done := a.openSession(refresh, false)
+	s, code, done := a.openSession()
 	if done {
 		return code
 	}
@@ -588,9 +639,6 @@ func commandConversations(args []string) int {
 		rows = append(rows, toon.Object{Fields: fields})
 	}
 	o := obj(field("count", countValue(total, len(rows))))
-	if s.stale {
-		o.Fields = append(o.Fields, field("stale", true))
-	}
 	if total == 0 {
 		o.Fields = append(o.Fields, field("conversations", conversationEmptyMessage(keyword, typ, projectOnly, noBots, unreadOnly, awaiting, awaitingSince, awaitingSinceSet, noTop, activeSince, includeArchived, offset)))
 	} else if len(rows) == 0 {
@@ -602,9 +650,6 @@ func commandConversations(args []string) int {
 	if awaitingTruncated {
 		help = append(help, a.conversationsCommand(filter, limit, offset, true))
 	}
-	if s.stale {
-		help = append(help, a.cmd("sync"))
-	}
 	if len(rows) > 0 {
 		next := offset + len(rows)
 		if next < total {
@@ -612,7 +657,7 @@ func commandConversations(args []string) int {
 		}
 	}
 	if total == 0 {
-		help = append(help, a.cmd("conversations --sync"))
+		help = append(help, a.cmd("conversations"))
 	}
 	if len(help) == 0 {
 		help = append(help, a.cmd("messages <cid> --limit 20"))
@@ -638,12 +683,11 @@ func unreadFlags(u reader.UnreadConversation) string {
 func commandUnread(args []string) int {
 	a := currentApp
 	maxMessages := 5
-	noBots, full, refresh := false, false, false
+	noBots, full := false, false
 	fs, positionals, code, done := parseCommand("unread", unreadUsage, args, func(fs *pflag.FlagSet) {
 		fs.IntVar(&maxMessages, "max-messages", 5, "")
 		fs.BoolVar(&noBots, "no-bots", false, "")
 		fs.BoolVar(&full, "full", false, "")
-		fs.BoolVar(&refresh, "sync", false, "")
 	})
 	if done {
 		return code
@@ -654,7 +698,7 @@ func commandUnread(args []string) int {
 	if maxMessages < 0 {
 		return emitError(codeValidation, "--max-messages 不能为负数", subErrorHelp("unread", fs))
 	}
-	s, code, done := a.openSession(refresh, false)
+	s, code, done := a.openSession()
 	if done {
 		return code
 	}
@@ -691,9 +735,6 @@ func commandUnread(args []string) int {
 		))
 	}
 	o := obj(field("count", len(rows)))
-	if s.stale {
-		o.Fields = append(o.Fields, field("stale", true))
-	}
 	if len(rows) == 0 {
 		msg := "0 个未读会话"
 		if noBots {
@@ -707,12 +748,8 @@ func commandUnread(args []string) int {
 	if truncated {
 		help = append(help, a.unreadFullCommand(maxMessages, noBots))
 	}
-	if s.stale {
-		help = append(help, a.cmd("sync"))
-	}
 	if len(rows) == 0 {
 		help = append(help, a.cmd("conversations --awaiting-reply"))
-		help = append(help, a.cmd("unread --sync"))
 	}
 	if len(help) == 0 {
 		help = append(help, a.cmd("messages <cid> --limit 20"))
@@ -729,10 +766,10 @@ func contactGroupsText(groups []reader.ContactGroup) string {
 	return strings.Join(parts, ", ")
 }
 
-func contactEmptyMessage(query string, noBots bool) string {
+func contactEmptyMessage(queries []string, noBots bool) string {
 	var filters []string
-	if query != "" {
-		filters = append(filters, "query="+query)
+	if len(queries) > 0 {
+		filters = append(filters, "query="+strings.Join(queries, ","))
 	}
 	if noBots {
 		filters = append(filters, "no-bots")
@@ -744,10 +781,10 @@ func contactEmptyMessage(query string, noBots bool) string {
 	return msg
 }
 
-func (a *app) contactsCommand(query string, noBots bool, fields string, limit, offset int) string {
+func (a *app) contactsCommand(queries []string, noBots bool, fields string, limit, offset int) string {
 	parts := []string{"contacts"}
-	if query != "" {
-		parts = append(parts, shellQuote(query))
+	for _, q := range queries {
+		parts = append(parts, shellQuote(q))
 	}
 	if noBots {
 		parts = append(parts, "--no-bots")
@@ -758,46 +795,28 @@ func (a *app) contactsCommand(query string, noBots bool, fields string, limit, o
 	parts = append(parts, "--limit", strconv.Itoa(limit), "--offset", strconv.Itoa(offset))
 	return a.cmd(strings.Join(parts, " "))
 }
-
-func (a *app) contactsSyncCommand(query string, noBots bool, fields string) string {
-	parts := []string{"contacts"}
-	if query != "" {
-		parts = append(parts, shellQuote(query))
-	}
-	if noBots {
-		parts = append(parts, "--no-bots")
-	}
-	if fields != "" {
-		parts = append(parts, "--fields", shellQuote(fields))
-	}
-	parts = append(parts, "--sync")
-	return a.cmd(strings.Join(parts, " "))
-}
-
 func commandContacts(args []string) int {
 	a := currentApp
 	var fieldsRaw string
-	noBots, refresh := false, false
+	noBots := false
 	limit, offset := 50, 0
 	fs, positionals, code, done := parseCommand("contacts", contactsUsage, args, func(fs *pflag.FlagSet) {
 		fs.BoolVar(&noBots, "no-bots", false, "")
 		fs.IntVar(&limit, "limit", 50, "")
 		fs.IntVar(&offset, "offset", 0, "")
 		fs.StringVar(&fieldsRaw, "fields", "", "")
-		fs.BoolVar(&refresh, "sync", false, "")
 	})
 	if done {
 		return code
 	}
-	if len(positionals) > 1 {
-		return emitError(codeValidation, "contacts 最多接受一个查询词", subErrorHelp("contacts", fs))
-	}
 	if limit < 0 || offset < 0 {
 		return emitError(codeValidation, "--limit 与 --offset 不能为负数", subErrorHelp("contacts", fs))
 	}
-	query := ""
-	if len(positionals) == 1 {
-		query = positionals[0]
+	queries := make([]string, 0, len(positionals))
+	for _, p := range positionals {
+		if q := strings.TrimSpace(p); q != "" {
+			queries = append(queries, q)
+		}
 	}
 	base := []string{"uid", "name", "single_cid", "groups_count"}
 	optional := []string{"groups", "alias", "aliases"}
@@ -813,13 +832,23 @@ func commandContacts(args []string) int {
 		}
 	}
 
-	s, code, done := a.openSession(refresh, false)
+	s, code, done := a.openSession()
 	if done {
 		return code
 	}
 	defer s.r.Close()
 
-	total, list := s.r.Contacts(query, noBots, limit, offset)
+	var total int
+	var list []reader.ContactItem
+	if len(queries) <= 1 {
+		query := ""
+		if len(queries) == 1 {
+			query = queries[0]
+		}
+		total, list = s.r.Contacts(query, noBots, limit, offset)
+	} else {
+		total, list = s.r.ContactsMulti(queries, noBots, limit, offset)
+	}
 	rows := make([]toon.Object, 0, len(list))
 	for _, c := range list {
 		fields := make([]toon.Field, 0, len(cols))
@@ -846,11 +875,8 @@ func commandContacts(args []string) int {
 		rows = append(rows, toon.Object{Fields: fields})
 	}
 	o := obj(field("count", countValue(total, len(rows))))
-	if s.stale {
-		o.Fields = append(o.Fields, field("stale", true))
-	}
 	if total == 0 {
-		o.Fields = append(o.Fields, field("contacts", contactEmptyMessage(query, noBots)))
+		o.Fields = append(o.Fields, field("contacts", contactEmptyMessage(queries, noBots)))
 	} else if len(rows) == 0 {
 		o.Fields = append(o.Fields, field("contacts", []toon.Object{}))
 	} else {
@@ -858,13 +884,10 @@ func commandContacts(args []string) int {
 	}
 	help := []string{}
 	if next := offset + len(rows); len(rows) > 0 && next < total {
-		help = append(help, a.contactsCommand(query, noBots, fieldsRaw, limit, next))
-	}
-	if s.stale {
-		help = append(help, a.cmd("sync"))
+		help = append(help, a.contactsCommand(queries, noBots, fieldsRaw, limit, next))
 	}
 	if total == 0 {
-		help = append(help, a.contactsSyncCommand(query, noBots, fieldsRaw))
+		help = append(help, a.cmd("contacts --limit 200"))
 	}
 	if len(help) == 0 {
 		help = append(help, a.cmd("messages <cid> --limit 20"))
@@ -892,30 +915,15 @@ func (a *app) membersCommand(cid, keyword, fields string, limit, offset int) str
 	parts = append(parts, "--limit", strconv.Itoa(limit), "--offset", strconv.Itoa(offset))
 	return a.cmd(strings.Join(parts, " "))
 }
-
-func (a *app) membersSyncCommand(cid, keyword, fields string) string {
-	parts := []string{"members", shellQuote(cid)}
-	if keyword != "" {
-		parts = append(parts, "--keyword", shellQuote(keyword))
-	}
-	if fields != "" {
-		parts = append(parts, "--fields", shellQuote(fields))
-	}
-	parts = append(parts, "--sync")
-	return a.cmd(strings.Join(parts, " "))
-}
-
 func commandMembers(args []string) int {
 	a := currentApp
 	var keyword, fieldsRaw string
-	refresh := false
 	limit, offset := 100, 0
 	fs, positionals, code, done := parseCommand("members", membersUsage, args, func(fs *pflag.FlagSet) {
 		fs.StringVar(&keyword, "keyword", "", "")
 		fs.IntVar(&limit, "limit", 100, "")
 		fs.IntVar(&offset, "offset", 0, "")
 		fs.StringVar(&fieldsRaw, "fields", "", "")
-		fs.BoolVar(&refresh, "sync", false, "")
 	})
 	if done {
 		return code
@@ -941,7 +949,7 @@ func commandMembers(args []string) int {
 		}
 	}
 
-	s, code, done := a.openSession(refresh, false)
+	s, code, done := a.openSession()
 	if done {
 		return code
 	}
@@ -985,9 +993,6 @@ func commandMembers(args []string) int {
 		field("cid", cid),
 		field("title", s.r.ConvTitle(cid)),
 	)
-	if s.stale {
-		o.Fields = append(o.Fields, field("stale", true))
-	}
 	if total == 0 {
 		o.Fields = append(o.Fields, field("members", memberEmptyMessage(keyword)))
 	} else if len(rows) == 0 {
@@ -998,12 +1003,6 @@ func commandMembers(args []string) int {
 	help := []string{}
 	if next := offset + len(rows); len(rows) > 0 && next < total {
 		help = append(help, a.membersCommand(cid, keyword, fieldsRaw, limit, next))
-	}
-	if s.stale {
-		help = append(help, a.cmd("sync"))
-	}
-	if total == 0 {
-		help = append(help, a.membersSyncCommand(cid, keyword, fieldsRaw))
 	}
 	if len(help) == 0 {
 		help = append(help, a.cmd("messages <cid> --limit 20"))
@@ -1252,7 +1251,7 @@ func messageEmptyMessage(cid, date, from, to, sender string, mentionsMe, mention
 	return msg
 }
 
-func searchEmptyMessage(terms []string, cid, typ, from, to, sender string, mentionsMe, noBots, includeRecalled bool, contentTypes []string, fallback string) string {
+func searchEmptyMessage(terms []string, cid, typ, from, to, sender string, mentionsMe, noBots, includeRecalled bool, contentTypes []string, anyTerm bool) string {
 	var filters []string
 	if len(terms) > 0 {
 		filters = append(filters, "q="+strings.Join(terms, " "))
@@ -1284,8 +1283,8 @@ func searchEmptyMessage(terms []string, cid, typ, from, to, sender string, menti
 	if len(contentTypes) > 0 {
 		filters = append(filters, "content-type="+strings.Join(contentTypes, ","))
 	}
-	if fallback != "" {
-		filters = append(filters, "fallback="+fallback)
+	if anyTerm {
+		filters = append(filters, "any")
 	}
 	msg := "0 条匹配消息"
 	if len(filters) > 0 {
@@ -1369,8 +1368,6 @@ func searchTerms(positionals []string) []string {
 	return terms
 }
 
-const aroundCountMax = 50
-
 func parseContentTypes(raw string) ([]string, error) {
 	if strings.TrimSpace(raw) == "" {
 		return nil, nil
@@ -1410,13 +1407,13 @@ func quoteChainRows(chain []reader.Message, full bool) ([]toon.Object, bool) {
 
 func commandMessages(args []string) int {
 	a := currentApp
-	var date, from, to, sender, fieldsRaw, contentTypeRaw string
-	var mentionsMe, mentionsAll, noBots, groupByConv, includeRecalled, full, refresh, quoteChain bool
+	var date, from, to, sender, cidFlag, fieldsRaw, contentTypeRaw string
+	var mentionsMe, mentionsAll, noBots, groupByConv, includeRecalled, full bool
 	around := int64(0)
 	context := 5
-	beforeCount, afterCount := 0, 0
 	limit, offset := 50, 0
 	fs, positionals, code, done := parseCommand("messages", messagesUsage, args, func(fs *pflag.FlagSet) {
+		fs.StringVar(&cidFlag, "cid", "", "")
 		fs.StringVar(&date, "date", "", "")
 		fs.StringVar(&from, "from", "", "")
 		fs.StringVar(&to, "to", "", "")
@@ -1426,9 +1423,6 @@ func commandMessages(args []string) int {
 		fs.BoolVar(&mentionsAll, "mentions-all", false, "")
 		fs.Int64Var(&around, "around", 0, "")
 		fs.IntVar(&context, "context", 5, "")
-		fs.IntVar(&beforeCount, "before-count", 0, "")
-		fs.IntVar(&afterCount, "after-count", 0, "")
-		fs.BoolVar(&quoteChain, "quote-chain", false, "")
 		fs.BoolVar(&noBots, "no-bots", false, "")
 		fs.BoolVar(&groupByConv, "group-by-conv", false, "")
 		fs.BoolVar(&includeRecalled, "include-recalled", false, "")
@@ -1436,17 +1430,40 @@ func commandMessages(args []string) int {
 		fs.IntVar(&offset, "offset", 0, "")
 		fs.StringVar(&fieldsRaw, "fields", "", "")
 		fs.BoolVar(&full, "full", false, "")
-		fs.BoolVar(&refresh, "sync", false, "")
 	})
 	if done {
 		return code
 	}
 	if len(positionals) > 1 {
-		return emitError(codeValidation, "messages 最多接受一个会话 cid", subErrorHelp("messages", fs))
+		return emitError(codeValidation, "messages 最多接受一个会话 cid（多个用逗号分隔）", subErrorHelp("messages", fs))
+	}
+	posCID := ""
+	if len(positionals) == 1 {
+		posCID = strings.TrimSpace(positionals[0])
+	}
+	if posCID != "" && cidFlag != "" && posCID != cidFlag {
+		return emitError(codeValidation, "位置参数 cid 与 --cid 冲突", subErrorHelp("messages", fs))
+	}
+	rawCID := cidFlag
+	if rawCID == "" {
+		rawCID = posCID
+	}
+	cids := []string{}
+	seenCID := map[string]bool{}
+	for _, tok := range strings.Split(rawCID, ",") {
+		tok = strings.TrimSpace(tok)
+		if tok == "" || seenCID[tok] {
+			continue
+		}
+		seenCID[tok] = true
+		cids = append(cids, tok)
+	}
+	if rawCID != "" && len(cids) == 0 {
+		return emitError(codeValidation, "cid 不能为空", subErrorHelp("messages", fs))
 	}
 	cid := ""
-	if len(positionals) == 1 {
-		cid = positionals[0]
+	if len(cids) == 1 {
+		cid = cids[0]
 	}
 	if date != "" && (from != "" || to != "") {
 		return emitError(codeValidation, "--date 与 --from/--to 不能同时使用", subErrorHelp("messages", fs))
@@ -1460,30 +1477,15 @@ func commandMessages(args []string) int {
 	if context < 0 {
 		return emitError(codeValidation, "--context 不能为负数", subErrorHelp("messages", fs))
 	}
-	if fs.Changed("before-count") && (beforeCount < 0 || beforeCount > aroundCountMax) {
-		return emitError(codeValidation, fmt.Sprintf("--before-count 必须在 0 到 %d 之间", aroundCountMax), subErrorHelp("messages", fs))
-	}
-	if fs.Changed("after-count") && (afterCount < 0 || afterCount > aroundCountMax) {
-		return emitError(codeValidation, fmt.Sprintf("--after-count 必须在 0 到 %d 之间", aroundCountMax), subErrorHelp("messages", fs))
-	}
 	if fs.Changed("around") && around <= 0 {
 		return emitError(codeValidation, "--around 需要正整数 mid", subErrorHelp("messages", fs))
 	}
 	if around < 0 {
 		return emitError(codeValidation, "--around 需要正整数 mid", subErrorHelp("messages", fs))
 	}
-	if fs.Changed("context") && (fs.Changed("before-count") || fs.Changed("after-count")) {
-		return emitError(codeValidation, "--context 与 --before-count/--after-count 不能同时使用", subErrorHelp("messages", fs))
-	}
-	if (fs.Changed("before-count") || fs.Changed("after-count")) && around == 0 {
-		return emitError(codeValidation, "--before-count/--after-count 仅用于 --around", subErrorHelp("messages", fs))
-	}
-	if quoteChain && around == 0 {
-		return emitError(codeValidation, "--quote-chain 仅用于 message 或 messages --around", subErrorHelp("messages", fs))
-	}
 	if around != 0 {
-		if cid == "" {
-			return emitError(codeValidation, "--around 需要同时给出会话 cid", subErrorHelp("messages", fs))
+		if len(cids) != 1 {
+			return emitError(codeValidation, "--around 需要同时给出单个会话 cid", subErrorHelp("messages", fs))
 		}
 		if date != "" || from != "" || to != "" || sender != "" || mentionsMe || mentionsAll || groupByConv {
 			return emitError(codeValidation, "--around 不能与 --date/--from/--to/--sender/--mentions-me/--mentions-all/--group-by-conv 同时使用", subErrorHelp("messages", fs))
@@ -1500,38 +1502,26 @@ func commandMessages(args []string) int {
 			return emitError(codeValidation, err.Error(), subErrorHelp("messages", fs))
 		}
 	}
-	beforeN, afterN := context, context
-	asymmetric := fs.Changed("before-count") || fs.Changed("after-count")
-	if fs.Changed("before-count") {
-		beforeN = beforeCount
-	}
-	if fs.Changed("after-count") {
-		afterN = afterCount
-	}
 	sel, all, err := parseFieldSet(fieldsRaw, messageAllFields)
 	if err != nil {
 		return emitError(codeValidation, err.Error(), subErrorHelp("messages", fs))
 	}
-	single := cid != ""
+	single := len(cids) == 1
 	cols := messageColumns(single, sel, all)
 
-	s, code, done := a.openSession(refresh, false)
+	s, code, done := a.openSession()
 	if done {
 		return code
 	}
 	defer s.r.Close()
 
 	if around != 0 {
-		total, msgs, err := s.r.AroundWindow(cid, around, beforeN, afterN, noBots, includeRecalled, contentKinds)
+		total, msgs, err := s.r.AroundWindow(cid, around, context, context, noBots, includeRecalled, contentKinds)
 		if err != nil {
-			return a.runtimeError(err, []string{a.cmd("messages <cid> --sync"), a.cmd("message <cid> <mid>")})
-		}
-		var chain []reader.Message
-		if quoteChain {
-			chain, err = s.r.QuoteChain(cid, around, 10)
-			if err != nil {
-				return a.runtimeError(err, subErrorHelp("messages", fs))
-			}
+			return a.runtimeError(err, []string{
+				a.cmd("messages " + shellQuote(cid) + " --limit 20"),
+				a.cmd("message " + shellQuote(cid) + " " + strconv.FormatInt(around, 10)),
+			})
 		}
 		rows := make([]toon.Object, 0, len(msgs))
 		truncated := false
@@ -1540,22 +1530,12 @@ func commandMessages(args []string) int {
 			if trunc {
 				truncated = true
 			}
-			if quoteChain && m.ID == around && m.CID == cid {
-				chainRows, chainTrunc := quoteChainRows(chain, full)
-				row.Fields = append(row.Fields, field("quote_chain", chainRows))
-				if chainTrunc {
-					truncated = true
-				}
-			}
 			rows = append(rows, row)
 		}
 		o := obj(
 			field("count", countValue(total, len(rows))),
 			field("around", around),
 		)
-		if s.stale {
-			o.Fields = append(o.Fields, field("stale", true))
-		}
 		if total == 0 || len(rows) == 0 {
 			o.Fields = append(o.Fields, field("messages", messageEmptyMessage(cid, date, from, to, sender, mentionsMe, mentionsAll, noBots, includeRecalled, groupByConv, contentKinds)))
 		} else {
@@ -1564,39 +1544,33 @@ func commandMessages(args []string) int {
 		aroundFilter := messageFilter{
 			cid: cid, from: from, to: to, noBots: noBots, includeRecalled: includeRecalled,
 			fields: fieldsRaw, contentTypes: strings.Join(contentKinds, ","), around: around, context: context,
-			beforeCount: beforeN, afterCount: afterN, asymmetric: asymmetric, quoteChain: quoteChain,
 		}
 		help := []string{}
 		if truncated {
 			help = append(help, a.messagesCommand(aroundFilter, limit, offset, true))
 		}
-		if s.stale {
-			help = append(help, a.cmd("sync"))
-		}
-		if total == 0 {
-			help = append(help, a.cmd("messages <cid> --sync"))
-		}
 		if len(help) == 0 {
-			help = append(help, a.cmd("message <cid> <mid>"))
+			help = append(help, a.cmd("message "+shellQuote(cid)+" "+strconv.FormatInt(around, 10)))
 		}
 		o.Fields = append(o.Fields, field("help", help))
 		return emitTOON(o)
 	}
 
-	total, msgs, err := s.r.Messages(cid, reader.Query{
+	query := reader.Query{
 		Date: date, From: from, To: to, Sender: sender, MentionsMe: mentionsMe,
 		MentionsAll: mentionsAll, NoBots: noBots, IncludeRecalled: includeRecalled,
 		Limit: limit, Offset: offset, ContentKinds: contentKinds,
-	})
+	}
+	if len(cids) > 1 {
+		query.CIDs = cids
+	}
+	total, msgs, err := s.r.Messages(cid, query)
 	if err != nil {
 		return a.runtimeError(err, subErrorHelp("messages", fs))
 	}
 	o := obj(field("count", countValue(total, len(msgs))))
-	if s.stale {
-		o.Fields = append(o.Fields, field("stale", true))
-	}
 	filter := messageFilter{
-		cid: cid, date: date, from: from, to: to, sender: sender,
+		cid: rawCID, date: date, from: from, to: to, sender: sender,
 		mentionsMe: mentionsMe, mentionsAll: mentionsAll, noBots: noBots,
 		groupByConv: groupByConv, includeRecalled: includeRecalled, fields: fieldsRaw,
 		contentTypes: strings.Join(contentKinds, ","),
@@ -1629,7 +1603,7 @@ func commandMessages(args []string) int {
 			o.Fields = append(o.Fields, field("groups", groupRows))
 		}
 	} else if total == 0 {
-		o.Fields = append(o.Fields, field("messages", messageEmptyMessage(cid, date, from, to, sender, mentionsMe, mentionsAll, noBots, includeRecalled, groupByConv, contentKinds)))
+		o.Fields = append(o.Fields, field("messages", messageEmptyMessage(rawCID, date, from, to, sender, mentionsMe, mentionsAll, noBots, includeRecalled, groupByConv, contentKinds)))
 	} else if len(msgs) == 0 {
 		o.Fields = append(o.Fields, field("messages", []toon.Object{}))
 	} else {
@@ -1647,9 +1621,6 @@ func commandMessages(args []string) int {
 	if truncated {
 		help = append(help, a.messagesCommand(filter, limit, offset, true))
 	}
-	if s.stale {
-		help = append(help, a.cmd("sync"))
-	}
 	if len(msgs) > 0 {
 		next := offset + len(msgs)
 		if next < total {
@@ -1660,7 +1631,7 @@ func commandMessages(args []string) int {
 		help = append(help, a.cmd("messages --from today"))
 	}
 	if len(help) == 0 {
-		if cid != "" {
+		if len(cids) == 1 {
 			help = append(help, a.cmd("message <cid> <mid>"))
 		} else {
 			help = append(help, a.cmd("messages --group-by-conv --limit 50"))
@@ -1672,8 +1643,8 @@ func commandMessages(args []string) int {
 
 func commandSearch(args []string) int {
 	a := currentApp
-	var cid, typ, from, to, sender, fieldsRaw, contentTypeRaw, fallback string
-	var noBots, mentionsMe, includeRecalled, full, refresh bool
+	var cid, typ, from, to, sender, fieldsRaw, contentTypeRaw string
+	var noBots, mentionsMe, includeRecalled, full, anyTerm bool
 	limit, offset := 50, 0
 	snippetChars := listTextLimit
 	searchContext := 0
@@ -1691,10 +1662,9 @@ func commandSearch(args []string) int {
 		fs.IntVar(&offset, "offset", 0, "")
 		fs.IntVar(&snippetChars, "snippet-chars", listTextLimit, "")
 		fs.IntVar(&searchContext, "context", 0, "")
-		fs.StringVar(&fallback, "fallback", "", "")
+		fs.BoolVar(&anyTerm, "any", false, "")
 		fs.StringVar(&fieldsRaw, "fields", "", "")
 		fs.BoolVar(&full, "full", false, "")
-		fs.BoolVar(&refresh, "sync", false, "")
 	})
 	if done {
 		return code
@@ -1718,9 +1688,6 @@ func commandSearch(args []string) int {
 	if searchContext < 0 || searchContext > 6 {
 		return emitError(codeValidation, "--context 必须是 0 到 6 的整数", subErrorHelp("search", fs))
 	}
-	if fallback != "" && fallback != "or" {
-		return emitError(codeValidation, "--fallback 目前只支持 or", subErrorHelp("search", fs))
-	}
 	if fs.Changed("content-type") && strings.TrimSpace(contentTypeRaw) == "" {
 		return emitError(codeValidation, "--content-type 不能为空；合法值: "+strings.Join(reader.ValidContentKinds, ", "), subErrorHelp("search", fs))
 	}
@@ -1741,7 +1708,7 @@ func commandSearch(args []string) int {
 	}
 	cols := messageColumns(false, sel, all)
 
-	s, code, done := a.openSession(refresh, false)
+	s, code, done := a.openSession()
 	if done {
 		return code
 	}
@@ -1750,20 +1717,11 @@ func commandSearch(args []string) int {
 	query := reader.Query{
 		CID: cid, Type: typ, NoBots: noBots, From: from, To: to, Sender: sender,
 		MentionsMe: mentionsMe, IncludeRecalled: includeRecalled, Limit: limit, Offset: offset,
-		ContentKinds: contentKinds,
+		ContentKinds: contentKinds, MatchAny: anyTerm,
 	}
 	total, msgs, err := s.r.SearchTerms(terms, query)
 	if err != nil {
 		return a.runtimeError(err, subErrorHelp("search", fs))
-	}
-	fallbackUsed := false
-	if fallback == "or" && total == 0 && len(terms) > 1 {
-		query.MatchAny = true
-		total, msgs, err = s.r.SearchTerms(terms, query)
-		if err != nil {
-			return a.runtimeError(err, subErrorHelp("search", fs))
-		}
-		fallbackUsed = true
 	}
 	rows := make([]toon.Object, 0, len(msgs))
 	truncated := false
@@ -1793,21 +1751,11 @@ func commandSearch(args []string) int {
 		cid: cid, typ: typ, from: from, to: to, sender: sender,
 		noBots: noBots, mentionsMe: mentionsMe, includeRecalled: includeRecalled,
 		terms: terms, fields: fieldsRaw, snippetChars: snippetChars, contentTypes: strings.Join(contentKinds, ","),
-		searchContext: searchContext, fallback: fallback,
+		searchContext: searchContext, any: anyTerm,
 	}
 	o := obj(field("count", countValue(total, len(rows))))
-	if fallbackUsed {
-		o.Fields = append(o.Fields, field("fallback", "or"))
-	}
-	if s.stale {
-		o.Fields = append(o.Fields, field("stale", true))
-	}
-	effectiveFallback := ""
-	if fallbackUsed {
-		effectiveFallback = "or"
-	}
 	if total == 0 {
-		o.Fields = append(o.Fields, field("messages", searchEmptyMessage(terms, cid, typ, from, to, sender, mentionsMe, noBots, includeRecalled, contentKinds, effectiveFallback)))
+		o.Fields = append(o.Fields, field("messages", searchEmptyMessage(terms, cid, typ, from, to, sender, mentionsMe, noBots, includeRecalled, contentKinds, anyTerm)))
 	} else if len(rows) == 0 {
 		o.Fields = append(o.Fields, field("messages", []toon.Object{}))
 	} else {
@@ -1817,9 +1765,6 @@ func commandSearch(args []string) int {
 	if truncated {
 		help = append(help, a.searchCommand(filter, limit, offset, true))
 	}
-	if s.stale {
-		help = append(help, a.cmd("sync"))
-	}
 	if len(rows) > 0 {
 		next := offset + len(rows)
 		if next < total {
@@ -1827,7 +1772,7 @@ func commandSearch(args []string) int {
 		}
 	}
 	if total == 0 {
-		help = append(help, a.cmd(`search "<关键词>" --sync`))
+		help = append(help, a.cmd(`search "<关键词>" --any`))
 	}
 	if len(help) == 0 {
 		help = append(help, a.cmd(`search "<关键词>" --from -7`))
@@ -1838,42 +1783,98 @@ func commandSearch(args []string) int {
 
 func commandMessage(args []string) int {
 	a := currentApp
-	full, refresh, quoteChain := false, false, false
+	var fieldsRaw string
+	full, quoteChain, bodyOnly := false, false, false
 	fs, positionals, code, done := parseCommand("message", messageUsage, args, func(fs *pflag.FlagSet) {
+		fs.StringVar(&fieldsRaw, "fields", "", "")
 		fs.BoolVar(&full, "full", false, "")
 		fs.BoolVar(&quoteChain, "quote-chain", false, "")
-		fs.BoolVar(&refresh, "sync", false, "")
+		fs.BoolVar(&bodyOnly, "body-only", false, "")
 	})
 	if done {
 		return code
 	}
-	if len(positionals) != 2 {
-		return emitError(codeValidation, "message 需要 <cid> <mid> 两个参数", subErrorHelp("message", fs))
+	if len(positionals) < 1 || len(positionals) > 2 {
+		return emitError(codeValidation, "message 需要 <mid> 或 <cid> <mid>", subErrorHelp("message", fs))
 	}
-	cid := positionals[0]
-	mid, err := parseIntArg(positionals[1])
+	if bodyOnly && full {
+		return emitError(codeValidation, "--body-only 与 --full 不能同时使用", subErrorHelp("message", fs))
+	}
+	legal := append(append([]string{}, messageDetailBaseFields...), messageDetailOptionalFields...)
+	sel, all, err := parseFieldSet(fieldsRaw, legal)
 	if err != nil {
 		return emitError(codeValidation, err.Error(), subErrorHelp("message", fs))
 	}
-	s, code, done := a.openSession(refresh, false)
+	s, code, done := a.openSession()
 	if done {
 		return code
 	}
 	defer s.r.Close()
 
-	m, err := s.r.Message(cid, mid)
-	if err != nil {
-		if errors.Is(err, reader.ErrNotFound) {
-			return emitError(codeNotFound, "未找到指定消息", []string{
-				a.cmd("messages <cid> --around <mid>"),
-				a.cmd("message <cid> <mid> --sync"),
-			})
+	var m *reader.Message
+	if len(positionals) == 2 {
+		cid := positionals[0]
+		mid, err := parseIntArg(positionals[1])
+		if err != nil {
+			return emitError(codeValidation, err.Error(), subErrorHelp("message", fs))
 		}
-		return a.runtimeError(err, subErrorHelp("message", fs))
+		m, err = s.r.Message(cid, mid)
+		if err != nil {
+			if errors.Is(err, reader.ErrNotFound) {
+				return emitError(codeNotFound, "未找到指定消息", messageNotFoundHelp(a))
+			}
+			return a.runtimeError(err, subErrorHelp("message", fs))
+		}
+	} else {
+		mid, err := parseIntArg(positionals[0])
+		if err != nil {
+			return emitError(codeValidation, err.Error(), subErrorHelp("message", fs))
+		}
+		list, err := s.r.MessagesByMID(mid)
+		if err != nil {
+			return a.runtimeError(err, subErrorHelp("message", fs))
+		}
+		if len(list) == 0 {
+			return emitError(codeNotFound, "未找到指定消息", messageNotFoundHelp(a))
+		}
+		if len(list) > 1 {
+			rows := make([]toon.Object, 0, len(list))
+			for _, item := range list {
+				text, _ := messageText(item, false, listTextLimit)
+				rows = append(rows, obj(
+					field("mid", item.ID),
+					field("cid", item.CID),
+					field("conv", item.ConversationTitle),
+					field("at", item.CreatedAtStr),
+					field("sender", messageSender(item)),
+					field("text", text),
+				))
+			}
+			o := obj(
+				field("count", len(rows)),
+				field("candidates", rows),
+				field("help", []string{a.cmd("message <cid> " + strconv.FormatInt(mid, 10))}),
+			)
+			return emitTOON(o)
+		}
+		m = &list[0]
+	}
+	cid := m.CID
+	mid := m.ID
+	fullText, _ := messageText(*m, true, 0)
+	if bodyOnly {
+		fmt.Print(fullText)
+		if !strings.HasSuffix(fullText, "\n") {
+			fmt.Println()
+		}
+		return exitOK
+	}
+	want := func(name string) bool {
+		return all || sel[name]
 	}
 	truncated := false
 	if !full {
-		if m.Quote != nil {
+		if want("quote") && m.Quote != nil {
 			if quoteText, t := truncateRunes(m.Quote.Text, detailTextLimit); t {
 				q := *m.Quote
 				q.Text = quoteText
@@ -1881,17 +1882,19 @@ func commandMessage(args []string) int {
 				truncated = true
 			}
 		}
-		for i := range m.Attachments {
-			if m.Attachments[i].Markdown != "" {
-				if md, t := truncateRunes(m.Attachments[i].Markdown, detailTextLimit); t {
-					m.Attachments[i].Markdown = md
-					truncated = true
+		if want("attachments") {
+			for i := range m.Attachments {
+				if m.Attachments[i].Markdown != "" {
+					if md, t := truncateRunes(m.Attachments[i].Markdown, detailTextLimit); t {
+						m.Attachments[i].Markdown = md
+						truncated = true
+					}
 				}
-			}
-			if m.Attachments[i].Description != "" {
-				if desc, t := truncateRunes(m.Attachments[i].Description, detailTextLimit); t {
-					m.Attachments[i].Description = desc
-					truncated = true
+				if m.Attachments[i].Description != "" {
+					if desc, t := truncateRunes(m.Attachments[i].Description, detailTextLimit); t {
+						m.Attachments[i].Description = desc
+						truncated = true
+					}
 				}
 			}
 		}
@@ -1911,7 +1914,16 @@ func commandMessage(args []string) int {
 	if flags := messageFlags(*m); flags != "" {
 		fields = append(fields, field("flags", flags))
 	}
-	if m.Quote != nil {
+	if want("sender_id") {
+		fields = append(fields, field("sender_id", m.SenderID))
+	}
+	if want("content_type") {
+		fields = append(fields, field("content_type", m.ContentType))
+	}
+	if want("created_at") {
+		fields = append(fields, field("created_at", m.CreatedAt))
+	}
+	if want("quote") && m.Quote != nil {
 		fields = append(fields, field("quote", m.Quote))
 	}
 	if quoteChain {
@@ -1925,48 +1937,53 @@ func commandMessage(args []string) int {
 		}
 		fields = append(fields, field("quote_chain", chainRows))
 	}
-	if m.Card != nil {
+	if want("card") && m.Card != nil {
 		fields = append(fields, field("card", m.Card))
 	}
-	if len(m.Attachments) > 0 {
+	if want("attachments") && len(m.Attachments) > 0 {
 		fields = append(fields, field("attachments", m.Attachments))
 	}
-	if m.ImageInfo != nil && len(m.ImageInfo.Images) > 0 {
+	if want("images") && m.ImageInfo != nil && len(m.ImageInfo.Images) > 0 {
 		fields = append(fields, field("images", m.ImageInfo.Images))
 	}
-	if m.Reactions != nil {
+	if want("reactions") && m.Reactions != nil {
 		fields = append(fields, field("reactions", m.Reactions))
 	}
-	if m.Media != nil {
+	if want("media") && m.Media != nil {
 		fields = append(fields, field("media", m.Media))
 	}
-	if m.Contact != nil {
+	if want("contact") && m.Contact != nil {
 		fields = append(fields, field("contact", m.Contact))
 	}
-	if m.Ding != nil {
+	if want("ding") && m.Ding != nil {
 		fields = append(fields, field("ding", m.Ding))
 	}
-	if len(m.AtIDs) > 0 {
+	if want("at_ids") && len(m.AtIDs) > 0 {
 		fields = append(fields, field("at_ids", m.AtIDs))
-	}
-	if s.stale {
-		fields = append(fields, field("stale", true))
 	}
 	help := []string{}
 	if truncated {
-		fullCmd := "message " + shellQuote(cid) + " " + strconv.FormatInt(mid, 10) + " --full"
+		fullCmd := "message " + shellQuote(cid) + " " + strconv.FormatInt(mid, 10)
+		if fieldsRaw != "" {
+			fullCmd += " --fields " + shellQuote(fieldsRaw)
+		}
+		fullCmd += " --full"
 		if quoteChain {
 			fullCmd += " --quote-chain"
 		}
 		help = append(help, a.cmd(fullCmd))
 	}
-	if s.stale {
-		help = append(help, a.cmd("sync"))
+	if strings.Contains(fullText, "\n") && utf8.RuneCountInString(fullText) > 400 {
+		help = append(help, a.cmd("message "+shellQuote(cid)+" "+strconv.FormatInt(mid, 10)+" --body-only"))
 	}
 	if len(help) > 0 {
 		fields = append(fields, field("help", help))
 	}
 	return emitTOON(toon.Object{Fields: fields})
+}
+
+func messageNotFoundHelp(a *app) []string {
+	return []string{a.cmd("messages <cid> --around <mid>"), a.cmd("message <cid> <mid>")}
 }
 
 func renderOwnWindow(m reader.Message, own string, start, end int, files []string) string {

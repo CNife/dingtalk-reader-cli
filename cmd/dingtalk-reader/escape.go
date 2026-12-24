@@ -26,7 +26,7 @@ func commandSchema(args []string) int {
 			return emitError(codeValidation, fmt.Sprintf("未知表 %q；可用表: %s", table, strings.Join(reader.PublicTableNames(), ", ")), subErrorHelp("schema", fs))
 		}
 	}
-	s, code, done := a.openSession(false, false)
+	s, code, done := a.openSession()
 	if done {
 		return code
 	}
@@ -94,13 +94,12 @@ func commandSchema(args []string) int {
 func commandSQL(args []string) int {
 	a := currentApp
 	var params []string
-	full, refresh := false, false
+	full := false
 	limit := reader.SQLDefaultLimit
 	fs, positionals, code, done := parseCommand("sql", sqlUsage, args, func(fs *pflag.FlagSet) {
 		fs.StringArrayVar(&params, "param", nil, "")
 		fs.IntVar(&limit, "limit", reader.SQLDefaultLimit, "")
 		fs.BoolVar(&full, "full", false, "")
-		fs.BoolVar(&refresh, "sync", false, "")
 	})
 	if done {
 		return code
@@ -110,7 +109,11 @@ func commandSQL(args []string) int {
 	}
 	query := positionals[0]
 	if err := reader.ValidateSQL(query); err != nil {
-		return emitError(codeValidation, err.Error(), subErrorHelp("sql", fs))
+		help := subErrorHelp("sql", fs)
+		if sqlStartsWithPragma(query) {
+			help = append([]string{a.cmd("schema <table>")}, help...)
+		}
+		return emitError(codeValidation, err.Error(), help)
 	}
 	if limit < 1 || limit > reader.SQLMaxLimit {
 		return emitError(codeValidation, fmt.Sprintf("--limit 必须在 1 到 %d 之间", reader.SQLMaxLimit), subErrorHelp("sql", fs))
@@ -118,7 +121,7 @@ func commandSQL(args []string) int {
 	if n := reader.SQLPlaceholderCount(query); n != len(params) {
 		return emitError(codeValidation, fmt.Sprintf("SQL 占位符数量 (%d) 与 --param 数量 (%d) 不匹配", n, len(params)), subErrorHelp("sql", fs))
 	}
-	s, code, done := a.openSession(refresh, false)
+	s, code, done := a.openSession()
 	if done {
 		return code
 	}
@@ -126,7 +129,7 @@ func commandSQL(args []string) int {
 
 	result, err := s.r.QuerySQL(query, params, limit)
 	if err != nil {
-		return a.runtimeError(err, subErrorHelp("sql", fs))
+		return a.runtimeError(err, a.sqlErrorHelp(err, fs))
 	}
 	rows := make([]toon.Object, 0, len(result.Rows))
 	truncated := result.Truncated
@@ -152,9 +155,6 @@ func commandSQL(args []string) int {
 		field("rows", rows),
 		field("truncated", truncated),
 	)
-	if s.stale {
-		o.Fields = append(o.Fields, field("stale", true))
-	}
 	help := []string{}
 	if cellTruncated {
 		help = append(help, a.sqlCommand(query, params, limit, true))
@@ -166,14 +166,72 @@ func commandSQL(args []string) int {
 		}
 		help = append(help, a.sqlCommand(query, params, next, full))
 	}
-	if s.stale {
-		help = append(help, a.cmd("sync"))
-	}
 	if len(help) == 0 {
 		help = append(help, a.cmd("schema"))
 	}
 	o.Fields = append(o.Fields, field("help", help))
 	return emitTOON(o)
+}
+
+var sqlColumnAliases = map[string]string{
+	"at":      "created_at_str",
+	"sender":  "sender_name",
+	"content": "text",
+}
+
+func sqlStartsWithPragma(query string) bool {
+	i := 0
+	for i < len(query) {
+		switch {
+		case query[i] == ' ' || query[i] == '\t' || query[i] == '\r' || query[i] == '\n':
+			i++
+		case strings.HasPrefix(query[i:], "--"):
+			j := strings.IndexByte(query[i:], '\n')
+			if j < 0 {
+				return false
+			}
+			i += j + 1
+		case strings.HasPrefix(query[i:], "/*"):
+			j := strings.Index(query[i+2:], "*/")
+			if j < 0 {
+				return false
+			}
+			i += j + 4
+		default:
+			rest := query[i:]
+			return len(rest) >= 6 && strings.EqualFold(rest[:6], "PRAGMA") && (len(rest) == 6 || rest[6] == ' ' || rest[6] == '\t' || rest[6] == '\r' || rest[6] == '\n' || rest[6] == '(' || rest[6] == ';')
+		}
+	}
+	return false
+}
+
+func sqlMissingColumn(msg string) string {
+	lower := strings.ToLower(msg)
+	idx := strings.Index(lower, "no such column:")
+	if idx < 0 {
+		return ""
+	}
+	rest := strings.TrimSpace(msg[idx+len("no such column:"):])
+	if i := strings.IndexAny(rest, " \t\r\n,;:)"); i >= 0 {
+		rest = rest[:i]
+	}
+	rest = strings.Trim(rest, "\"`'")
+	if i := strings.LastIndex(rest, "."); i >= 0 {
+		rest = rest[i+1:]
+	}
+	return strings.ToLower(strings.Trim(rest, "\"`'"))
+}
+
+func (a *app) sqlErrorHelp(err error, fs *pflag.FlagSet) []string {
+	help := subErrorHelp("sql", fs)
+	col := sqlMissingColumn(err.Error())
+	if target, ok := sqlColumnAliases[col]; ok {
+		return append([]string{
+			a.cmd("schema messages"),
+			fmt.Sprintf("列名映射: at→created_at_str, sender→sender_name, content→text（%s 对应 %s）", col, target),
+		}, help...)
+	}
+	return help
 }
 
 func (a *app) sqlCommand(query string, params []string, limit int, full bool) string {

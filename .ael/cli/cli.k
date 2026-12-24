@@ -59,6 +59,7 @@ ael.Operation(ref.component("cli"), "sync") {
     post = [
         "成功时输出 skipped、耗时、WAL 帧数与库内统计；无变化时输出 status: unchanged、skipped: true 并返回 0。"
         "latest_message_at 与 status/首页一致，按排除已撤回消息后的最新可见消息时间输出。"
+        "查询命令默认按源库指纹自动触发同步，sync 保留为手动入口并支持 --force 忽略指纹重建；全局 --no-sync 跳过自动同步。"
         "无账号、数据目录重叠或解密失败时返回对应错误与退出码 1。"
     ]
     errors = {
@@ -69,7 +70,7 @@ ael.Operation(ref.component("cli"), "sync") {
 
 ael.Operation(ref.component("cli"), "query") {
     title = "查询命令"
-    statement = "打开当前快照并执行会话、消息（含 around、非对称窗口、类型过滤、引用链与分组）、搜索（含 context、fallback or、类型过滤）、未读、联系人、群成员与单条 message 查询，输出 TOON 结果、全量 count 与上下文 help[]。"
+    statement = "打开当前快照并执行会话（含可选位置 QUERY）、消息（含多 cid 批量、around、类型过滤与分组）、搜索（含 context、--any OR 与类型过滤）、未读、联系人（支持多词批量查询）、群成员与单条 message 查询（含单参 mid、--fields 与 --body-only），输出 TOON 结果、全量 count 与上下文 help[]。"
     calls = [
         ref.component("reader").operation("conversations")
         ref.component("reader").operation("messages")
@@ -81,15 +82,18 @@ ael.Operation(ref.component("cli"), "query") {
     ]
     effects = { has = ["io"] }
     pre = [
-        "除 --sync 外，命令以只读方式读取当前快照与数据目录，不创建数据目录也不触发解密。"
+        "查询命令默认先做无锁源库指纹快检：指纹变化或显式 UID 切换时加锁同步；源库未变化或本机无源库但已有快照时降级只读；--no-sync 跳过自动同步，仅在新建快照时创建数据目录。"
         "全部参数在触碰 vault/SQLite 前完成校验。"
     ]
     post = [
         "输出包含全量 count（受 limit/offset 截断时为 N of M total）、当前页数据与上下文 help[]。"
         "列表默认 300 rune、单条与上下文默认 1000 rune 截断；search 未传 --full 时围绕首个命中位置居中截取 --snippet-chars 窗口（默认 300，范围 1–2000，前后按需补 ... 并保留总字数提示）；--full 输出完整原文与完整结构化元数据并保留原始空白与 @ 原文；仅实际截断时附保留原查询具体条件的 --full 提示。"
         "--from 晚于 --to 返回 VALIDATION_ERROR（退出码 2）；--around 显式锚点存在且可见时始终保留，--no-bots 仅过滤前后邻近消息。"
-        "search --context 0..6 在命中行内联 context[]；--fallback or 仅 AND 零命中时放宽重试并在顶层标注 fallback: or；messages/search --content-type 按 content_kind 过滤，--around 时仅过滤邻近消息；messages --before-count/--after-count 与显式 --context 互斥且限定 0..50；message/messages --around --quote-chain 沿 (quote_cid, quote_mid) 向上展开引用链。"
-        "0 命中输出带生效过滤条件的中文零结果说明；快照过期输出顶层 stale: true。"
+        "search --context 0..6 在命中行内联 context[]；多词默认 AND，--any 改为 OR；messages/search --content-type 按 content_kind 过滤，--around 时仅过滤邻近消息。"
+        "messages 兼容位置 cid 与 --cid（多 cid 逗号分隔批量读取，--around 仅限单个 cid）；contacts 支持多位置参数批量查询；conversations 兼容位置 QUERY。"
+        "message 兼容 (cid, mid) 与单参 mid（跨会话唯一命中直接返回，多会话同 mid 返回 candidates）；--fields 追加结构化字段；--body-only 输出未转义纯多行正文且与 --full 互斥；正文含换行且超过 400 字时在 help[] 提示 --body-only。"
+        "message --quote-chain 沿 (quote_cid, quote_mid) 向上展开引用链，默认深度 10 并防环。"
+        "0 命中输出带生效过滤条件的中文零结果说明；顶层不再输出 stale 字段。"
     ]
     errors = {
         NoSnapshot = "当前指针缺失时输出 stdout TOON NO_SNAPSHOT 与退出码 3，并提示先运行 sync。"
@@ -119,16 +123,17 @@ ael.Operation(ref.component("cli"), "schema") {
 
 ael.Operation(ref.component("cli"), "sql") {
     title = "只读 SQL 逃生舱"
-    statement = "接受单条 SELECT/WITH 查询与 --param/--limit/--full/--sync，输出 count、columns[]、rows[]、truncated、stale 与 help[]。"
+    statement = "接受单条 SELECT/WITH 查询与 --param/--limit/--full，输出 count、columns[]、rows[]、truncated 与 help[]。"
     calls = [ref.component("reader").operation("sql")]
     effects = { has = ["io"] }
     pre = [
         "SQL 前缀与单语句、--limit 范围（1..1000）与 --param 数量在触碰 vault/SQLite 前校验。"
     ]
     post = [
-        "成功输出 count、columns[]、rows[]、truncated 与 help[]；快照过期时附加 stale: true。"
+        "成功输出 count、columns[]、rows[]、truncated 与 help[]；查询前与其它查询命令一样按指纹自动同步。"
         "单元格默认 300 rune 截断，--full 关闭；--limit 默认 200 且硬上限 1000。"
         "越权写/DDL/多语句/PRAGMA 语句/语法错误返回 VALIDATION_ERROR（退出码 2）且不修改快照。"
+        "PRAGMA 被拒绝时一条 help[] 直接提示 dingtalk-reader schema <table>；误用 TOON 列名 at/sender/content 时提示 created_at_str/sender_name/text 映射。"
     ]
     errors = {
         ValidationError = "非 SELECT/WITH 前缀、多语句、Authorizer 越权、语法错误、参数不匹配或参数非法时返回 2。"
@@ -140,7 +145,7 @@ ael.Operation(ref.component("cli"), "sql") {
 
 ael.Operation(ref.component("cli"), "status") {
     title = "状态命令"
-    statement = "只读展示当前快照路径、账号、同步时间、最新消息时间、未读聚合与库内会话、用户、消息计数，并只读检查源目录数据库/WAL 文件元数据以判断过期。"
+    statement = "只读展示当前快照路径、账号、同步时间、最新消息时间、未读聚合与库内会话、用户、消息计数，不触发自动同步。"
     calls = [
         ref.component("vault").operation("open_read_only")
         ref.component("vault").operation("current")
@@ -148,8 +153,8 @@ ael.Operation(ref.component("cli"), "status") {
     ]
     effects = { has = ["io"] }
     post = [
-        "不加 --sync 时不读取钉钉源库内容，也不创建数据目录；仅对已记录源目录的数据库/WAL 文件做只读 stat 以判断快照是否过期。"
-        "新鲜快照输出自包含并省略 help[]；过期时输出顶层 stale: true 与 sync 提示；无快照时返回 3。"
+        "不读取钉钉源库内容，也不创建数据目录。"
+        "快照存在时输出自包含结果并省略 help[]；无快照时返回 3 且不创建数据目录。"
     ]
     errors = {
         NoSnapshot = "current 缺失时返回无快照错误与退出码 3。"

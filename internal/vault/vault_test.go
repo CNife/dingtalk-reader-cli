@@ -63,7 +63,7 @@ func TestOpenReadOnlyLeavesDataDirUntouched(t *testing.T) {
 	}
 }
 
-func TestSourceChangedPrefersSyncedSourceDir(t *testing.T) {
+func TestSyncNeededComparesRecordedSource(t *testing.T) {
 	root := t.TempDir()
 	dirA := filepath.Join(root, "A")
 	dirB := filepath.Join(root, "B")
@@ -89,18 +89,23 @@ func TestSourceChangedPrefersSyncedSourceDir(t *testing.T) {
 		dataDir: dataDir, dingtalkDir: dirB,
 		state: state{Fingerprint: fingerprint(dirA, "123"), SourceDir: filepath.Clean(dirA)},
 	}
-	if v.SourceChanged() {
-		t.Fatal("current override dir masked unchanged synced source")
-	}
-	v.dingtalkDir = filepath.Join(root, "missing")
-	if v.SourceChanged() {
-		t.Fatal("missing override dir masked unchanged synced source")
+	snap := &Snapshot{UID: "123", meta: map[string]string{"source_fingerprint": fingerprint(dirA, "123"), "source_dir": filepath.Clean(dirA)}}
+	v.dingtalkDir = ""
+	if changed, observed := v.SyncNeeded(snap); !observed || changed {
+		t.Fatalf("unchanged source: changed=%v observed=%v", changed, observed)
 	}
 	if err := os.WriteFile(filepath.Join(dirA, "DBFiles", "dingtalk.db"), []byte("A-changed"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if !v.SourceChanged() {
-		t.Fatal("changed synced source not detected with other override dir")
+	if changed, observed := v.SyncNeeded(snap); !observed || !changed {
+		t.Fatalf("changed source: changed=%v observed=%v", changed, observed)
+	}
+	if changed, observed := v.SyncNeeded(&Snapshot{UID: "123", meta: map[string]string{"source_fingerprint": "other", "source_dir": filepath.Join(root, "missing")}}); observed || changed {
+		t.Fatalf("missing source should degrade to read-only: changed=%v observed=%v", changed, observed)
+	}
+	v.dingtalkDir = dirB
+	if changed, observed := v.SyncNeeded(&Snapshot{UID: "123", meta: map[string]string{"source_fingerprint": "other", "source_dir": filepath.Clean(dirA)}}); !observed || !changed {
+		t.Fatalf("explicit override dir should be observed: changed=%v observed=%v", changed, observed)
 	}
 }
 
