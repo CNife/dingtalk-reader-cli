@@ -36,13 +36,13 @@ go build -o dingtalk-reader ./cmd/dingtalk-reader
 
 ## 快速开始
 
-### 1. 首次同步本地快照
+### 1. 准备本地快照
 
 ```sh
 dingtalk-reader sync
 ```
 
-该命令会自动定位本机钉钉账号目录，将消息解密导出到本地只读快照目录（默认 `~/.local/share/dingtalk-reader-cli`）。源数据无变化时重复执行会直接跳过。
+该命令会自动定位本机钉钉账号目录，将消息解密导出到本地只读快照目录（默认 `~/.local/share/dingtalk-reader-cli`）；源数据无变化时重复执行会直接跳过。日常查询命令默认先做无锁指纹快检，检测到源库变化会自动加锁重建快照，因此首次手动 `sync` 仅用于提前准备快照或排障。
 
 ### 2. 查看首页概览
 
@@ -84,6 +84,7 @@ dingtalk-reader conversations --awaiting-reply
 # 按关键词全库搜索（多词 AND，引号为精确短语）
 dingtalk-reader search 发布 回滚 --from -7
 dingtalk-reader search "接口超时" --from -30
+dingtalk-reader search 发布 回滚 --any
 
 # 读取指定会话的最近消息，或围绕某条消息看上下文
 dingtalk-reader messages g1001 --limit 30
@@ -97,14 +98,14 @@ dingtalk-reader messages g1001 --around 98765 --context 5 --full
 | 命令 | 用途 |
 |---|---|
 | `dingtalk-reader` | 首页概览（快照摘要、未读与最近活跃会话） |
-| `sync` | 从本机钉钉同步最新消息到本地只读快照（`--force` 强制重建） |
+| `sync` | 手动从本机钉钉同步最新消息到本地只读快照（`--force` 强制重建；查询命令默认自动按指纹同步） |
 | `status` | 查看快照路径、账号、同步时间与统计信息 |
-| `conversations` | 列出会话，支持关键词、群类型、未读、待回复等筛选 |
+| `conversations [QUERY]` | 列出会话，支持位置查询词或 `--keyword`、群类型、未读、待回复等筛选 |
 | `unread` | 未读会话及最近未读消息正文速览 |
-| `messages [<cid>]` | 读取单会话或跨会话消息流，支持上下文跳转与按会话分组 |
-| `search <词...>` | 全库搜索消息正文、引用、卡片、转发与附件描述 |
-| `message <cid> <mid>` | 查看单条消息完整详情与引用链（`--quote-chain`） |
-| `contacts [查询词]` | 按姓名、昵称、拼音、别名或 UID 查找联系人与共同群 |
+| `messages [<cid>[,<cid>...]]` | 读取单会话、多会话批量或跨会话消息流，支持 `--cid`、上下文跳转与按会话分组 |
+| `search <词...>` | 全库搜索消息正文、引用、卡片、转发与附件描述（默认 AND，`--any` 为 OR） |
+| `message <cid> <mid>` / `message <mid>` | 查看单条消息完整详情、引用链（`--quote-chain`）与纯正文（`--body-only`） |
+| `contacts [查询词...]` | 按姓名、昵称、拼音、别名或 UID 查找联系人与共同群，支持多词批量核对 |
 | `members <cid>` | 列出群成员、群昵称与发言次数 |
 | `schema [表名]` | 查看只读快照的公开表结构、索引与查询示例 |
 | `sql "<查询>"` | 对本地快照执行单条只读 `SELECT` / `WITH` 查询 |
@@ -129,8 +130,9 @@ dingtalk-reader messages g1001 --date 2026-12-20 --full
 # 跨会话拉取最近消息并按会话分组
 dingtalk-reader messages --from -3 --group-by-conv --limit 100
 
-# 围绕单条消息查看上下文与引用链
-dingtalk-reader messages g1001 --around 98765 --context 5 --quote-chain
+# 查看单条消息详情、引用链与纯正文
+dingtalk-reader message g1001 98765 --quote-chain
+dingtalk-reader message g1001 98765 --body-only
 ```
 
 ### 搜索与联系人排查
@@ -139,11 +141,11 @@ dingtalk-reader messages g1001 --around 98765 --context 5 --quote-chain
 # 查某人在某群发过的消息
 dingtalk-reader search 验收 --sender 张三 --cid g1001
 
-# 命中周围附带邻近消息，零命中时放宽为 OR
-dingtalk-reader search 迁移 方案 --context 2 --fallback or
+# 命中周围附带邻近消息，多词改为 OR 匹配
+dingtalk-reader search 迁移 方案 --context 2 --any
 
 # 查联系人及共同群、查群内成员
-dingtalk-reader contacts 张三 --fields groups,alias
+dingtalk-reader contacts 张三 李四 --fields groups,alias
 dingtalk-reader members g1001 --keyword 张
 ```
 
@@ -167,31 +169,32 @@ dingtalk-reader sql "SELECT cid, count(*) AS n FROM messages WHERE created_at >=
 
 ## 使用要点
 
-- **何时刷新数据**：所有查询命令默认只读已有快照，不自动解密；如果钉钉客户端已有新消息，输出顶层会出现 `stale: true` 提示，此时运行 `dingtalk-reader sync` 或在查询命令后追加 `--sync` 即可刷新。
-- **正文截断与扩展字段**：列表默认截断至 300 字、单条/上下文默认 1000 字，加 `--full` 查看完整全文；默认只输出核心列，需要引用、附件、卡片、表情回应等元数据时通过 `--fields` 按需追加（如 `--fields quote,attachments` 或 `--fields all`）。
+- **何时刷新数据**：查询命令默认先以无锁 `os.Stat` 指纹快检源库，源库变化时自动加锁重建快照，未变化时直接读取现有快照；本机无钉钉源库但已有快照时自动降级只读。全局 `--no-sync` 可跳过自动同步，`dingtalk-reader sync --force` 可强制重建。
+- **正文截断与扩展字段**：列表默认截断至 300 字、单条/上下文默认 1000 字，加 `--full` 查看完整全文；默认只输出核心列，需要引用、附件、卡片、表情回应等元数据时通过 `--fields` 按需追加（如 `--fields quote,attachments` 或 `--fields all`）。`message --body-only` 直接输出未转义多行正文，适合长消息消费。
 - **全局参数与环境变量**：
   - `--data DIR`（`DINGTALK_READER_DATA`）：自定义快照与数据目录，默认 `~/.local/share/dingtalk-reader-cli`（遵循 `XDG_DATA_HOME`）
   - `--dingtalk-dir DIR`（`DINGTALK_DIR`）：手动指定钉钉账号目录
   - `--uid UID`（`DINGTALK_UID`）：手动指定钉钉数字 UID
   - `--verbose`：输出调试日志到 stderr
+  - `--no-sync`：跳过查询前自动同步，仅读取现有快照
 - **退出码**：`0` 成功 · `1` 运行错误 · `2` 参数错误 · `3` 尚无快照（先运行 `sync`）。
 
 ## 给 AI Agent 使用
 
 `dingtalk-reader` 面向终端与 AI Agent 双重场景设计，可直接作为工具指令交给 Claude Code、Codex、OpenCode、omp 等使用：
 
-- 所有查询结果与错误均通过 stdout 以紧凑 TOON 格式输出，减少冗余标记与 token 消耗；
+- 所有查询结果与错误默认通过 stdout 以紧凑 TOON 格式输出，减少冗余标记与 token 消耗（`message --body-only` 输出纯多行正文）；
 - 响应自带 `help[]` 下一步命令提示，Agent 无需预读冗长文档即可完成多轮下钻（如翻页、`--full` 查看全文、展开上下文）；
 - 仅提供只读能力，不含发消息、修改或同步外泄风险。
 
-推荐给 Agent 的基础工作流：`dingtalk-reader sync` → `dingtalk-reader unread` / `search` → `messages --around` 或 `message --full`。
+推荐给 Agent 的基础工作流：直接 `dingtalk-reader unread` / `search`（查询前自动按指纹同步）→ `messages --around` 或 `message --full` / `message --body-only`。
 
 ## 常见问题
 
 - **提示找不到钉钉账号目录或无法识别 UID**：确认钉钉桌面客户端已在本机登录过；若客户端安装在非默认路径或本机有多个账号，通过 `--dingtalk-dir` 与 `--uid`（或对应环境变量）显式指定。
 - **macOS 提示无权限读取钉钉数据**：在「系统设置 → 隐私与安全性」中授予所用终端访问对应目录（或完全磁盘访问）的权限后重试。
-- **提示 `NO_SNAPSHOT`（退出码 3）**：尚未生成本地快照，先运行 `dingtalk-reader sync`，或在当前查询命令上加 `--sync`。
-- **查不到最新消息**：运行 `dingtalk-reader sync` 刷新快照；若怀疑本地快照损坏，可运行 `dingtalk-reader sync --force` 重建。
+- **提示 `NO_SNAPSHOT`（退出码 3）**：本机无可用源库且尚无快照；登录钉钉客户端后运行 `dingtalk-reader sync` 生成快照。
+- **查不到最新消息**：查询命令默认按源库指纹自动同步；若本机源库不可用或怀疑快照损坏，可运行 `dingtalk-reader sync --force` 重建。
 
 ### 图片读取范围
 

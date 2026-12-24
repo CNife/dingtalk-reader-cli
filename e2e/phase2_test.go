@@ -267,9 +267,9 @@ func TestCLIPhase2SchemaAndSQL(t *testing.T) {
 		t.Fatalf("sql --full cell = %v", result)
 	}
 
-	result = runCLIObject(t, home, "sql", `SELECT 1 AS n`, "--sync", "--data", dataDir)
+	result = runCLIObject(t, home, "sql", `SELECT 1 AS n`, "--data", dataDir)
 	if numField(t, asObjects(t, fieldOf(t, result, "rows"))[0], "n") != 1 || hasKey(result, "stale") {
-		t.Fatalf("sql --sync = %v", result)
+		t.Fatalf("sql auto-sync = %v", result)
 	}
 }
 
@@ -325,20 +325,20 @@ func TestCLIPhase2SearchSemantics(t *testing.T) {
 	if numField(t, strict, "count") != 0 || hasKey(strict, "fallback") {
 		t.Fatalf("strict AND search = %v", strict)
 	}
-	fallback := runCLIObject(t, home, "search", "ALPHA_ONLY", "BETA_ONLY", "--fallback", "or", "--cid", "gsearch", "--data", dataDir)
-	if numField(t, fallback, "count") != 2 || strField(t, fallback, "fallback") != "or" {
-		t.Fatalf("fallback search = %v", fallback)
+	anyHit := runCLIObject(t, home, "search", "ALPHA_ONLY", "BETA_ONLY", "--any", "--cid", "gsearch", "--data", dataDir)
+	if numField(t, anyHit, "count") != 2 || hasKey(anyHit, "fallback") {
+		t.Fatalf("any search = %v", anyHit)
 	}
-	rows := asObjects(t, fieldOf(t, fallback, "messages"))
+	rows := asObjects(t, fieldOf(t, anyHit, "messages"))
 	if got := phase2MIDList(t, rows); got != "6,5" {
-		t.Fatalf("fallback mids = %s", got)
+		t.Fatalf("any mids = %s", got)
 	}
-	andHit := runCLIObject(t, home, "search", "ALPHA_ONLY", "部署", "--fallback", "or", "--cid", "gsearch", "--data", dataDir)
+	andHit := runCLIObject(t, home, "search", "ALPHA_ONLY", "部署", "--any", "--cid", "gsearch", "--data", dataDir)
 	if numField(t, andHit, "count") != 1 || hasKey(andHit, "fallback") {
-		t.Fatalf("fallback with AND hits = %v", andHit)
+		t.Fatalf("any with both terms = %v", andHit)
 	}
 	for _, args := range [][]string{
-		{"search", "x", "--fallback", "and"},
+		{"search", "x", "--fallback", "or"},
 		{"search", "x", "--context", "7"},
 		{"search", "x", "--context", "-1"},
 		{"search", "x", "--content-type", "bogus"},
@@ -422,27 +422,13 @@ func TestCLIPhase2MessagesAroundAndQuoteChain(t *testing.T) {
 		t.Fatalf("around content-type anchor retention = %s", got)
 	}
 
-	asym := runCLIObject(t, home, "messages", "garound", "--around", "4", "--before-count", "2", "--after-count", "1", "--data", dataDir)
-	if got := phase2MIDList(t, asObjects(t, fieldOf(t, asym, "messages"))); got != "2,3,4,5" {
-		t.Fatalf("asymmetric window = %s", got)
-	}
-	asym = runCLIObject(t, home, "messages", "garound", "--around", "4", "--before-count", "0", "--data", dataDir)
-	if got := phase2MIDList(t, asObjects(t, fieldOf(t, asym, "messages"))); got != "4,5,6,7,8,9" {
-		t.Fatalf("before-count 0 default after = %s", got)
-	}
-	asym = runCLIObject(t, home, "messages", "garound", "--around", "4", "--after-count", "0", "--data", dataDir)
-	if got := phase2MIDList(t, asObjects(t, fieldOf(t, asym, "messages"))); got != "1,2,3,4" {
-		t.Fatalf("after-count 0 default before = %s", got)
-	}
 	wide := runCLIObject(t, home, "messages", "garound", "--around", "4", "--context", "100", "--data", dataDir)
 	if got := phase2MIDList(t, asObjects(t, fieldOf(t, wide, "messages"))); got != "1,2,3,4,5,6,7,8,9,10" {
 		t.Fatalf("context above 50 = %s", got)
 	}
 	for _, args := range [][]string{
-		{"messages", "garound", "--around", "4", "--context", "1", "--before-count", "1"},
-		{"messages", "garound", "--around", "4", "--before-count", "-1"},
-		{"messages", "garound", "--around", "4", "--after-count", "51"},
-		{"messages", "garound", "--before-count", "1"},
+		{"messages", "garound", "--around", "4", "--context", "-1"},
+		{"messages", "garound", "--around", "4", "--date", "today"},
 		{"messages", "gquote", "--quote-chain"},
 	} {
 		m, _ := runCLIError(t, home, 2, append(args, "--data", dataDir)...)
@@ -478,13 +464,10 @@ func TestCLIPhase2MessagesAroundAndQuoteChain(t *testing.T) {
 		t.Fatalf("quote chain root = %v", got)
 	}
 
-	aroundChain := runCLIObject(t, home, "messages", "gquote", "--around", "3", "--context", "0", "--quote-chain", "--data", dataDir)
-	aroundRows := asObjects(t, fieldOf(t, aroundChain, "messages"))
-	if len(aroundRows) != 1 || numField(t, aroundRows[0], "mid") != 3 {
-		t.Fatalf("around quote chain rows = %v", aroundRows)
-	}
-	if got := phase2MIDList(t, asObjects(t, fieldOf(t, aroundRows[0], "quote_chain"))); got != "1,2" {
-		t.Fatalf("around quote chain = %s", got)
+	aroundOnly := runCLIObject(t, home, "messages", "gquote", "--around", "3", "--context", "0", "--data", dataDir)
+	aroundRows := asObjects(t, fieldOf(t, aroundOnly, "messages"))
+	if len(aroundRows) != 1 || numField(t, aroundRows[0], "mid") != 3 || hasKey(aroundRows[0], "quote_chain") {
+		t.Fatalf("around rows = %v", aroundRows)
 	}
 }
 
@@ -520,11 +503,15 @@ func TestCLIPhase2ValidationBeforeVaultAndHelp(t *testing.T) {
 			t.Fatalf("%v touched data dir: %v", args, err)
 		}
 	}
-	if m, _ := runCLIError(t, home, 3, "schema", "--data", fresh); strField(t, m, "code") != "NO_SNAPSHOT" {
+	emptyHome := t.TempDir()
+	if m, _ := runCLIError(t, emptyHome, 3, "schema", "--data", fresh); strField(t, m, "code") != "NO_SNAPSHOT" {
 		t.Fatalf("schema no snapshot = %v", m)
 	}
-	if m, _ := runCLIError(t, home, 3, "sql", "SELECT 1", "--data", fresh); strField(t, m, "code") != "NO_SNAPSHOT" {
+	if m, _ := runCLIError(t, emptyHome, 3, "sql", "SELECT 1", "--data", fresh); strField(t, m, "code") != "NO_SNAPSHOT" {
 		t.Fatalf("sql no snapshot = %v", m)
+	}
+	if m, _ := runCLIError(t, emptyHome, 3, "messages", "--data", fresh); strField(t, m, "code") != "NO_SNAPSHOT" {
+		t.Fatalf("messages no snapshot = %v", m)
 	}
 	if _, err := os.Stat(fresh); !os.IsNotExist(err) {
 		t.Fatalf("no-snapshot schema/sql created data dir")
@@ -537,9 +524,9 @@ func TestCLIPhase2ValidationBeforeVaultAndHelp(t *testing.T) {
 		{[]string{"--help"}, []string{"schema", "sql", "messages"}},
 		{[]string{"schema", "--help"}, []string{"schema", "meta", "messages", "示例"}},
 		{[]string{"sql", "--help"}, []string{"--param", "--limit", "--full", "SELECT/WITH"}},
-		{[]string{"messages", "--help"}, []string{"--content-type", "--before-count", "--after-count", "--quote-chain"}},
-		{[]string{"search", "--help"}, []string{"--content-type", "--context", "--fallback"}},
-		{[]string{"message", "--help"}, []string{"--quote-chain"}},
+		{[]string{"messages", "--help"}, []string{"--content-type", "--around", "--context", "--fields"}},
+		{[]string{"search", "--help"}, []string{"--content-type", "--context", "--any"}},
+		{[]string{"message", "--help"}, []string{"--quote-chain", "--fields", "--body-only"}},
 		{[]string{"help", "sql"}, []string{"--param", "SELECT/WITH"}},
 	}
 	for _, tc := range checks {

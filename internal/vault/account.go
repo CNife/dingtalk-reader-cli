@@ -18,6 +18,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/CNife/dingtalk-reader-cli/internal/snapshot"
 )
 
 var (
@@ -325,6 +327,13 @@ func findUID(dir, preferred string) string {
 func (v *Vault) resolve() (string, string, error) {
 	dir := v.dingtalkDir
 	if dir == "" {
+		if recorded := v.recordedSourceDir(); recorded != "" {
+			if _, err := os.Stat(filepath.Join(recorded, "DBFiles", "dingtalk.db")); err == nil && (v.uid == "" || checkKey(recorded, v.uid)) {
+				dir = recorded
+			}
+		}
+	}
+	if dir == "" {
 		accts := discoverAccounts()
 		if len(accts) == 0 {
 			if searchDenied() {
@@ -334,7 +343,7 @@ func (v *Vault) resolve() (string, string, error) {
 		}
 		preferred := v.uid
 		if preferred == "" {
-			preferred = v.SnapshotUID()
+			preferred = v.snapshotUID()
 		}
 		dir = accts[0].dir
 		if preferred != "" && !checkKey(dir, preferred) {
@@ -352,7 +361,7 @@ func (v *Vault) resolve() (string, string, error) {
 	}
 	uid := v.uid
 	if uid == "" {
-		uid = v.SnapshotUID()
+		uid = v.snapshotUID()
 	}
 	if uid != "" && checkKey(dir, uid) {
 		return dir, uid, nil
@@ -364,4 +373,12 @@ func (v *Vault) resolve() (string, string, error) {
 		return dir, cand, nil
 	}
 	return "", "", errNoUID
+}
+
+func (v *Vault) recordedSourceDir() string {
+	s, err := v.CurrentSnapshot()
+	if err != nil {
+		return ""
+	}
+	return s.meta[snapshot.MetaSourceDir]
 }

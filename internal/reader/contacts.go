@@ -23,8 +23,21 @@ type ContactItem struct {
 }
 
 func (r *Reader) Contacts(query string, noBots bool, limit, offset int) (int, []ContactItem) {
+	return r.contacts([]string{query}, noBots, limit, offset)
+}
+
+func (r *Reader) ContactsMulti(queries []string, noBots bool, limit, offset int) (int, []ContactItem) {
+	return r.contacts(queries, noBots, limit, offset)
+}
+
+func (r *Reader) contacts(queries []string, noBots bool, limit, offset int) (int, []ContactItem) {
 	membership := r.groupMembership()
-	kw := strings.ToLower(strings.TrimSpace(query))
+	kws := make([]string, 0, len(queries))
+	for _, q := range queries {
+		if q = strings.ToLower(strings.TrimSpace(q)); q != "" {
+			kws = append(kws, q)
+		}
+	}
 
 	out := []ContactItem{}
 	for uid, u := range r.users {
@@ -39,7 +52,7 @@ func (r *Reader) Contacts(query string, noBots bool, limit, offset int) (int, []
 			continue
 		}
 		fields := append(u.matchFields(), strconv.FormatInt(uid, 10))
-		if kw != "" && !matchAnyField(fields, kw) {
+		if len(kws) > 0 && !matchAnyQuery(fields, kws) {
 			continue
 		}
 		item := ContactItem{
@@ -62,7 +75,12 @@ func (r *Reader) Contacts(query string, noBots bool, limit, offset int) (int, []
 		out = append(out, item)
 	}
 	namePrefix := func(c ContactItem) bool {
-		return kw != "" && strings.HasPrefix(strings.ToLower(c.Name), kw)
+		for _, kw := range kws {
+			if strings.HasPrefix(strings.ToLower(c.Name), kw) {
+				return true
+			}
+		}
+		return false
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		a, b := out[i], out[j]
@@ -100,6 +118,15 @@ func (r *Reader) Contacts(query string, noBots bool, limit, offset int) (int, []
 func matchAnyField(fields []string, q string) bool {
 	for _, f := range fields {
 		if strings.Contains(strings.ToLower(f), q) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchAnyQuery(fields []string, queries []string) bool {
+	for _, q := range queries {
+		if matchAnyField(fields, q) {
 			return true
 		}
 	}

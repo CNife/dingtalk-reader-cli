@@ -34,6 +34,7 @@ type Query struct {
 	From            string
 	To              string
 	CID             string
+	CIDs            []string
 	Sender          string
 	MentionsMe      bool
 	MentionsAll     bool
@@ -160,15 +161,20 @@ func placeholders(n int) string {
 	return strings.Repeat("?,", n-1) + "?"
 }
 
-func (r *Reader) messageConds(cid string, from, to int64, hasFrom, hasTo bool, q Query, senders []int64) (string, []any) {
+func (r *Reader) messageConds(cids []string, from, to int64, hasFrom, hasTo bool, q Query, senders []int64) (string, []any) {
 	conds := []string{"1 = 1"}
 	var args []any
 	if !q.IncludeRecalled {
 		conds = append(conds, "is_recalled = 0")
 	}
-	if cid != "" {
+	if len(q.CIDs) == 1 {
 		conds = append(conds, "cid = ?")
-		args = append(args, cid)
+		args = append(args, q.CIDs[0])
+	} else if len(q.CIDs) > 1 {
+		conds = append(conds, "cid IN ("+placeholders(len(q.CIDs))+")")
+		for _, cid := range q.CIDs {
+			args = append(args, cid)
+		}
 	}
 	if hasFrom {
 		conds = append(conds, "created_at >= ?")
@@ -186,7 +192,7 @@ func (r *Reader) messageConds(cid string, from, to int64, hasFrom, hasTo bool, q
 	}
 	if q.NoBots {
 		conds = append(conds, "is_bot_sender = 0")
-		if cid == "" {
+		if len(q.CIDs) != 1 {
 			conds = append(conds, "is_bot_conv = 0")
 		}
 	}
@@ -252,20 +258,25 @@ func (r *Reader) newMessageWhere(cid string, q Query) (string, []any, bool, erro
 			return "", nil, false, nil
 		}
 	}
+	cids := append([]string{}, q.CIDs...)
 	if cid != "" {
+		cids = append([]string{cid}, cids...)
+	}
+	q.CIDs = cids
+	if len(cids) == 1 {
 		if q.NoBots {
-			if c := r.convByID[cid]; c != nil && c.IsBot {
+			if c := r.convByID[cids[0]]; c != nil && c.IsBot {
 				return "", nil, false, nil
 			}
 		}
-		if c := r.convByID[cid]; c == nil {
+		if c := r.convByID[cids[0]]; c == nil {
 			var one int
-			if err := r.db.QueryRow(`SELECT 1 FROM messages WHERE cid = ? LIMIT 1`, cid).Scan(&one); err != nil {
+			if err := r.db.QueryRow(`SELECT 1 FROM messages WHERE cid = ? LIMIT 1`, cids[0]).Scan(&one); err != nil {
 				return "", nil, false, nil
 			}
 		}
 	}
-	where, args := r.messageConds(cid, from, to, hasFrom, hasTo, q, senders)
+	where, args := r.messageConds(cids, from, to, hasFrom, hasTo, q, senders)
 	return where, args, true, nil
 }
 
@@ -288,7 +299,12 @@ func pageBounds(total, offset, limit int) (int, int) {
 }
 
 func (r *Reader) Messages(cid string, q Query) (int, []Message, error) {
-	where, args, ok, err := r.newMessageWhere(cid, q)
+	cids := append([]string{}, q.CIDs...)
+	if cid != "" {
+		cids = append([]string{cid}, cids...)
+	}
+	q.CIDs = cids
+	where, args, ok, err := r.newMessageWhere("", q)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -306,7 +322,7 @@ func (r *Reader) Messages(cid string, q Query) (int, []Message, error) {
 	if offset < 0 {
 		offset = 0
 	}
-	if cid != "" {
+	if len(cids) == 1 {
 		start, n := pageBounds(total, offset, q.Limit)
 		if n == 0 {
 			return total, []Message{}, nil
@@ -423,14 +439,6 @@ func (r *Reader) SearchTerms(terms []string, q Query) (int, []Message, error) {
 		return 0, nil, err
 	}
 	return total, msgs, nil
-}
-
-func (r *Reader) Around(cid string, mid int64, context int, noBots bool) (int, []Message, error) {
-	return r.AroundRecalled(cid, mid, context, noBots, false)
-}
-
-func (r *Reader) AroundRecalled(cid string, mid int64, context int, noBots bool, includeRecalled bool) (int, []Message, error) {
-	return r.AroundWindow(cid, mid, context, context, noBots, includeRecalled, nil)
 }
 
 func (r *Reader) AroundWindow(cid string, mid int64, before, after int, noBots bool, includeRecalled bool, contentKinds []string) (int, []Message, error) {
@@ -593,10 +601,6 @@ func (r *Reader) queryOne(query string, args ...any) (*Message, error) {
 	return &m, nil
 }
 
-func (r *Reader) AwaitingReplies() ([]Awaiting, error) {
-	return r.awaitingRepliesSince(defaultAwaitingSince(), true)
-}
-
 func defaultAwaitingSince() int64 {
 	return dayStart(time.Now()).AddDate(0, 0, -7).UnixMilli()
 }
@@ -664,6 +668,10 @@ func (r *Reader) Message(cid string, mid int64) (*Message, error) {
 		return nil, ErrNotFound
 	}
 	return m, nil
+}
+
+func (r *Reader) MessagesByMID(mid int64) ([]Message, error) {
+	return r.collectMessagesRaw(`SELECT `+messageCols+` FROM messages WHERE mid = ? ORDER BY created_at DESC, cid ASC`, mid)
 }
 
 func (r *Reader) UnreadSummary() (int, int64) {

@@ -39,7 +39,7 @@ func TestCLIAttachmentCandidateAvoidsMispairedContent(t *testing.T) {
 
 	attachments := func(mid int64) []map[string]any {
 		t.Helper()
-		m := runCLIObject(t, home, "message", "g1", strconv.FormatInt(mid, 10), "--data", dataDir)
+		m := runCLIObject(t, home, "message", "g1", strconv.FormatInt(mid, 10), "--data", dataDir, "--fields", "attachments")
 		return asObjects(t, fieldOf(t, m, "attachments"))
 	}
 	findAttachment := func(rows []map[string]any, name string) map[string]any {
@@ -102,7 +102,7 @@ func TestCLIImageCandidateKeepsAllMatches(t *testing.T) {
 
 	assertImage := func(wantPath string, wantOrig bool) {
 		t.Helper()
-		m := runCLIObject(t, home, "message", "g1", "425", "--data", dataDir)
+		m := runCLIObject(t, home, "message", "g1", "425", "--data", dataDir, "--fields", "images")
 		img := asObjects(t, fieldOf(t, m, "images"))[0]
 		if strField(t, img, "local_path") != wantPath || boolField(t, img, "is_original") != wantOrig || !boolField(t, img, "cached") {
 			t.Fatalf("image candidate = %v, want path %s orig=%v", img, wantPath, wantOrig)
