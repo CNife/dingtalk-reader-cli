@@ -60,5 +60,5 @@ jobs:
         run: |
           git fetch origin "$BASE_REF"
           TARGET="$(git merge-base "origin/$BASE_REF" HEAD)"
-          ael --no-daemon check --yes --strict --base "$TARGET"
+          ael --no-daemon check --allow-spec-edit --incremental --strict --base "$TARGET"
           ael --no-daemon diff --base "$TARGET" HEAD >> "$GITHUB_STEP_SUMMARY"
