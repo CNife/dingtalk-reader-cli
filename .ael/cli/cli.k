@@ -113,6 +113,7 @@ ael.Operation(ref.component("cli"), "schema") {
     post = [
         "无表名输出 tables[]（name、purpose、rows）与 help[]。"
         "指定表输出 table、purpose、rows、columns[]、indexes[]、examples[] 与 help[]。"
+        "查询前与其它查询命令一样按指纹自动同步；无源库且已有快照时降级只读。"
     ]
     errors = {
         ValidationError = "非法表名、多余位置参数或未知 flag 以 stdout TOON VALIDATION_ERROR 与退出码 2 返回，并列出可用表或合法参数。"
