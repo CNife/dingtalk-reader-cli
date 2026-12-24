@@ -5,7 +5,7 @@
         "e2e::cli_test::TestCLIHelpAndValidation": {
           "file": "e2e/cli_test.go",
           "signature_hash": "bc9a2f6a795a3777cb5efa982951c3e898ae36a0079c9b522f6de979c3e21fa7",
-          "body_hash": "1c1579873cb536ecc2aef99d98312098b4f30f87cfb26c006d8bd66915d889d5"
+          "body_hash": "d328daaa752ada4d225e4e1672df80a87be8da5c96ed224c6393b20b92e5cd9e"
         },
         "e2e::cli_test::TestCLIUsage": {
           "file": "e2e/cli_test.go",
@@ -51,7 +51,7 @@
         "e2e::cli_test::TestCLIReadsV3": {
           "file": "e2e/cli_test.go",
           "signature_hash": "4bc60bb4a167988503111bb62a95511ed10fbb2adf21d3d46f3e3ab92bd6e48a",
-          "body_hash": "40ab2af8ca69c66c4f78682a2e97ec5b06837a95cc35acdc5ed9888d29a51bf8"
+          "body_hash": "ac956b3ab5c67fd7b73dc398fabe248d1cfda678d709043452318c2969d07590"
         }
       }
     },
@@ -83,7 +83,7 @@
         "e2e::cli_test::TestCLIReadsV3": {
           "file": "e2e/cli_test.go",
           "signature_hash": "4bc60bb4a167988503111bb62a95511ed10fbb2adf21d3d46f3e3ab92bd6e48a",
-          "body_hash": "40ab2af8ca69c66c4f78682a2e97ec5b06837a95cc35acdc5ed9888d29a51bf8"
+          "body_hash": "ac956b3ab5c67fd7b73dc398fabe248d1cfda678d709043452318c2969d07590"
         }
       }
     },
@@ -230,6 +230,10 @@
           "file": "internal/reader/query.go",
           "signature_hash": "43478a5feacc704ed902a08837a22f49ef5fa46bcad3906083d22874c33bead6"
         },
+        "internal::reader::query::Reader::MessagesByMID": {
+          "file": "internal/reader/query.go",
+          "signature_hash": "928425685077243c6cffbdf97e040dd49ab89a1c5a73544f46d540441d848558"
+        },
         "internal::reader::query::Reader::QuoteChain": {
           "file": "internal/reader/query.go",
           "signature_hash": "7c3c626ac71613c177c629a6ef3bbf01b0965e7a940662d87af79a90ce41010f"
@@ -238,10 +242,6 @@
     },
     "operation.reader::messages": {
       "signatures": {
-        "internal::reader::query::Reader::Around": {
-          "file": "internal/reader/query.go",
-          "signature_hash": "fbde6693e0f14e92a5a6e7f57148debcf7bb2243ecc98ad8d7e3ccf05bbe904b"
-        },
         "internal::reader::query::Reader::AroundWindow": {
           "file": "internal/reader/query.go",
           "signature_hash": "8fd2b346a28627e48d648f5f54468d7d7735002745e6e64769dbec57480a0e04"
